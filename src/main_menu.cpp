@@ -3,6 +3,7 @@
 #include "apps/agent/agent_flow.h"
 #include "services/vibration.h"
 #include "services/shipping.h"
+#include "services/manufacturing.h"
 #include "services/battery_alerts.h"
 #include "services/playback_worker.h"
 /**
@@ -62,6 +63,10 @@
 #include "services/steps.h"
 #include "services/countdown.h"
 #include "apps/tutorial_app.h"
+#include "core/release_policy.h"
+#include "core/secrets.h"
+#include "services/onboarding_progress.h"
+#include "services/wifi_provision.h"
 #include "apps/factory_test_app.h"
 #include "widgets/app.h"
 #include "widgets/launch.h"
@@ -80,11 +85,14 @@
 #include "core/secrets.h"
 #include "core/telemetry.h"
 #include "core/telemetry_queue.h"
-#include "services/manufacturing.h"
 #include "core/watchdog.h"
 #include "core/sleep_timer.h"
 #include "hal/hal_ble.h"
 #include "services/ble_files.h"
+#include "services/phone_link.h"
+#include "apps/app_store_app.h"
+#include "apps/wifi_phone_app.h"
+#include "apps/connect_phone_app.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_display.h"
 #include "services/screen_brightness.h"
@@ -99,7 +107,6 @@
 #endif
 #include "nav_handler.h"
 #include "services.h"
-#include "services/wifi_provision.h"
 #include "services/wifi_qr_session.h"
 #include "sfx/sfx_lib.h"
 #include "ui/automation_alert.h"
@@ -217,6 +224,9 @@ static void uiTask(void*) {
             s_bleTickMs = now;
             hal::ble::service(now, services::automation::ingestBleNotification);
         }
+        // Kami Link phone session: bounded per pass (frames, SD/hash chunks,
+        // notifications); runs every pass so blob transfers keep moving.
+        services::phone_link::service(now);
 
         // ---- Scheduled events and alert vibration -------------------------
         // Retain the 10 ms cadence. Alert input arrives through the normal
@@ -289,6 +299,19 @@ static void uiTask(void*) {
 
         // Offer the tutorial only after Boot has unwound to the real root.
         if (!apps::factory_test::serviceBootOffer()) apps::tutorial::serviceBootOffer();
+        // Reopen the screen whose BLE start needed a restart (see phone_link).
+        {
+            static bool s_bootVisitChecked = false;
+            if (!s_bootVisitChecked && nav.depth() == 1 && !nav.systemScreenActive()) {
+                s_bootVisitChecked = true;
+                switch (services::phone_link::takeBootVisit()) {
+                case services::phone_link::Visit::Apps: nav.push(&apps::app_store::app); break;
+                case services::phone_link::Visit::WiFi: nav.push(&apps::wifi_phone::app); break;
+                case services::phone_link::Visit::Connect: nav.push(&apps::connect_phone::app); break;
+                default: break;
+                }
+            }
+        }
 
         // ---- Deferred OTA push from svc_task ------------------------------
         // svc_task posts a prompt on the OTA timer; ota_update_app performs HTTPS
@@ -502,6 +525,27 @@ static bool runProvisioningGate(uint32_t normalProbeMs) {
 // the largest free block is too small (~15 KB) -> MBEDTLS_ERR_SSL_ALLOC_FAILED
 // (-32512). Redirect all mbedTLS allocations to PSRAM before any TLS context is
 // created. (Regression guard: previously removed by 2f82b21, broke the agent.)
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+// setup.reset from the phone app's developer option: the same owners as the
+// serial `wifi forget all`, `station unlink CONFIRM` and onboarding reset.
+// phone_link restarts Kami into phone setup after answering.
+static bool phoneDevReset() {
+    (void)services::wifi_provision::forgetAll();
+    const bool unlinked = core::secrets::setApiKey("") && core::secrets::setDeviceToken("");
+    // Back to this build's default backend: a saved selection from another
+    // build would otherwise send the phone's (staging) key to production.
+    (void)services::agent_transport::selectServerMode(core::release_policy::stagingBuild
+        ? core::secrets::ServerMode::Staging : core::secrets::ServerMode::Prod);
+    // Keep onboarding "offered": development boards without a passed factory
+    // checklist otherwise boot into the factory test instead of phone setup.
+    const bool reset = services::onboarding_progress::resetForDevelopment() &&
+                       services::onboarding_progress::markOffered();
+    Serial.printf("[phone-link] setup reset wifi=%d unlinked=%u onboarding=%u\n",
+                  core::secrets::wifiNetworkCount(), unlinked ? 1u : 0u, reset ? 1u : 0u);
+    return unlinked && reset;
+}
+#endif
+
 static void* mbedtlsPsramCalloc(size_t n, size_t size) {
     return heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
@@ -511,6 +555,16 @@ void setup() {
     if (psramFound()) heap_caps_malloc_extmem_enable(cfg::memory::kGeneralInternalLimit);
     const bool shippingWakeAuthorized = services::shipping::bootGate();
     hal::ble::configureFileReceiver(services::ble_files::receiver);
+    services::phone_link::configure({apps::tutorial::phoneLeap, apps::tutorial::phoneLessons,
+                                     apps::tutorial::phonePhoto, apps::tutorial::phoneFinish,
+                                     apps::tutorial::phoneSetupActive, apps::tutorial::phoneSetupDone,
+                                     apps::tutorial::phoneSetupVisible,
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+                                     phoneDevReset
+#else
+                                     nullptr
+#endif
+                                     });
     mbedtls_platform_set_calloc_free(mbedtlsPsramCalloc, heap_caps_free);
 
     if (!core::board::bringupMenuHardware(shippingWakeAuthorized)) {
@@ -559,9 +613,8 @@ void setup() {
     // Telemetry: ring/breadcrumb first, then the SD-backed queue (SD was mounted
     // by board bringup above).
     core::telemetry::init();
-    // Cleanup must stay empty through its verification reboot. Resume on the
-    // real customer shipping unlock, never just a manufacturing USB session.
     core::telemetry_queue::init(shippingWakeAuthorized || !services::manufacturing::awaitingShipment());
+    core::board::reportDeepSleep();
     // Report a prior crash/freeze. MUST run before watchdog::init() (which clears
     // the hung-task attribution table) so a TASK_WDT reset names the stalest task.
     core::crash_report::reportBootReason();
@@ -626,6 +679,15 @@ void setup() {
     widgets::probeRun();  // Development diagnostic, deferred beyond first paint.
 #endif
 
+    // Phone setup needs BLE beside Wi-Fi, which only fits if BLE's controller
+    // block is claimed before Wi-Fi starts. hal::wifi does this when no network
+    // is saved; an unfinished onboarding (Wi-Fi joined mid-setup, then a
+    // restart) needs it too, or the phone could not reconnect.
+    // A Get apps / Join Wi-Fi / Connect to app screen that restarted because
+    // BLE no longer fit needs the same head start.
+    if (!services::onboarding_progress::load().completed ||
+        services::phone_link::pendingBootVisit() != services::phone_link::Visit::None)
+        hal::ble::reserveControllerBlock();
     s_setupHealthy = services::startBackgroundTasks();
     if (!s_setupHealthy) {
         Serial.println("[menu] background services unavailable; UI remains active");

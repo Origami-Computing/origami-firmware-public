@@ -20,6 +20,15 @@ void armDeepSleepWake(int64_t targetEpoch);
  */
 void rememberSleepInputs(uint8_t port0, uint8_t port2);
 
+/**
+ * Record the start of a deep sleep (battery percent, expander inputs parked as
+ * floating) in RTC memory. Bringup counts ignored wakes and alarm stages into it;
+ * reportDeepSleep() logs the summary once after the next full boot.
+ */
+void noteDeepSleepEntry(uint8_t batteryPercent, uint32_t parkedInputs);
+/** Log the last deep sleep's summary if one is recorded. After telemetry::init(). */
+void reportDeepSleep();
+
 bool bringupMenuHardware(bool shippingWakeAuthorized = false);
 
 }  // namespace board

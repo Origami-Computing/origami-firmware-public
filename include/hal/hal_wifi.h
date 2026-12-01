@@ -39,6 +39,9 @@ bool init();
  * Call after mode/AP/STA configuration changes (same places `WiFi.setSleep` was used).
  */
 void applyModemSleepPolicy();
+/** UI task. While the screen is dark and uploads drain, keep modem sleep on even
+ *  without BLE (the off case only protects audio timing). Pair on/off. */
+void setScreenOffPowerSave(bool on);
 
 // Set WiFi mode (STA, AP, or APSTA)
 bool setMode(wifi_mode_t mode);
@@ -108,6 +111,20 @@ uint8_t getAPClientCount(); // Get number of connected clients
 // Scanning (STA mode)
 bool scan(wifi_ap_record_t* results, uint16_t* count, uint16_t maxResults);
 
+// Phone setup network list. UI task asks; the wifi_mgr task runs one
+// asynchronous scan on the Wi-Fi driver phone setup already holds (it never
+// starts the driver: there is no internal RAM for that beside BLE) and
+// publishes a coherent snapshot. requestPhoneScan() is false when the driver
+// is off, the radio is suspended, or a join owns it. takePhoneScan() copies
+// the latest finished scan once (deduplicated by SSID, hidden networks
+// skipped, strongest first) and returns its count; -1 while one is running
+// or none is ready, -2 if the scan failed.
+struct PhoneNetwork { char ssid[33]; int8_t rssi; bool secure; };
+// Busy places show 20+ networks; 16 dropped the weaker home networks people pick.
+constexpr int kPhoneNetworksMax = 30;
+bool requestPhoneScan();
+int takePhoneScan(PhoneNetwork* out, int max);
+
 // Suspend WiFi and offline provisioning BLE (remembers state for restore).
 // BLE reconciliation resumes after restore(), never during camera ownership.
 void stop();
@@ -121,7 +138,10 @@ void stop();
  */
 void powerDown();
 
-// Restore WiFi to previous state after stop()
+// Restore WiFi to previous state after stop(). If it fails (the driver cannot
+// get internal RAM, e.g. beside a phone session's BLE), wifi_mgr retries every
+// 5 s once BLE is no longer retained (phone session/QR hold over, not BLE radio
+// mode), releasing BLE first. stop()/powerDown() cancel that retry.
 bool restore();
 
 /** After stop(), restore should usually happen asynchronously so UI (menu/scroll) isn't blocked on STA join. */
@@ -179,6 +199,23 @@ const char* getAPSSID();
 // succeeds regardless of who initiated it.
 // ---------------------------------------------------------------------------
 void startTask();
+
+// Phone setup session, published by services::phone_link (UI task) and read
+// by wifi_mgr. While set, STA joins/mode changes and Wi-Fi ownership do not
+// stop BLE (coexistence with modem sleep), and BLE is restarted after camera/
+// QR suspension once Wi-Fi is restored. Camera stop/powerDown, sleep, Kami
+// voice and shipping still stop BLE. Internal-heap headroom is logged because
+// BLE + Wi-Fi together is the known TLS/AES internal-RAM risk. Any task.
+void setPhoneSession(bool active);
+bool phoneSession();
+// Pauses the phone's BLE link for Wi-Fi work that needs its internal RAM (an
+// app download's worker stack + TLS). paused=true stops BLE now and releases
+// its reserved controller block; false lets reconcile restart it, reserving
+// again during setup. UI task. The caller re-sends results after reconnect.
+void pausePhoneBle(bool paused);
+// True while setup or a paused phone link wants BLE back (workers that only
+// run for the phone exit when idle so BLE can return). Any task.
+bool phoneBleWanted();
 bool taskBooted();
 
 // QR setup owns the radio from scanner preparation through result dismissal.
@@ -191,7 +228,9 @@ struct QrStatus {
   QrPhase phase = QrPhase::Preparing;
   QrError error = QrError::None;
 };
-uint32_t requestQrScan();
+// retainBle: radio-only join (Kami Link phone setup, no camera); BLE is not
+// stopped with Wi-Fi and stays up through the join and STA mode change.
+uint32_t requestQrScan(bool retainBle = false);
 bool requestQrJoin(uint32_t id, const core::wifi_qr::Credentials& credentials,
                    uint32_t startedMs);
 // Called by the QR service only after camera/decoder shutdown is acknowledged.

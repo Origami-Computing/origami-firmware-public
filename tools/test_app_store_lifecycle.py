@@ -4,7 +4,7 @@ import subprocess,tempfile,os,shlex
 ROOT=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
  p=Path(directory)
- for name in ['apps/app_store_app.h','widgets/storage.h','services/wifi_qr_session.h','services/qr_decode.h','services/background_network.h','hal/hal_display.h','hal/hal_input.h','hal/hal_wifi.h','widgets/sync.h','widgets/app.h','nav_handler.h','scene/screen.h','ui/qr_preview.h','ui/scene.h','ui/onboarding_scenes.h','ui/nav_controls.h','Arduino.h']:
+ for name in ['apps/app_store_app.h','widgets/storage.h','services/wifi_qr_session.h','services/qr_decode.h','services/background_network.h','services/phone_link.h','hal/hal_display.h','hal/hal_input.h','hal/hal_wifi.h','widgets/sync.h','widgets/app.h','nav_handler.h','scene/screen.h','ui/qr_preview.h','ui/scene.h','ui/onboarding_scenes.h','ui/nav_controls.h','Arduino.h']:
   f=p/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text('#pragma once\n')
  (p/'test.cpp').write_text(r'''
 #include "app.h"
@@ -13,6 +13,10 @@ with tempfile.TemporaryDirectory() as directory:
 #include <cstdio>
 #include <cstring>
 #include <string>
+namespace services {namespace phone_link {enum class Visit{None,Apps,WiFi};enum class VisitState{Closed,Starting,Ready,Unavailable};
+struct InstallView{bool active=false;int percent=-1;bool done=false;bool failed=false;};
+Visit visit=Visit::None;void openVisit(Visit v){visit=v;}void closeVisit(){visit=Visit::None;}
+VisitState visitState(){return visit==Visit::None?VisitState::Closed:VisitState::Ready;}InstallView installView(){return {};}}}
 namespace services {namespace background_network {struct PeriodicWork {static inline bool wanted=false;static void prioritizeInstall(bool v){wanted=v;}};}}
 unsigned clockMs=0;unsigned millis(){return clockMs;}
 class TFT_eSprite{public:void fillRect(int,int,int,int,int){}};
@@ -59,7 +63,16 @@ void abandon(uint32_t id){abandoned=id;}
 '''+'\n#include "'+str(ROOT/'src/apps/app_store_app.cpp')+'"\n'+r'''
 int main(){
  using namespace apps::app_store;using ET=hal::input::EventType;
- ui::scene::Scene rendered;step=Step::Install;
+ ui::scene::Scene rendered;
+ // Phone first: entering opens the Kami Link visit; scanning, covering and exit close it.
+ using services::phone_link::Visit;
+ enter();assert(step==Step::Choose&&services::phone_link::visit==Visit::Apps);
+ build(rendered,280,202);assert(rendered.body=="Open Kami on your phone.");
+ input({ET::Enter});assert(step==Step::Start&&services::phone_link::visit==Visit::None);
+ enter();cover();assert(services::phone_link::visit==Visit::None);
+ step=Step::Choose;resume();assert(services::phone_link::visit==Visit::Apps);
+ exit();assert(services::phone_link::visit==Visit::None);
+ step=Step::Install;
  progress={widgets::storage::DownloadProgress::Phase::Downloading,50};build(rendered,280,202);
  assert(rendered.bar==50&&rendered.body=="Downloading... 50%"&&!rendered.activity);
  progress={};for(progressFrame=0;progressFrame<94;++progressFrame){build(rendered,280,202);assert(rendered.activity&&rendered.bar==0);}

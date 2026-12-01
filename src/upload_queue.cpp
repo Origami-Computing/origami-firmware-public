@@ -1,5 +1,6 @@
 #include <time.h>
 #include "upload_queue.h"
+#include "services/media_upload_index.h"
 #include "services/media_upload_progress.h"
 #include "services/gallery_receipt.h"
 
@@ -302,7 +303,7 @@ uint32_t UploadQueue::generatePath(const char* prefix, const char* ext,
 // ---------------------------------------------------------------------------
 
 bool UploadQueue::enqueue(const char* type, const char* filePath,
-                          const char* mimeType, bool deleteAfterUpload, uint32_t capturedAtUnix) {
+                          const char* mimeType, bool deleteAfterUpload, uint32_t capturedAtUnix, bool automatic) {
     if (!type || !filePath || !mimeType || !m_initialized) return false;
     if(!strcmp(type,"video")){
         if(deleteAfterUpload||strcmp(mimeType,"video/x-msvideo"))return false;
@@ -316,7 +317,10 @@ bool UploadQueue::enqueue(const char* type, const char* filePath,
         if(!name[0]||strnlen(name,sizeof(QueueItem::id))>=sizeof(QueueItem::id))return false;
         if(!strcasecmp(name,m_inFlightId))return false;
         for(int i=0;i<m_count;++i)if(!strcasecmp(m_items[i].id,name))return false;
-        if (m_count >= UPLOAD_QUEUE_MAX_ITEMS) return false;
+        if (automatic ? (services::gallery_receipt::confirmed(filePath) || services::gallery_receipt::suppressed(filePath)) :
+                        !services::gallery_receipt::clearSuppression(filePath)) return false;
+        if(!services::media_upload_index::remember(type,filePath,mimeType,deleteAfterUpload,capturedAtUnix))return false;
+        if (m_count >= UPLOAD_QUEUE_MAX_ITEMS) return true; // Durable overflow accepted.
 
         // Verify file exists (cheap I/O outside the worker's network path).
         if (!SD.exists(filePath)) {
@@ -578,6 +582,7 @@ bool UploadQueue::processOnePending() {
             Serial.printf("[queue] %s uploaded OK (%d)\n", live->id, result.httpCode);
             snprintf(m_lastStatus, sizeof(m_lastStatus), "%s uploaded OK", live->id);
             ++m_confirmedCount;
+            if(!strncmp(live->filePath,"/photos/",8) && !live->deleteAfterUpload) ++m_confirmedPhotos;
             if (!strcmp(m_deliveryPath,live->filePath)) m_deliveryConfirmed=true;
             deleteFileIfOwnedUnlocked(*live);
             removeItemAtUnlocked(liveIdx);
@@ -664,18 +669,33 @@ UploadQueue::UploadResult UploadQueue::uploadWithGalleryReceipt(QueueItem& item)
     const bool video = strcmp(item.type,"video")==0;
     // Dispatch before entering the multipart implementation: its large local
     // buffers must not remain on the worker stack during the video TLS handshake.
-    if(item.deleteAfterUpload || (strcmp(item.type,"image") && strcmp(item.type,"video")))
-        return video ? doVideoUpload(item) : doUpload(item);
+    if(item.deleteAfterUpload || (strcmp(item.type,"image") && strcmp(item.type,"video"))) {
+        const auto result=video ? doVideoUpload(item) : doUpload(item);
+        if(result.kind==UploadResultKind::HttpResponse&&result.httpCode>=200&&result.httpCode<300&&
+           !services::media_upload_index::forget(item.filePath)) {
+            strlcpy(item.lastError,"Cannot retire pending request",sizeof(item.lastError));
+            return {UploadResultKind::GlobalDeferral,0,false,5000};
+        }
+        return result;
+    }
     const auto revision=core::secrets::backendRequest().revision;
     char binding[65];
     size_t bytes=0;
     uint32_t modified=0;
     const bool identified=services::video_upload::binding(core::secrets::backendConfig(),binding)
         && hal::sd::fileInfo(item.filePath,bytes,modified);
+    if(!identified || !bytes) {
+        strlcpy(item.lastError,"Cannot identify upload original",sizeof(item.lastError));
+        return {UploadResultKind::GlobalDeferral,0,false,5000};
+    }
     const auto result=video ? doVideoUpload(item) : doUpload(item);
-    if(identified && result.kind==UploadResultKind::HttpResponse && result.httpCode>=200 &&
-       result.httpCode<300 && revision==core::secrets::backendRequest().revision)
-        services::gallery_receipt::remember(item.filePath,binding,bytes,modified);
+    if(result.kind==UploadResultKind::HttpResponse && result.httpCode>=200 &&
+       result.httpCode<300 && (revision!=core::secrets::backendRequest().revision ||
+       !services::gallery_receipt::remember(item.filePath,binding,bytes,modified)||
+       !services::media_upload_index::forget(item.filePath))) {
+        strlcpy(item.lastError,"Cannot persist upload receipt",sizeof(item.lastError));
+        return {UploadResultKind::GlobalDeferral,0,false,5000};
+    }
     return result;
 }
 
@@ -858,6 +878,7 @@ UploadQueue::UploadResult UploadQueue::doUpload(QueueItem& item) {
 
     // The bounded read buffer lives in PSRAM rather than internal RAM or stack.
     size_t remaining = fileSize;
+    reportProgress(item.id, 0, fileSize);
     bool writeOk = true;
     int chunkCount = 0;
     while (remaining > 0 && writeOk) {
@@ -884,6 +905,7 @@ UploadQueue::UploadResult UploadQueue::doUpload(QueueItem& item) {
         if(writeOk){
             remaining -= bytesRead;
             services::media_upload::current().set(fileSize-remaining,fileSize);
+            reportProgress(item.id, fileSize-remaining, fileSize);
         }
         // Each write can consume its socket timeout. Eight successful but slow
         // chunks must not accumulate past the watchdog between progress feeds.
@@ -1198,17 +1220,52 @@ bool UploadQueue::testControlsForDevelopment() {
 }
 #endif
 
+void UploadQueue::reportProgress(const char* id, uint32_t sent, uint32_t total) {
+    if (!id || !total) return;
+    portENTER_CRITICAL(&m_progressMux);
+    strlcpy(m_progressId, id, sizeof(m_progressId));
+    m_progressSent = sent > total ? total : sent;
+    m_progressTotal = total;
+    portEXIT_CRITICAL(&m_progressMux);
+}
+
+UploadQueue::ItemProgress UploadQueue::itemProgress() const {
+    char id[sizeof(m_progressId)];
+    ItemProgress out;
+    portENTER_CRITICAL(&m_progressMux);
+    memcpy(id, m_progressId, sizeof(id));
+    out.sent = m_progressSent;
+    out.total = m_progressTotal;
+    portEXIT_CRITICAL(&m_progressMux);
+    if (!id[0] || !out.total) return {};
+    // Completed or cancelled items leave the queue; their progress goes with them.
+    MutexGuard g(m_mutex, pdMS_TO_TICKS(5));
+    if (!g.taken || !m_items) return {};
+    for (int i = 0; i < m_count; i++)
+        if (!strcmp(m_items[i].id, id) && m_items[i].status != QSTATUS_FAILED) { out.valid = true; return out; }
+    return {};
+}
+
 UploadQueue::Counts UploadQueue::counts() const {
     MutexGuard g(m_mutex);
     return g.taken ? countsUnlocked() : Counts{};
+}
+
+bool UploadQueue::containsFile(const char* path) const {
+    MutexGuard g(m_mutex);
+    if(!g.taken || !path) return false;
+    for(int i=0;i<m_count;++i)if(!strcmp(m_items[i].filePath,path))return true;
+    return !strcmp(m_inFlightPath,path);
 }
 
 UploadQueue::Counts UploadQueue::countsUnlocked() const {
     Counts result;
     if (!m_items) return result;
     result.confirmed = m_confirmedCount;
+    result.confirmedPhotos = m_confirmedPhotos;
     result.total = m_count;
     for (int i = 0; i < m_count; i++) {
+        if(!strncmp(m_items[i].filePath,"/photos/",8) && !m_items[i].deleteAfterUpload) ++result.photos;
         if (m_items[i].status == QSTATUS_PENDING) {
             ++result.pending;
             if (m_items[i].lastError[0] && strncmp(m_items[i].lastError,"Aborted",7))
@@ -1382,6 +1439,8 @@ void UploadQueue::clearPendingItems() {
   bool changed = false;
   for (int i = m_count - 1; i >= 0; i--) {
     if (m_items[i].status != QSTATUS_PENDING) continue;
+    if(!services::gallery_receipt::suppress(m_items[i].filePath))continue;
+    if(!services::media_upload_index::forget(m_items[i].filePath))continue;
     Serial.printf("[queue] Dropping pending %s for voice priority\n", m_items[i].id);
     deleteFileIfOwnedUnlocked(m_items[i]);
     removeItemAtUnlocked(i);
@@ -1396,13 +1455,20 @@ void UploadQueue::clearPendingItems() {
 void UploadQueue::cancelAll() {
   MutexGuard g(m_mutex);
   m_forcedItemId[0]=0; m_resetAfterFlight=false;
-  for (int i = 0; i < m_count; i++) {
+  for (int i = m_count-1; i >= 0; --i) {
+    if(!services::gallery_receipt::suppress(m_items[i].filePath))continue;
+    if(!services::media_upload_index::forget(m_items[i].filePath))continue;
     deleteFileIfOwnedUnlocked(m_items[i]);
+    removeItemAtUnlocked(i);
   }
-  m_count = 0;
   saveManifestUnlocked();
-  snprintf(m_lastStatus, sizeof(m_lastStatus), "Queue cleared");
-  Serial.println("[queue] All items cancelled");
+  if(m_count) {
+    snprintf(m_lastStatus,sizeof(m_lastStatus),"Cancel incomplete: storage unavailable");
+    Serial.printf("[queue] Cancellation retained %d items: metadata unavailable\n",m_count);
+  } else {
+    snprintf(m_lastStatus, sizeof(m_lastStatus), "Queue cleared");
+    Serial.println("[queue] All items cancelled");
+  }
 }
 
 bool UploadQueue::removeByFilePath(const char* filePath) {
@@ -1411,12 +1477,14 @@ bool UploadQueue::removeByFilePath(const char* filePath) {
   for (int i = 0; i < m_count; i++) {
     if (strcmp(m_items[i].filePath, filePath) != 0) continue;
     if (m_items[i].status == QSTATUS_UPLOADING) return false;
+    if(!services::media_upload_index::forget(filePath))return false;
     Serial.printf("[queue] Removing item for deleted file: %s\n", filePath);
     removeItemAtUnlocked(i);
     saveManifestUnlocked();
     snprintf(m_lastStatus, sizeof(m_lastStatus), "Recording deleted");
     return true;
   }
+  services::media_upload_index::forget(filePath); // Unscheduled durable overflow.
   return false;
 }
 
@@ -1486,7 +1554,10 @@ UploadQueue::UploadResult UploadQueue::doVideoUpload(QueueItem& item) {
         }
         vTaskDelay(1); // Yield outside queue/SPI locks; never spawn another worker.
         return !c.queue->m_workerStop&&!c.queue->m_uploadPaused;
-    },&context);
+    },&context,[](void* opaque,uint32_t sent,uint32_t total){
+        auto& c=*static_cast<Context*>(opaque);
+        c.queue->reportProgress(c.item->id,sent,total);
+    });
     strlcpy(item.lastError,result.reason,sizeof(item.lastError));
     using services::video_upload::Step;
     switch(result.step){
@@ -1541,10 +1612,11 @@ UploadQueue::VideoEnqueue UploadQueue::enqueueVideo(const char* filePath) {
             notifyWorker();
             return VideoEnqueue::Queued;
         }
-        if(m_count>=UPLOAD_QUEUE_MAX_ITEMS)return VideoEnqueue::Full;
         size_t bytes=0;uint32_t modified=0;
         if(!hal::sd::fileInfo(filePath,bytes,modified))return VideoEnqueue::StorageUnavailable;
         if(!bytes||bytes>core::video_upload::kMaximumBytes)return VideoEnqueue::Invalid;
+        if(!services::media_upload_index::remember("video",filePath,"video/x-msvideo",false,0))return VideoEnqueue::StorageUnavailable;
+        if(m_count>=UPLOAD_QUEUE_MAX_ITEMS)return VideoEnqueue::Queued;
         // This is an explicit fresh request with no live/in-flight owner. Never
         // reuse a previous hash/receipt for potentially replaced source bytes.
         if(!erase(name)||save(name,record)!=Save::Saved)return VideoEnqueue::StorageUnavailable;
@@ -1599,6 +1671,7 @@ UploadQueue::MutationResult UploadQueue::beginFileMutation(const char* path,bool
         if(!withinUploadPath(m_items[i].filePath,normalized))continue;
         if(!removePending||m_items[i].status==QSTATUS_UPLOADING)return MutationResult::Busy;
     }
+    if(!services::media_upload_index::prepareMutation(normalized,removePending))return MutationResult::Busy;
     if(removePending){
         for(int i=m_count-1;i>=0;--i)if(withinUploadPath(m_items[i].filePath,normalized)){
             removeItemAtUnlocked(i);++removed;

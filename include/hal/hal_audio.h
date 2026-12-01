@@ -50,6 +50,10 @@ void restoreForUiPlayback();
  *  playback to fully re-init the codec (hardwareReset + initCodec + reconfigure),
  *  so the wake chime / alarm actually produce sound. */
 void invalidateForWake();
+/** UI task, before shallow sleep. invalidateForWake() plus ~RESET held low so the
+ *  codec sits in hardware power-down. No-op while a playback worker retires.
+ *  Playback after wake re-initializes through the normal hardwareReset() path. */
+void powerDownForSleep();
 void setSpeakerEnabled(bool on); // Force speaker amp on/off
 void setHeadphoneEnabled(bool on); // Force HPL/HPR driver on/off (independent of speaker)
 

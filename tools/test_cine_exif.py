@@ -27,11 +27,14 @@ with tempfile.TemporaryDirectory(prefix="cine-exif-") as td:
 #include <stddef.h>
 #include <stdint.h>
 namespace services {namespace uploads {
-struct Queue {uint32_t generatePath(const char*,const char*,char*,size_t){return 0;}
+struct Queue {struct Counts{};Counts counts(){return {};}uint32_t generatePath(const char*,const char*,char*,size_t){return 0;}
  bool enqueue(const char*,const char*,const char*,bool,uint32_t){return false;}};
 inline bool ensureInit(){return true;} inline Queue& queue(){static Queue q;return q;}
+inline Queue* readyQueue(){return &queue();}
 }}
 ''')
+    (p/'services/photo_upload_backlog.h').write_text('#include "services/uploads.h"\nnamespace services {namespace photo_upload_backlog {inline void changed(){}inline void saved(const uploads::Queue::Counts&) {}}}')
+    (p/'services/gallery_receipt.h').write_text('namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return false;}}}')
     source = (ROOT / "src/hal/hal_sd.cpp").read_text()
     cpp = r'''
 #include "core/cine_exif.h"

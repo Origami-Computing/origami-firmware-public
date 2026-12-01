@@ -24,6 +24,7 @@
 #include "services/battery_alerts.h"
 #include "services/device_fs.h"
 #include "services/uploads.h"
+#include "services/photo_upload_backlog.h"
 
 #include <TB_TFT_eSPI.h>
 #include <WiFi.h>
@@ -114,10 +115,21 @@ static void drawBleGlyph(TFT_eSPI& tft, int x, int y, bool connected, uint16_t c
   tft.drawString("B", x, y + 5);
 }
 
+// Per-item upload progress: a 31 x 3 px meter under the cloud and badge.
+// kSyncProgressNone hides it; otherwise the value is filled pixels (0..31).
+static constexpr uint8_t kSyncProgressNone = 0xFF, kSyncProgressWidth = 31;
+static void drawSyncProgress(TFT_eSPI& tft, int cx, int cy, uint8_t filled, bool blocked) {
+  if (filled == kSyncProgressNone) return;
+  constexpr uint16_t kTrack = 0xEF5D, kFill = 0x1B5F, kFillBlocked = 0x94B2;
+  tft.fillRect(cx - 10, cy + 13, kSyncProgressWidth, 3, kTrack);
+  if (filled) tft.fillRect(cx - 10, cy + 13, filled, 3, blocked ? kFillBlocked : kFill);
+}
+
 // A cloud with one directional arrow and a blue count badge. The cloud stays
 // still; sequential dots travel toward the transfer arrowhead.
 static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
-                          uint8_t direction, uint8_t count, uint16_t ink) {
+                          uint8_t direction, uint8_t count, uint16_t ink,
+                          uint8_t progress = kSyncProgressNone) {
   if (!count) return;
   auto boldLine = [&](int x0,int y0,int x1,int y1,uint16_t color) {
     for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx)
@@ -160,6 +172,8 @@ static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
       boldLine(ax,tip,ax+3,wing,ink);
     }
   }
+  // Meter first: a two- or three-digit badge overlaps its top row and wins.
+  drawSyncProgress(tft, cx, cy, progress, blocked);
   const int radius = count > 99 ? 9 : count > 9 ? 8 : 7;
   tft.fillCircle(cx+13,cy+5,radius,badgeColor);
   char label[4];
@@ -205,8 +219,8 @@ static void paintClockCentered(TFT_eSPI& tft, int w, int barH, const char* clock
 static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t percent, bool estimated, bool ext, bool charging,
                           const char* clockBuf, int8_t wifiTierPaint, bool wifiConn,
                           bool bleConn, bool redAlertBar, uint8_t syncCount,
-                          uint8_t syncDirection, uint8_t syncFrame, uint16_t barBg,
-                          bool transparentClock = false, uint8_t parts = AllParts) {
+                          uint8_t syncDirection, uint8_t syncFrame, uint8_t syncProgress,
+                          uint16_t barBg, bool transparentClock = false, uint8_t parts = AllParts) {
   const uint16_t ink=statusBarInk(barBg);
   const auto safe = safe_area::contentBoundary();
   const int wifiTop=max(safe.y,(safe.y+barH-kWifiIconSize)/2);
@@ -215,7 +229,7 @@ static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t 
     drawWifiIcon(tft,wifi.x,wifi.y,wifiTierPaint,wifiConn || wifiTierPaint > 0,ink,barBg,transparentClock);
     // Bluetooth is supplementary and appears only when connected.
     if(bleConn) drawBleGlyph(tft,wifi.x+33,(safe.y+barH-20)/2,true,ink,ink,barBg,transparentClock);
-    drawSyncGlyph(tft, 64, (safe.y+barH)/2, syncFrame, syncDirection, syncCount, ink);
+    drawSyncGlyph(tft, 64, (safe.y+barH)/2, syncFrame, syncDirection, syncCount, ink, syncProgress);
   }
   if (parts & BatteryPart) {
     const int bw=assets::battery_icon::kWidth,bh=assets::battery_icon::kHeight;
@@ -275,17 +289,49 @@ static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t 
   tft.setTextSize(1);
 }
 
-struct SyncIndicatorState { uint8_t count = 0, direction = 0, frame = 0; };
+struct SyncIndicatorState { uint8_t count = 0, direction = 0, frame = 0, progress = kSyncProgressNone; };
+
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+namespace {
+struct SyncFixture { uint8_t count = 0; uint32_t sent = 0, total = 0, started = 0; bool blocked = false; } s_syncFixture;
+}
+void SystemStatusBar::setSyncFixture(uint8_t count, uint32_t sent, uint32_t total, bool blocked) {
+  s_syncFixture.count = count; s_syncFixture.sent = sent; s_syncFixture.total = total;
+  s_syncFixture.started = millis(); s_syncFixture.blocked = blocked;
+}
+#endif
+
+// Quantised to meter pixels so a slow upload repaints once per visible step.
+static uint8_t syncProgressPixels(const UploadQueue* queue) {
+  if (!queue) return kSyncProgressNone;
+  const auto progress = queue->itemProgress();
+  if (!progress.valid || !progress.total) return kSyncProgressNone;
+  return static_cast<uint8_t>(uint64_t(progress.sent) * kSyncProgressWidth / progress.total);
+}
 
 static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+  if (s_syncFixture.count && uint32_t(now - s_syncFixture.started) >= 120000u) s_syncFixture.count = 0;
+  if (s_syncFixture.count) {
+    SyncIndicatorState fixture;
+    fixture.count = s_syncFixture.count;
+    fixture.direction = s_syncFixture.blocked ? 3 : 1;
+    fixture.frame = s_syncFixture.blocked ? 0 : static_cast<uint8_t>((now / 100u) % 32u);
+    if (s_syncFixture.total)
+      fixture.progress = static_cast<uint8_t>(uint64_t(s_syncFixture.sent) * kSyncProgressWidth / s_syncFixture.total);
+    return fixture;
+  }
+#endif
   services::device_fs::SyncStatus fileSync;
   services::device_fs::getSyncStatus(fileSync);
   const auto* uploadQueue = services::uploads::readyQueue();
   const auto uploads = uploadQueue ? uploadQueue->counts() : UploadQueue::Counts{};
-  const uint32_t total = fileSync.remaining + uploads.pending + uploads.active + uploads.failed;
+  const uint32_t photoPending = services::photo_upload_backlog::pending(uploads);
+  const uint32_t total = fileSync.remaining + uploads.total - uploads.photos + photoPending;
   SyncIndicatorState state;
   state.count = total > 100 ? 100 : static_cast<uint8_t>(total);
   if (!state.count) return state;
+  state.progress = syncProgressPixels(uploadQueue);
   if (!wifiConnected || (!fileSync.ok && fileSync.remaining) || uploads.failed || uploads.retrying) {
     state.direction = 3; // Closed cloud, red badge, no arrow.
     return state;
@@ -294,7 +340,7 @@ static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
   const auto fileDirection = fileSync.ok && fileSync.remaining ? fileSync.direction : services::device_fs::SyncStatus::Direction::None;
   state.direction = fileDirection == services::device_fs::SyncStatus::Direction::Upload ? 1
       : fileDirection == services::device_fs::SyncStatus::Direction::Download ? 2
-      : uploads.active || uploads.pending ? 1 : 0;
+      : uploads.active || uploads.pending || photoPending ? 1 : 0;
   if ((fileSync.active && fileDirection != services::device_fs::SyncStatus::Direction::None) || uploads.active)
     state.frame = static_cast<uint8_t>((now / 100u) % 32u);
   return state;
@@ -350,7 +396,7 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   const bool wifiChanged = wifiConn != sLastWifiConn ||
                           wifiTierPaint != last_wifi_tier_ || bleConn != last_ble_conn_ ||
                           sync.count != last_sync_count_ || sync.direction != last_sync_direction_ ||
-                          sync.frame != last_sync_frame_;
+                          sync.frame != last_sync_frame_ || sync.progress != last_sync_progress_;
   const bool batteryChanged = hal::power::charging(p) != shown_charging_ ||
       last_bolt_alpha_ != boltAlpha || batteryDim != last_battery_dim_ ||
       segs != last_bat_segs_ || p.battery_percent != last_bat_percent_ ||
@@ -387,7 +433,7 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   drawBarGlyphs(tft, w, barH, segs, p.battery_percent, p.battery_estimated,
                 ext, hal::power::charging(p), clockBuf, wifiTierPaint,
                 wifiConn, bleConn, redAlertBar, sync.count, sync.direction, sync.frame,
-                barBg, false, parts);
+                sync.progress, barBg, false, parts);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
   ++paint_stats_.paints;
   if (full) ++paint_stats_.full;
@@ -408,6 +454,7 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   last_sync_count_ = sync.count;
   last_sync_direction_ = sync.direction;
   last_sync_frame_ = sync.frame;
+  last_sync_progress_ = sync.progress;
   last_background_color_ = background_color_;
   force_repaint_       = false;
   last_battery_dim_ = batteryDim;
@@ -427,6 +474,7 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   shown_sync_count_ = sync.count;
   shown_sync_direction_ = sync.direction;
   shown_sync_frame_ = sync.frame;
+  shown_sync_progress_ = sync.progress;
   strncpy(shown_clock_, clockBuf, sizeof(shown_clock_));
   shown_clock_[sizeof(shown_clock_) - 1] = '\0';
   return true;
@@ -458,7 +506,7 @@ void SystemStatusBar::paintContentOverlay(TFT_eSPI& tft) {
   const int barH = kSystemStatusBarH;
   const uint16_t barBg = background_color_;
   drawBarGlyphs(tft, w, barH, shown_segs_, shown_percent_, shown_estimated_, shown_ext_, shown_charging_, shown_clock_, shown_wifi_tier_,
-                shown_wifi_conn_, shown_ble_conn_, shown_red_alert_, shown_sync_count_, shown_sync_direction_, shown_sync_frame_, barBg,
+                shown_wifi_conn_, shown_ble_conn_, shown_red_alert_, shown_sync_count_, shown_sync_direction_, shown_sync_frame_, shown_sync_progress_, barBg,
                 /*transparentClock=*/true);
 }
 
@@ -476,7 +524,7 @@ void SystemStatusBar::paintGlyphOverlay(TFT_eSPI& tft, uint16_t bg) {
   const uint16_t barBg = bg;
 
   drawBarGlyphs(tft, tft.width(), kSystemStatusBarH, segs, p.battery_percent, p.battery_estimated, ext, hal::power::charging(p), clockBuf, wifiTierPaint,
-                wifiConn, bleConn, redAlertBar, sync.count, sync.direction, sync.frame, barBg, /*transparentClock=*/true);
+                wifiConn, bleConn, redAlertBar, sync.count, sync.direction, sync.frame, sync.progress, barBg, /*transparentClock=*/true);
   hal::display::markDirty(0, kSystemStatusBarH);
 
   shown_segs_ = segs;
@@ -491,6 +539,7 @@ void SystemStatusBar::paintGlyphOverlay(TFT_eSPI& tft, uint16_t bg) {
   shown_sync_count_ = sync.count;
   shown_sync_direction_ = sync.direction;
   shown_sync_frame_ = sync.frame;
+  shown_sync_progress_ = sync.progress;
   strncpy(shown_clock_, clockBuf, sizeof(shown_clock_));
   shown_clock_[sizeof(shown_clock_) - 1] = '\0';
 }

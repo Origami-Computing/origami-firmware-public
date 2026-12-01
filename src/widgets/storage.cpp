@@ -5,6 +5,8 @@
 #include "config/backend_host.h"
 #include "widgets/sync.h"
 #include <atomic>
+#include <mbedtls/sha256.h>
+#include <stdio.h>
 #include <esp_heap_caps.h>
 #include <string.h>
 #include <stdlib.h>
@@ -64,7 +66,7 @@ Result validateLua(const uint8_t* data,size_t n){View view;auto r=inspect(data,n
     return status==LUA_OK?Result::Ok:status==LUA_ERRMEM?Result::NoMemory:Result::Invalid;
 }
 uint32_t request(Operation op,const Identity& id,const uint8_t* bytes,size_t size,const char* remoteId,const char* slug){
-    if(size>kPackageBytes || (size&&!bytes) || (remoteId&&strlen(remoteId)>=sizeof(backendId)) || (slug&&strlen(slug)>=sizeof(backendSlug)))return 0;
+    if(size>kPackageBytes+sizeof(DownloadJob) || (size&&!bytes) || (remoteId&&strlen(remoteId)>=sizeof(backendId)) || (slug&&strlen(slug)>=sizeof(backendSlug)))return 0;
     State idle=State::Idle;if(!state.compare_exchange_strong(idle,State::Preparing))return 0;
     payload.reset();if(size){payload.bytes=static_cast<uint8_t*>(heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(!payload.bytes){cleanup();return 0;}memcpy(payload.bytes,bytes,size);payload.size=size;}
@@ -72,7 +74,9 @@ uint32_t request(Operation op,const Identity& id,const uint8_t* bytes,size_t siz
     if(remoteId)strcpy(backendId,remoteId);if(slug)strcpy(backendSlug,slug);
     cancelled=false;discard=false;ticket=++serial;if(!ticket)ticket=++serial;
     if(!sync::startPolling()){cleanup();return 0;}
-    state.store(State::Queued,std::memory_order_release);sync::requestPoll();return ticket;
+    state.store(State::Queued,std::memory_order_release);
+    (void)sync::startPolling();   // the worker may have exited while idle (phone setup)
+    sync::requestPoll();return ticket;
 }
 uint32_t requestDownload(const char* qr,DownloadTarget target){
     if(target!=DownloadTarget::ByKind&&target!=DownloadTarget::Sd&&target!=DownloadTarget::Flash)return 0;
@@ -81,6 +85,19 @@ uint32_t requestDownload(const char* qr,DownloadTarget target){
     // before Queued; the worker never borrows the scanner buffer.
     DownloadJob job{parsed,target};
     return request(Operation::Download,Identity{},reinterpret_cast<const uint8_t*>(&job),sizeof(job));
+}
+uint32_t requestReceived(const uint8_t* bytes,size_t size,const char* url,const char* sha256,DownloadTarget target){
+    if(!bytes||!size||size>kPackageBytes||!url||!sha256)return 0;
+    if(target!=DownloadTarget::ByKind&&target!=DownloadTarget::Sd&&target!=DownloadTarget::Flash)return 0;
+    char qr[280];
+    if(snprintf(qr,sizeof(qr),"origami-app:%s#sha256=%s",url,sha256)>=int(sizeof(qr)))return 0;
+    core::app_store::Download parsed;if(!core::app_store::parse(qr,parsed)||parsed.code[0])return 0;
+    // One owned submission: descriptor header, then the package bytes.
+    uint8_t* joined=static_cast<uint8_t*>(heap_caps_malloc(sizeof(DownloadJob)+size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(!joined)return 0;
+    DownloadJob job{parsed,target};memcpy(joined,&job,sizeof(job));memcpy(joined+sizeof(job),bytes,size);
+    const uint32_t t=request(Operation::Receive,Identity{},joined,sizeof(job)+size);
+    heap_caps_free(joined);return t;
 }
 bool cancelRequested(){return state.load()==State::Running && cancelled.load();}
 void reportDownloadProgress(size_t received,size_t total){
@@ -99,14 +116,25 @@ void process(bool (*pause)()){
     State queued=State::Queued;if(!state.compare_exchange_strong(queued,State::Running))return;
     workerPause=pause;outcome=Result::Cancelled;
     bool retryDownload=false;
-    if(stopping())retryDownload=operation==Operation::Download&&!cancelled.load();
+    if(stopping())retryDownload=(operation==Operation::Download||operation==Operation::Receive)&&!cancelled.load();
     else switch(operation){
-    case Operation::Download:{
-        if(payload.size!=sizeof(DownloadJob)){outcome=Result::Invalid;break;}
+    case Operation::Download:
+    case Operation::Receive:{
+        const bool received=operation==Operation::Receive;
+        if(received?payload.size<=sizeof(DownloadJob):payload.size!=sizeof(DownloadJob)){outcome=Result::Invalid;break;}
         DownloadJob download;memcpy(&download,payload.bytes,sizeof(download));
         Package fetched; // Keep the request intact until temporary worker pauses are resolved.
         downloadRequest=download.source;
-        outcome=sync::download(downloadRequest,fetched,stopping);
+        if(received){
+            // The phone delivered the bytes; the store descriptor's hash pins them.
+            const uint8_t* body=payload.bytes+sizeof(download);const size_t n=payload.size-sizeof(download);
+            uint8_t hash[32];char hex[65];
+            outcome=mbedtls_sha256_ret(body,n,hash,0)?Result::Io:Result::Ok;
+            if(outcome==Result::Ok){for(size_t i=0;i<32;++i)snprintf(hex+i*2,3,"%02x",hash[i]);
+                if(strcmp(hex,downloadRequest.sha256))outcome=Result::Corrupt;}
+            if(outcome==Result::Ok){fetched.bytes=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+                if(!fetched.bytes)outcome=Result::NoMemory;else{memcpy(fetched.bytes,body,n);fetched.size=n;}}
+        } else outcome=sync::download(downloadRequest,fetched,stopping);
         if(outcome==Result::Ok)progress.store(101);
         View view;
         if(outcome==Result::Ok)outcome=inspect(fetched.bytes,fetched.size,view);
@@ -165,7 +193,7 @@ void process(bool (*pause)()){
         outcome=r==hal::app_storage::Result::Ok?Result::Ok:r==hal::app_storage::Result::Unavailable?Result::Unavailable:
             r==hal::app_storage::Result::Cancelled?Result::Cancelled:r==hal::app_storage::Result::Corrupt?Result::Corrupt:Result::Io;break;}
     case Operation::Sync:{char err[48];
-        int result=sync::syncOne(backendId,backendSlug,err,sizeof(err),&selected);
+        int result=backendId[0]?sync::syncOne(backendId,backendSlug,err,sizeof(err),&selected):sync::syncFromBackend(err,sizeof(err));
         outcome=result<0?Result::Io:Result::Ok;
         if(outcome==Result::Ok&&backendId[0]){
             outcome=load(selected,payload);

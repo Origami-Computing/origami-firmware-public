@@ -8,9 +8,10 @@ with tempfile.TemporaryDirectory() as directory:
         p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
     write('services/uploads.h',r'''#pragma once
 #include <stdint.h>
-struct Queue {void setUploadPaused(bool);struct Counts {int pending,failed,active;uint32_t confirmed;};Counts counts();bool removeByFilePath(const char*);};
+struct Queue {void setUploadPaused(bool);struct Counts {int pending,failed,active;uint32_t confirmed;int total,photos;};Counts counts();bool removeByFilePath(const char*);};
 namespace services {namespace uploads {bool ensureInit();Queue& queue();}}
 ''')
+    write('services/photo_upload_backlog.h','#include "services/uploads.h"\nnamespace services {namespace photo_upload_backlog {inline void changed(){}inline unsigned pending(const Queue::Counts& c){return c.photos;}}}')
     write('services/media_delete.h','extern bool videoDeleteOk;namespace services {namespace media_delete {struct Result {int queueRemoved=0;};inline bool deleteFile(const char*,Result*r){r->queueRemoved=1;return videoDeleteOk;}}}')
     write('services/background_network.h', '#include <stdint.h>\nnamespace services {namespace background_network {void requestPeripheralIo();bool peripheralIoReady();bool suspendForPeripheralIo(uint32_t);void resumeAfterPeripheralIo();}}')
     write('hal/hal_wifi.h','namespace hal {namespace wifi {void stop();void scheduleRestore();bool connected();}}')
@@ -40,7 +41,7 @@ namespace hal {namespace wifi {
 void stop(){trace+='W';}void scheduleRestore(){trace+='w';}bool connected(){return ::connected;}
 }}
 void Queue::setUploadPaused(bool paused){assert(!paused);trace+='U';}
-Queue::Counts Queue::counts(){return {pending,failed,active,confirmed};}
+Queue::Counts Queue::counts(){return {pending,failed,active,confirmed,pending+failed+active,0};}
 bool Queue::removeByFilePath(const char*p){assert(!strcmp(p,"/photos/IMG_00001.jpg"));trace+='q';if(removedQueue==2)return false;++removedQueue;return true;}
 namespace hal {namespace sd {
 PhotoCatalogResult PhotoCatalog::load(bool){++loads;clear();files_=new PhotoFile[1];strcpy(files_[0].path,"/photos/IMG_00001.jpg");files_[0].modified=123;files_[0].video=videoFile;count_=1;return PhotoCatalogResult::Ok;}

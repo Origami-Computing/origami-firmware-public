@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as directory:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    write('Arduino.h', '#pragma once\n#include <stdint.h>\nstruct Logger {void println(const char*){}};extern Logger Serial;\nuint32_t millis();')
+    write('Arduino.h', '#pragma once\n#include <stdint.h>\nstruct Logger {void println(const char*){}template<class... T>void printf(const char*,T...){}};extern Logger Serial;\nuint32_t millis();')
     write('freertos/FreeRTOS.h', '#pragma once\n#define pdMS_TO_TICKS(x) (x)')
     write('freertos/task.h', '#pragma once\n#include <stdint.h>\nvoid vTaskDelay(uint32_t);')
     write('hal/hal_sd.h', 'namespace hal {namespace sd {inline bool mounted(){return true;}}}')
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as directory:
     write('services/net_poll.h', '#include <stdint.h>\nnamespace services {namespace net_poll {bool onboardingRegistrationPriority();void requestStop();bool running();bool stop(uint32_t);bool start();void requestStart();bool startRequested();}}')
     write('services/uploads.h', '#pragma once\n#include <stdint.h>\nstruct UploadQueue {void requestStopForVoice();bool stopWorkerForVoice(uint32_t);bool resumeWorker();bool workerRunning();};\nnamespace services {namespace uploads {UploadQueue* readyQueue();UploadQueue& queue();bool ensureInit();}}')
     write('services/morning_quote.h', '#include <stdint.h>\nnamespace services {namespace morning_quote {bool pollPeripheralPause();bool suspendForPeripheralIo(uint32_t);void resumeAfterPeripheralIo();}}')
-    write('widgets/sync.h', '#include <stdint.h>\nnamespace widgets {namespace sync {void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
+    write('widgets/sync.h', '#include <stdint.h>\nnamespace widgets {namespace sync {bool reclaimPollingStack(uint32_t);void restartPollingIfRequested();void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
     write('services/firmware_update.h','namespace services {namespace firmware_update {bool noticeActive=false;inline bool noticeInFlight(){return noticeActive;}}}')
     write('main.cpp', r'''
 #include "services/background_network.h"
@@ -40,6 +40,8 @@ using namespace services::background_network;
 using Result=RadioPause::Result;
 Logger Serial;UploadQueue queueInstance;
 uint32_t now=0;int failure=0,feeds=0,starts=0,requests=0;
+bool reclaimMemory=false;
+bool reclaimWidgetMemory=false;
 bool onboardingPriority=false,asyncMode=false,workerLive=false,pollerLive=false,widgetAck=true;
 bool quote=false,upload=false,netStop=false,widget=false,agent=false,resumePending=false;
 std::function<void()> delayed;
@@ -51,7 +53,7 @@ namespace core {
 namespace watchdog {void feed(){++feeds;}}
 }
 namespace services {
-namespace net_poll {bool onboardingRegistrationPriority(){return onboardingPriority;}void requestStop(){if(asyncMode)netStop=true;}bool running(){return pollerLive;}void requestStart(){++requests;}bool startRequested(){++starts;return true;}bool stop(uint32_t ms){assert(ms==30);closed();trace+='n';netStop=true;return failure!=3;}bool start(){++starts;return true;}}
+namespace net_poll {bool onboardingRegistrationPriority(){return onboardingPriority;}void requestStop(){if(asyncMode)netStop=true;}bool running(){return pollerLive;}void requestStart(){++requests;}bool startRequested(){++starts;return true;}bool stop(uint32_t ms){assert(ms==30);closed();trace+='n';netStop=true;if(reclaimMemory)core::memory::available={48*1024,24*1024};return failure!=3;}bool start(){++starts;return true;}}
 namespace morning_quote {
 bool pollPeripheralPause(){quote=true;return failure!=1;}
 bool suspendForPeripheralIo(uint32_t ms){assert(ms==30);trace+='q';quote=failure!=1;return quote;}
@@ -73,6 +75,8 @@ bool UploadQueue::resumeWorker(){closed();trace+='U';upload=false;resumePending=
 bool UploadQueue::workerRunning(){return workerLive;}
 
 namespace widgets {namespace sync {
+bool reclaimPollingStack(uint32_t){if(reclaimWidgetMemory)core::memory::available={34040,13300};return true;}
+void restartPollingIfRequested(){}
 void requestPollingPause(){if(asyncMode)widget=true;}bool pollingPaused(){return widgetAck;}
 bool suspendPolling(uint32_t ms){assert(ms==30);closed();trace+='w';widget=failure!=4;return widget;}
 void resumePolling(){closed();assert(widget);trace+='W';widget=false;}
@@ -87,10 +91,16 @@ void restored(){
 namespace hal {namespace wifi {void startTask(){}}
 namespace tasks {enum class Id{Services};void* spawn(Id,void(*)(void*)){return reinterpret_cast<void*>(1);}}}
 namespace widgets {namespace sync {void startPolling(){}}}
+namespace core {namespace secrets {inline int wifiNetworkCount(){return 1;}}}
+namespace services {namespace onboarding_progress {struct Progress {bool completed=true;};inline Progress load(){return {};}}}
 namespace services {void svcTask(void*){}
 ''' + bootstrap + r'''
 }
 int main(){
+ { // Local storage work skips only the network memory reserve; exclusivity remains.
+   core::memory::available={8*1024,4*1024};
+   PeriodicWork net,local,other;assert(!net.tryEnter());assert(local.tryEnter(false,false));
+   assert(!other.tryEnter(false,false));local.release();assert(other.tryEnter(false,false));other.release(); }
  { PeriodicWork owner,waiter;
    core::memory::available={24575,12288};assert(!owner.tryEnter());
    core::memory::available={24576,12287};assert(!owner.tryEnter());
@@ -111,6 +121,34 @@ int main(){
   restored();trace.clear();
  }
 
+ // Upload admission must reclaim idle task stacks before evaluating TLS headroom.
+ {ServiceWork service;
+  core::memory::available={27284,8180};onboardingPriority=true;trace.clear();
+  assert(!acquireUploadNetwork(30));assert(trace.empty());
+  onboardingPriority=false;reclaimMemory=true;
+  assert(acquireUploadNetwork(30));assert(trace=="anw");
+  releaseUploadNetwork();assert(!widget&&!agent);netStop=false;
+  reclaimMemory=false;core::memory::available={27284,8180};trace.clear();
+  const int beforeRequests=requests;
+  assert(!acquireUploadNetwork(30)); // Still too fragmented after handoff.
+  assert(trace=="anwWA" && !widget && !agent && requests>beforeRequests);
+  // Device reproduction: Camera exit leaves 23,800 free despite paused HTTP.
+  // Retiring widget_poll recovers its stack.
+  core::memory::available={23800,13300};reclaimWidgetMemory=true;trace.clear();
+  assert(acquireUploadNetwork(30));assert(trace=="anw");releaseUploadNetwork();
+  reclaimWidgetMemory=false;
+  // Actual 30-capture device failure: enough aggregate RAM, 12 bytes below
+  // generic contiguous admission. Only the retained/exclusive upload qualifies.
+  core::memory::available={39032,12276};
+  assert(!PeriodicWork::hasMemoryReserve());
+  {PeriodicWork generic;assert(!generic.tryEnter());}
+  assert(acquireUploadNetwork(30));releaseUploadNetwork();
+  core::memory::available={38856,11764}; // Original COM56 largest-block failure after stack reclamation.
+  assert(acquireUploadNetwork(30));releaseUploadNetwork();
+  core::memory::available={32767,12276};assert(!acquireUploadNetwork(30));
+  core::memory::available={39032,10239};assert(!acquireUploadNetwork(30));
+  netStop=false;core::memory::available={65536,32768};trace.clear();
+ }
  assert(kamiVoiceNetworkReady());onboardingPriority=true;assert(!kamiVoiceNetworkReady());onboardingPriority=false;assert(kamiVoiceNetworkReady());
  { PeriodicWork first,second;assert(first.tryEnter());assert(first.tryEnter());assert(!second.tryEnter());first.release();assert(second.tryEnter()); }
  { PeriodicWork after;assert(after.tryEnter());after.yieldIfNeeded(); }

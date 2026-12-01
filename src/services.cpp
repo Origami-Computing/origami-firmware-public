@@ -1,3 +1,5 @@
+#include "core/secrets.h"
+#include "services/onboarding_progress.h"
 #include "services/vibration.h"
 /**
  * @file services.cpp
@@ -57,6 +59,9 @@
 #include "services/imu_sensor_calibration.h"
 #include "core/board_bringup.h"
 #include "core/clock_retention.h"
+#include "core/sleep_wake.h"
+#include "hal/sleep_pins.h"
+#include "core/telemetry.h"
 #include "hal/hal_io.h"
 #include "hal/hal_power.h"
 #include "hal/fuel_gauge_workaround.h"
@@ -114,24 +119,20 @@ static uint32_t s_sleepTestWakeAt=0;
 static uint32_t s_shallowTestMs=0;
 void armSleepTestWake(uint32_t delayMs) { s_sleepTestWakeAt=millis()+delayMs; }
 #endif
-static bool sleepWakeRequested() {
+static bool testWakeDue() {
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     if(s_sleepTestWakeAt && (int32_t)(millis()-s_sleepTestWakeAt)>=0) return true;
 #endif
-    return wakeButtonHeld() || services::automation::shouldExitBatterySleepLoop();
+    return false;
+}
+static bool sleepWakeRequested() {
+    return testWakeDue() || wakeButtonHeld() || services::automation::shouldExitBatterySleepLoop();
 }
 
-static void holdDirectPinsForDeepSleep() {
-    pinMode(LCD_RESET_PIN, OUTPUT);
-    pinMode(LCD_CS_PIN, OUTPUT);
-    pinMode(SD_CS, OUTPUT);
-    digitalWrite(LCD_RESET_PIN, LOW);
-    digitalWrite(LCD_CS_PIN, HIGH);
-    digitalWrite(SD_CS, HIGH);
-    gpio_hold_en((gpio_num_t)LCD_RESET_PIN);
-    gpio_hold_en((gpio_num_t)LCD_CS_PIN);
-    gpio_hold_en((gpio_num_t)SD_CS);
-    gpio_deep_sleep_hold_en();
+// One read of all three expander ports. Reading every port also releases the
+// shared ~INT line, so a level-triggered wake cannot spin on a stale edge.
+static bool readSleepInputs(core::sleep_wake::Inputs& out) {
+    return hal::io::readExpanderInputs(&out.port0, &out.port1, &out.port2);
 }
 
 static void safeOffAccessoryOutputs() {
@@ -145,11 +146,14 @@ static void safeOffAccessoryOutputs() {
     hal::io::setStemmaPower(false);
     hal::io::setVibration(false);
     hal::io::setEnVsys(false);
-    pinMode(LCD_CS_PIN, OUTPUT);
-    pinMode(SD_CS, OUTPUT);
-    digitalWrite(LCD_CS_PIN, HIGH);
-    digitalWrite(SD_CS, HIGH);
+    hal::io::parkSwitchedRailInputs();
 }
+
+// Charger status lines are open drain and float on battery unless the board
+// biases them; SD detect follows VSYS, now off. Deep sleep wakes only on buttons
+// and the alarm timer, so park whichever of these floats.
+static constexpr uint32_t kDeepSleepParkCandidates =
+    (1u << IOX_CHARGER_PG) | (1u << IOX_CHARGER_CHG) | (1u << IOX_SD_DETECT);
 
 static void waitForPowerSwitchRelease() {
     Serial.println("[power-switch] waiting for SW1 release before deep sleep");
@@ -170,6 +174,7 @@ static uint64_t s_shutdownTestWakeUs = 0;
 
 // Radios paused and the root closed: switch accessories off and sleep. No return.
 [[noreturn]] static void enterDeepSleep(int64_t wakeEpoch) {
+    const uint8_t batteryPercent = hal::power::read().battery_percent;
     services::automation::prepareForBatterySleep();
     hal::ble::deinit();
     hal::wifi::powerDown();
@@ -178,6 +183,9 @@ static uint64_t s_shutdownTestWakeUs = 0;
     hal::sd::end();
 
     safeOffAccessoryOutputs();
+    delay(10);  // Let VSYS fall before testing SD detect against it.
+    const uint32_t parked = hal::io::parkFloatingInputs(kDeepSleepParkCandidates);
+    Serial.printf("[power-switch] parked floating inputs 0x%06lX\n", (unsigned long)parked);
     waitForPowerSwitchRelease();
     core::watchdog::unsubscribe();
 
@@ -190,8 +198,9 @@ static uint64_t s_shutdownTestWakeUs = 0;
     }
 #endif
     core::board::armDeepSleepWake(wakeEpoch);
-    const esp_err_t ext0 = esp_sleep_enable_ext0_wakeup(GPIO_NUM_1, 0);
-    holdDirectPinsForDeepSleep();
+    core::board::noteDeepSleepEntry(batteryPercent, parked);
+    const esp_err_t ext0 = hal::sleep_pins::armExpanderWake();
+    hal::sleep_pins::parkForRailsOff();
     Serial.printf("[power-switch] deep sleep now; wake on TCA_INT_N GPIO1 low, ext0=%d\n",
                   (int)ext0);
     core::time::prepareForDeepSleep();
@@ -291,18 +300,178 @@ bool servicePowerSwitch(uint32_t nowMs) {
 
 // Shallow sleep wakes instantly, so recently used devices stay in it; after this
 // long the battery matters more than wake time and it moves on to deep sleep.
-static constexpr uint32_t kShallowSleepMs = 30u * 60u * 1000u;
+static constexpr uint32_t kShallowSleepMs = 60u * 60u * 1000u;
+// Buttons and external power wake shallow sleep by expander interrupt, alarms
+// and the deep-sleep handoff by their own timer. This backstop also paces the
+// battery gauge; staying under 120 s keeps the host battery estimator from
+// re-anchoring on voltage between samples.
+static constexpr uint32_t kShallowBackstopMs = 60u * 1000u;
+// Timer-only cadence after an interrupt storm (an input that keeps toggling).
+static constexpr uint32_t kStormFallbackNapMs = 250u;
+// Screen-off upload drain: the longest Wi-Fi stays up for uploads, and how long
+// it may sit disconnected before the drain gives up.
+static constexpr uint32_t kUploadDrainMaxMs = 15u * 60u * 1000u;
+static constexpr uint32_t kUploadDrainOfflineMs = 60u * 1000u;
+static constexpr uint32_t kDarkPollMs = 100u;
+// Shallow sleep keeps a biased ~PG for instant plug-in wake; a floating one is
+// parked and plug-in is read from the gauge's charge current instead.
+static constexpr uint32_t kShallowSleepParkCandidates =
+    (1u << IOX_CHARGER_PG) | (1u << IOX_CHARGER_CHG);
 
 // Where deep sleep should aim its timer: 0 for nothing scheduled. False while an
-// alarm is too close to aim at or has no valid clock, so polling must ring it.
+// alarm is too close to aim at, so shallow sleep must ring it.
 static bool deepSleepWakeTarget(int64_t* wakeEpoch) {
     time_t fire = 0;
     *wakeEpoch = 0;
     if (!services::automation::nextScheduledFire(&fire)) return true;
-    if (!services::automation::wallClockSynced()) return false;
+    // Without a synced clock an alarm cannot ring in shallow sleep either
+    // (shouldExitBatterySleepLoop needs one), so staying shallow buys nothing.
+    if (!services::automation::wallClockSynced()) return true;
     if (core::time::scheduledWakeStageSeconds((int64_t)fire - (int64_t)time(nullptr)) <= 0) return false;
     *wakeEpoch = (int64_t)fire;
     return true;
+}
+
+// Milliseconds until the next alarm should ring, or -1 when none can.
+static int64_t msUntilAlarm() {
+    time_t fire = 0;
+    if (!services::automation::wallClockSynced() ||
+        !services::automation::nextScheduledFire(&fire)) return -1;
+    const int64_t seconds = (int64_t)fire - (int64_t)time(nullptr);
+    return seconds <= 0 ? 0 : seconds * 1000;
+}
+
+// Upload work that justifies keeping Wi-Fi up with the screen dark.
+static bool uploadWorkPending() {
+    auto* queue = services::uploads::readyQueue();
+    if (!queue) return false;
+    const auto c = queue->counts();
+    return core::sleep_wake::uploadDrainWanted(c.active, c.pending, c.retrying);
+}
+
+// Close the eyes and switch off what a dark device does not need. Wi-Fi is the
+// caller's decision. Undone by brightenAfterSleep().
+static void darkenForSleep() {
+    hal::display::clearContentArea(TFT_WHITE);
+    ui::home_eyes::sleepTransition(hal::display::tft());
+    // Fully deinit the NimBLE controller (not just stop advertising) before light
+    // sleep so the BT controller isn't running through the sleep transition — the
+    // documented coexistence abort cause. Brought back by the wifi-task reconcile
+    // on wake only if actually needed (provisioning).
+    hal::ble::deinit();
+    hal::display::setBacklight(false);
+    hal::display::setPanelSleep(true);
+    // Held in hardware reset; the wake chime's normal re-init releases it.
+    hal::audio::powerDownForSleep();
+    (void)hal::imu::setSleepMode(true);
+}
+
+static void brightenAfterSleep() {
+    hal::display::setPanelSleep(false);
+    hal::display::setBacklight(true);
+    (void)hal::imu::setSleepMode(false);
+}
+
+// One check while dark but awake (draining uploads or retrying the radio pause).
+static bool darkWakeRequested(core::sleep_wake::Inputs& before) {
+    core::sleep_wake::Inputs now = before;
+    if (readSleepInputs(now)) {
+        const auto wake = core::sleep_wake::classify(before, now, false);
+        before = now;
+        if (wake != core::sleep_wake::Wake::None) return true;
+    }
+    return testWakeDue() || services::automation::shouldExitBatterySleepLoop();
+}
+
+// Wait in the dark for up to waitMs. True if the user or an alarm ended sleep.
+static bool darkWait(core::sleep_wake::Inputs& before, uint32_t waitMs) {
+    const uint32_t start = millis();
+    while ((uint32_t)(millis() - start) < waitMs) {
+        vTaskDelay(pdMS_TO_TICKS(kDarkPollMs));
+        core::watchdog::feed();
+        if (darkWakeRequested(before)) return true;
+    }
+    return false;
+}
+
+// Screen off, Wi-Fi and the upload worker left running until no fresh upload
+// work remains. True if the user or an alarm woke the device meanwhile.
+static bool drainUploadsDark(core::sleep_wake::Inputs& before) {
+    const uint32_t start = millis();
+    uint32_t offlineSince = 0;
+    Serial.println("[sleep] screen off; Wi-Fi stays up for uploads");
+    for (;;) {
+        if (darkWait(before, 500u)) return true;
+        const uint32_t now = millis();
+        if (!uploadWorkPending()) {
+            Serial.printf("[sleep] uploads drained in %lu ms\n", (unsigned long)(now - start));
+            return false;
+        }
+        if (hal::wifi::connected()) {
+            offlineSince = 0;
+        } else if (!offlineSince) {
+            offlineSince = now ? now : 1;
+        } else if ((uint32_t)(now - offlineSince) >= kUploadDrainOfflineMs) {
+            Serial.println("[sleep] upload drain stopped: Wi-Fi offline");
+            return false;
+        }
+        if ((uint32_t)(now - start) >= kUploadDrainMaxMs) {
+            Serial.println("[sleep] upload drain stopped: time limit");
+            return false;
+        }
+    }
+}
+
+// Shared wake tail. network is null when Wi-Fi was never paused (woken during an
+// upload drain). watchdogParked says whether ui_task left the task watchdog.
+static void finishWake(services::background_network::RadioPause* network, bool watchdogParked) {
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    s_sleepTestWakeAt=0;
+#endif
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    hal::input::suppressUntilButtonsReleased();
+    if (watchdogParked) {
+        // Re-arm freeze-detection now that ui_task resumes normal looping.
+        core::watchdog::subscribe();
+    }
+    core::watchdog::feed();
+
+    brightenAfterSleep();
+    if (network) hal::wifi::restore();
+    hal::ble::restoreAfterSleep();
+
+    // The sleep loop has been reading the expander on this bus since the CPU
+    // woke, so a full bus restart (and its 100 ms of settling) is only needed
+    // when that read now fails.
+    uint8_t p0 = 0, p1 = 0, p2 = 0;
+    if (!hal::io::readExpanderInputs(&p0, &p1, &p2)) {
+        Wire.end();
+        Wire.begin(SDA_PIN, SCL_PIN);
+        delay(50);
+        if (hal::io::reinitAfterI2CRestart()) delay(50);
+    }
+    hal::io::restoreParkedInputs();
+
+    hal::input::resetRotaryEncoderPins();
+    hal::input::beginRotaryInterrupts();
+    hal::input::resyncRotaryQuadrature();
+
+    // Light sleep stopped I2S BCLK and the codec sat in reset, so its cached
+    // config is stale. Invalidate it so the first sound after wake — the boot
+    // chime here, and crucially a sleep-wake alarm ring — fully re-inits it.
+    hal::audio::invalidateForWake();
+
+    ui::kami_motion::reset();
+    NavHandler::instance().reenterRoot();
+    if (network) network->release();
+    sfx::play(sfx::kSfxBoot);
+    // Start AFTER blocking root/audio setup so the full wake sequence is visible.
+    ui::kami_motion::trigger(ui::kami_expression::Action::Wake,millis());
+    NavHandler::instance().armInputBlock(400u);
+    NavHandler::instance().invalidateChrome();
+    notifyUserActivity();
+    Serial.println("[services] wake from battery sleep -> root app");
 }
 
 bool doBatterySleep() {
@@ -319,14 +488,45 @@ bool doBatterySleep() {
 
     NavHandler::instance().prepareForSleep();
 
+    core::sleep_wake::Inputs inputs{0xFF, 0xFF, 0xFF};
+    (void)readSleepInputs(inputs);
+    bool dark = false;
+    if (hal::wifi::connected() && uploadWorkPending()) {
+        darkenForSleep();
+        dark = true;
+        // The C sleep hold may still be down; only a fresh press may wake.
+        while (readSleepInputs(inputs) && core::sleep_wake::buttonDown(inputs)) {
+            core::watchdog::feed();
+            delay(25);
+        }
+        hal::wifi::setScreenOffPowerSave(true);
+        const bool woken = drainUploadsDark(inputs);
+        hal::wifi::setScreenOffPowerSave(false);
+        if (woken) {
+            finishWake(nullptr, false);
+            return true;
+        }
+    }
+
     services::background_network::RadioPause network;
-    const auto paused = network.acquire();
+    auto paused = network.acquire();
+    // Already dark: a briefly busy consumer gets a few more chances rather than
+    // flashing the screen back on.
+    for (uint8_t retry = 0; dark && paused != services::background_network::RadioPause::Result::Acquired &&
+                            retry < 5; ++retry) {
+        if (darkWait(inputs, 2000u)) {
+            finishWake(nullptr, false);
+            return true;
+        }
+        paused = network.acquire();
+    }
     if (paused != services::background_network::RadioPause::Result::Acquired) {
         Serial.printf("[services] sleep deferred: background %s busy\n",
                       services::background_network::resultName(paused));
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
         s_sleepTestWakeAt = 0;
 #endif
+        if (dark) brightenAfterSleep();
         NavHandler::instance().reenterRoot();
         NavHandler::instance().armInputBlock(400u);
         hal::input::suppressUntilButtonsReleased();
@@ -336,19 +536,8 @@ bool doBatterySleep() {
     Serial.println("[services] sleep network quiescent");
     services::automation::prepareForBatterySleep();
 
-    hal::display::clearContentArea(TFT_WHITE);
-    ui::home_eyes::sleepTransition(hal::display::tft());
-
-    // Fully deinit the NimBLE controller (not just stop advertising) before light
-    // sleep so the BT controller isn't running through the sleep transition — the
-    // documented coexistence abort cause. Brought back by the wifi-task reconcile
-    // on wake only if actually needed (provisioning). NOTE: deliberately do NOT
-    // touch the audio codec/I2S here — tearing it down left the codec-mode cache
-    // stale on wake so the speaker amp never re-enabled (audio went dead).
-    hal::ble::deinit();
+    if (!dark) darkenForSleep();
     hal::wifi::stop();
-    hal::display::setBacklight(false);
-    hal::imu::pollWakeUp();
 
     // Ignore a stuck-low button read left over from the wake gesture.
     // The power-off hold must be released before it can count as a new wake.
@@ -374,43 +563,62 @@ bool doBatterySleep() {
             vTaskDelay(pdMS_TO_TICKS(150));
         }
     } else {
-        // TODO(rev4): IMU INT1 is on the expander (P05), not an ESP GPIO, so
-        // wakeUpIntPin() is -1 and ext0 wake is unavailable — needs a rethink
-        // (e.g. wake on the expander ~INT line, or a timer-only wake). Guard the
-        // call so we never pass an invalid pin to esp_sleep_enable_ext0_wakeup.
-        const int imuWakePin = hal::imu::wakeUpIntPin();
-        if (imuWakePin >= 0) {
-            esp_err_t ext0 = esp_sleep_enable_ext0_wakeup((gpio_num_t)imuWakePin, 1);
-            if (ext0 != ESP_OK) {
-                Serial.printf("[services] WARN: ext0 wake setup failed (%d)\n", (int)ext0);
-            }
-        } else {
-            Serial.println("[services] rev4: no IMU ext0 wake pin — timer/button wake only");
-            // The 150 ms tick can miss a tap; the expander line wakes on the press.
-            (void)esp_sleep_enable_ext0_wakeup(GPIO_NUM_1, 0);
-        }
-
+        // Event-driven: the expander's shared ~INT (GPIO1, ext0) wakes on any
+        // input edge; the timer covers alarms, the deep-sleep handoff and the
+        // battery-gauge backstop. No fixed-rate polling.
         const uint32_t shallowStartMs = millis();
+        uint32_t lastGaugeMs = shallowStartMs;
+        uint32_t stormStartMs = shallowStartMs;
+        uint8_t stormWakes = 0;
+        bool timerOnly = false;
+        const uint32_t parked = hal::io::parkFloatingInputs(kShallowSleepParkCandidates);
+        const bool pgParked = parked & (1u << IOX_CHARGER_PG);
+        LOGI("sleep", "shallow sleep parked floating inputs 0x%06lX", (unsigned long)parked);
+        (void)readSleepInputs(inputs);
         for (;;) {
-            esp_sleep_enable_timer_wakeup(150ULL * 1000ULL);
+            const uint32_t elapsed = millis() - shallowStartMs;
+            const uint32_t nap = core::sleep_wake::napMs(
+                elapsed, shallowLimitMs, timerOnly ? kStormFallbackNapMs : kShallowBackstopMs,
+                msUntilAlarm());
+            esp_sleep_enable_timer_wakeup((uint64_t)nap * 1000ULL);
+            if (timerOnly) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+            else (void)hal::sleep_pins::armExpanderWake();
             esp_light_sleep_start();
-            const bool expanderWake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
-            if (expanderWake) (void)hal::imu::pollWakeUp();
-            const bool buttonDown = wakeButtonHeld();
-            if (expanderWake) {
-                // Reading every port releases the shared line; otherwise a charger
-                // edge would hold it low and spin this loop.
-                uint8_t p0 = 0, p1 = 0, p2 = 0;
-                (void)hal::io::readExpanderInputs(&p0, &p1, &p2);
+            const bool interruptWake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+
+            core::sleep_wake::Inputs now = inputs;
+            if (readSleepInputs(now)) {
+                const auto wake = core::sleep_wake::classify(inputs, now, interruptWake);
+                inputs = now;
+                if (wake != core::sleep_wake::Wake::None) {
+                    Serial.printf("[sleep] wake: %s\n",
+                                  wake == core::sleep_wake::Wake::Button ? "button" : "power");
+                    break;
+                }
             }
-            if (buttonDown) break;
-            hal::power::Status pw = hal::power::read();
-            bool pluggedIn = hal::power::externalPowerPresent(pw);
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-            if (shallowTest) pluggedIn = false;
-#endif
-            if (pluggedIn) break;
-            if (sleepWakeRequested()) break;
+            if (interruptWake && !timerOnly) {
+                // Some input that never classifies as a wake keeps toggling.
+                if ((uint32_t)(millis() - stormStartMs) > core::sleep_wake::kInterruptStormWindowMs) {
+                    stormStartMs = millis();
+                    stormWakes = 0;
+                }
+                if (++stormWakes > core::sleep_wake::kInterruptStormWakes) {
+                    timerOnly = true;
+                    Serial.printf("[sleep] expander interrupt storm p0=%02X p1=%02X p2=%02X; timer-only naps\n",
+                                  inputs.port0, inputs.port1, inputs.port2);
+                }
+            }
+            if (testWakeDue() || services::automation::shouldExitBatterySleepLoop()) break;
+            if ((uint32_t)(millis() - lastGaugeMs) >= kShallowBackstopMs) {
+                (void)hal::power::read();  // Battery gauge sample for the sleep account.
+                lastGaugeMs = millis();
+                hal::power::FuelGaugeTelemetry gauge{};
+                if (pgParked && hal::power::readFuelGauge(gauge) &&
+                    core::sleep_wake::gaugeShowsCharging(gauge.current_ma)) {
+                    Serial.printf("[sleep] wake: power (gauge %d mA)\n", (int)gauge.current_ma);
+                    break;
+                }
+            }
             int64_t wakeEpoch = 0;
             if ((uint32_t)(millis() - shallowStartMs) >= shallowLimitMs &&
                 deepSleepWakeTarget(&wakeEpoch)) {
@@ -423,51 +631,7 @@ bool doBatterySleep() {
         }
     }
 
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-    s_sleepTestWakeAt=0;
-#endif
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
-    hal::input::suppressUntilButtonsReleased();
-    // Re-arm freeze-detection now that ui_task resumes normal looping.
-    core::watchdog::subscribe();
-    core::watchdog::feed();
-
-    hal::display::setBacklight(true);
-    hal::wifi::restore();
-    hal::ble::restoreAfterSleep();
-
-    // The sleep loop has been reading the expander on this bus since the CPU
-    // woke, so a full bus restart (and its 100 ms of settling) is only needed
-    // when that read now fails.
-    uint8_t p0 = 0, p1 = 0, p2 = 0;
-    if (!hal::io::readExpanderInputs(&p0, &p1, &p2)) {
-        Wire.end();
-        Wire.begin(SDA_PIN, SCL_PIN);
-        delay(50);
-        if (hal::io::reinitAfterI2CRestart()) delay(50);
-    }
-    hal::imu::pollWakeUp();
-
-    hal::input::resetRotaryEncoderPins();
-    hal::input::beginRotaryInterrupts();
-    hal::input::resyncRotaryQuadrature();
-
-    // Light sleep stopped I2S BCLK, so the codec PLL lost lock and its DAC config
-    // is stale even though the cache says "ready". Invalidate it so the first sound
-    // after wake — the boot chime here, and crucially a sleep-wake alarm ring —
-    // fully re-inits the codec and actually produces audio.
-    hal::audio::invalidateForWake();
-
-    ui::kami_motion::reset();
-    NavHandler::instance().reenterRoot();
-    network.release();
-    sfx::play(sfx::kSfxBoot);
-    // Start AFTER blocking root/audio setup so the full wake sequence is visible.
-    ui::kami_motion::trigger(ui::kami_expression::Action::Wake,millis());
-    NavHandler::instance().armInputBlock(400u);
-    NavHandler::instance().invalidateChrome();
-    notifyUserActivity();
-    Serial.println("[services] wake from battery sleep -> root app");
+    finishWake(&network, true);
     return true;
 }
 
@@ -579,7 +743,13 @@ bool startBackgroundTasks() {
     // these tasks. Let the guarded service tick admit the worker; direct start
     // would cancel that reservation's stop and occupy the capture stack.
     services::net_poll::requestStart();
-    widgets::sync::startPolling();
+    // Without a saved network this is first-time phone setup, which needs its
+    // internal RAM for Wi-Fi beside BLE. Widget storage starts the poller on
+    // demand (installs), and nothing can be synced before Wi-Fi exists.
+    // Phone setup (no network yet, or onboarding unfinished) needs the internal
+    // RAM for Wi-Fi beside BLE; the poller starts on first use instead.
+    if (core::secrets::wifiNetworkCount() > 0 && services::onboarding_progress::load().completed)
+        widgets::sync::startPolling();
     return true;
 }
 
