@@ -20,6 +20,7 @@ defines=source[source.index('#define BLE_SVC_NOTIFY_UUID'):source.index('namespa
 state=source[source.index('NimBLEServer* s_server'):source.index('// ---- BLE callbacks')]
 state+=transfer[transfer.index('enum class FileState'):transfer.index('bool start()')]
 helper=function('bool start()',transfer)+function('void stop()',transfer)+helper
+reserve=source[source.index('static constexpr size_t kControllerBlock'):source.index('bool init(const char* device_name) {')]
 prelude=r'''
 #include "hal/hal_ble.h"
 using hal::ble::FileWrite; using hal::ble::FileReceiver;
@@ -61,12 +62,28 @@ struct NimBLEServer{
 struct NimBLEAdvertising{void setName(const char*){}void addServiceUUID(const char*){}void start(){events.emplace_back("advertise");}};
 struct NimBLEDevice{
  static void init(const char*){assert(live.size()==3);events.emplace_back("BLE init");}
- static void setMTU(int n){assert(n==256);}
+ static void setMTU(int n){assert(n==517);}
  static NimBLEServer* createServer(){static NimBLEServer s;return &s;}
  static NimBLEAdvertising* getAdvertising(){static NimBLEAdvertising a;return &a;}
  static void deinit(bool release){assert(release&&live.size()==3);events.emplace_back("BLE stop");}
 };
 namespace NIMBLE_PROPERTY {constexpr int WRITE=1,WRITE_NR=2;}
+// Kami Link helpers live outside the extracted init/deinit; stub them here.
+// Lifecycle lock stand-in: single-threaded host test, so it always holds.
+using TickType_t=unsigned;constexpr TickType_t portMAX_DELAY=~0u;
+struct LifecycleGuard{bool held=true;explicit LifecycleGuard(TickType_t){}};
+#include <atomic>
+constexpr int MALLOC_CAP_INTERNAL=1,MALLOC_CAP_8BIT=2;
+int holds=0;std::set<void*> holdPtrs;void* heap_caps_malloc(size_t n,int){char* p=new char[n];if(n>=0x7800){++holds;holdPtrs.insert(p);}return p;}void heap_caps_free(void* p){if(p){if(holdPtrs.erase(p))--holds;delete[] static_cast<char*>(p);}}
+unsigned heap_caps_get_free_size(int){return 1;}unsigned largestBlock=0x10000;unsigned heap_caps_get_largest_free_block(int){return largestBlock;}
+std::atomic<bool> s_suspended{false};char s_name[24]="Kami-TEST";constexpr int kLinkMtu=517;
+bool linkStorage=true;int linkCreates=0,linkCloses=0;
+bool ensureLinkStorage(){return linkStorage;}
+const char* linkName(const char*){return s_name;}
+void configureSecurity(){}
+void createLinkService(NimBLEServer*){++linkCreates;}
+void advertise(NimBLEService*){events.emplace_back("advertise");}
+void closeLink(){++linkCloses;}
 '''
 checks=r'''
 void receive(FileWrite,const uint8_t*,size_t){}
@@ -75,6 +92,17 @@ RECEIVER_TABLE
 int main(){
  assert(!init("unconfigured")&&allocationIndex==0);
  ::configureFileReceiver(receiver);
+ // No 30 KB controller block: refuse before allocating or touching NimBLE
+ // (the controller asserts instead of failing), then succeed once it exists.
+ largestBlock=0x7800;allocationIndex=0;events.clear();
+ assert(!init("test")&&!s_started&&allocationIndex==0&&events.empty()&&live.empty());
+ largestBlock=0x10000;
+ // Phone setup: a stop keeps the controller block reserved; the next start
+ // hands it back; leaving setup frees it.
+ setReserveWhileStopped(true);assert(init("hold"));deinit();assert(holds==1);
+ assert(init("hold"));assert(holds==0);deinit();assert(holds==1);
+ setReserveWhileStopped(false);assert(holds==0);deinit();assert(holds==0);linkCreates=linkCloses=0;
+ events.clear();
  // All seven failure combinations, followed by successful retry and shutdown.
  for(int mask=1;mask<8;++mask){
   failMask=mask;allocationIndex=0;events.clear();
@@ -98,6 +126,9 @@ int main(){
   assert(!s_notifPending&&s_fileState==FileState::Idle&&!s_filePath[0]&&!s_fileLastActivityMs&&!s_connCount);
   const auto after=events.size();deinit();assert(events.size()==after);
  }
+ assert(linkCreates==7&&linkCloses==7); // one link service per started session, closed before NimBLE stops
+ linkStorage=false;allocationIndex=0;events.clear();assert(!init("no-link")&&allocationIndex==0&&events.empty());linkStorage=true;
+ s_suspended=true;assert(!init("held")&&allocationIndex==0);s_suspended=false;
  for(int i=0;i<1000;++i){
   allocationIndex=0;events.clear();writes.clear();
   assert(init("repeat"));deinit();assert(live.empty());
@@ -109,6 +140,6 @@ checks=checks.replace('RECEIVER_TABLE',transfer[transfer.index('const hal::ble::
 with tempfile.TemporaryDirectory(prefix='kami-ble-init-') as directory:
     path=Path(directory);cpp=path/'check.cpp';binary=path/'check'
     callbacks=source[source.index('static ServerCB s_serverCallbacks;'):source.index('// ---- main-loop processing')]
-    cpp.write_text(prelude+defines+state+callbacks+helper+function('void configureFileReceiver(const FileReceiver& receiver)')+function('bool init(const char* device_name)')+function('void deinit()')+checks)
+    cpp.write_text(prelude+defines+state+callbacks+helper+function('void configureFileReceiver(const FileReceiver& receiver)')+reserve+function('bool init(const char* device_name)')+function('void deinit()')+function('void setReserveWhileStopped(bool reserve)')+checks)
     subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(ROOT/'include'),str(cpp),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

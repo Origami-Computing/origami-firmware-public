@@ -43,7 +43,7 @@ class UploadQueue {public:
  void watchDelivery(const char*);Delivery delivery(const char*)const;
  uint32_t m_nextNetworkRetryAt=0;
  char m_forcedItemId[24]{},m_inFlightId[24]{},m_inFlightPath[96]{},m_lastStatus[64]{};
- uint32_t m_confirmedCount=0;
+ uint32_t m_confirmedCount=0,m_confirmedPhotos=0;
  int requests=0,saves=0;std::function<void()> duringUpload;
  UploadResult result{UploadResultKind::HttpResponse,200,true,0};
  UploadResult uploadWithGalleryReceipt(QueueItem& item){++requests;assert(!strcmp(m_inFlightId,item.id));if(duringUpload)duringUpload();assert(!strcmp(m_inFlightId,item.id));strcpy(item.lastError,"injected");return result;}

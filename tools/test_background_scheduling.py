@@ -40,6 +40,7 @@ namespace motion {void beforeStage(Stage,Stage){}}
 struct Frame {
  uint32_t now; Stage prevStageForIdle=Eyes; Stage stage=Eyes; int depth=1;
  bool wifi=true,hold=false,remote=false,admit=true,delegated=false;
+ bool handsFree=false,handsFreeReady=false;
  Frame(uint32_t t,Stage s=Eyes,int d=1,bool w=true,bool h=false,bool r=false,bool a=true)
  :now(t),stage(s),depth(d),wifi(w),hold(h),remote(r),admit(a){}
 };
@@ -68,6 +69,8 @@ namespace watchdog {void subscribe(){}void feed(){++feeds;}}
 namespace services {
 // Latency telemetry is independent of the scheduling policy under test.
 namespace agent_latency {void fail(){} void cancel(){} void replyReady(){}}
+// No reply speech plays in these frames; goTo stops it on Eyes/Error.
+namespace agent_speech {bool busy(){return false;} void stop(){}}
 namespace automation {
  bool otaUpdateRequested(){return current.remote;}
  void clearOtaRequest(){++clears;events.push_back("clear");}

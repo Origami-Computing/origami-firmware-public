@@ -6,7 +6,7 @@ from pathlib import Path
 import os, subprocess, tempfile, sys, argparse
 parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("--thread-sanitizer",action="store_true");args=parser.parse_args()
 ROOT=Path(__file__).resolve().parents[1]
-JSON=Path(os.environ.get('ARDUINOJSON_SRC', ROOT/'.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src'))
+JSON=Path(os.environ.get('ARDUINOJSON_SRC', ROOT/'.pio/libdeps/esp32-s3-menu-n16r8/ArduinoJson/src'))
 with tempfile.TemporaryDirectory() as directory:
     p=Path(directory)
     def write(name,text):
@@ -45,6 +45,8 @@ inline void mbedtls_sha256_free(mbedtls_sha256_context*){}
 inline int mbedtls_sha256_starts_ret(mbedtls_sha256_context* c,int){return CC_SHA256_Init(c)==1?0:-1;}
 inline int mbedtls_sha256_update_ret(mbedtls_sha256_context* c,const unsigned char* p,size_t n){return CC_SHA256_Update(c,p,n)==1?0:-1;}
 inline int mbedtls_sha256_finish_ret(mbedtls_sha256_context* c,unsigned char* p){return CC_SHA256_Final(p,c)==1?0:-1;}
+inline int mbedtls_sha256_ret(const unsigned char* p,size_t n,unsigned char* out,int){mbedtls_sha256_context c;
+  return mbedtls_sha256_starts_ret(&c,0)||mbedtls_sha256_update_ret(&c,p,n)||mbedtls_sha256_finish_ret(&c,out)?-1:0;}
 ''')
     write('hal/hal_sd.h',r'''#pragma once
 #include <stddef.h>
@@ -79,13 +81,13 @@ int writes=0,failWrite=0,cancelPoint=0,checkpoints=0;
 size_t cut=SIZE_MAX;uint64_t space=1024*1024;
 namespace hal { namespace app_storage {
 std::string key(Medium m,const char* path){return std::to_string(int(m))+":"+path;}
-bool flashStore=false;bool hasFlashStore(){return flashStore;}
 unsigned blankInits=0;Result initializeBlankFlash(Cancel){++blankInits;if(offline)return Result::Unavailable;blankFlash=false;return Result::Ok;}
+bool flashStore=true;bool hasFlashStore(){return flashStore;}
 Result mount(Medium m){return offline||(blankFlash&&m==Medium::Flash)?Result::Unavailable:Result::Ok;}
 Result mkdir(Medium,const char*){return Result::Ok;}
 Result freeBytes(Medium,uint64_t& n){n=space;return Result::Ok;}
 Result read(Medium m,const char* path,uint8_t* out,size_t cap,size_t& n){n=0;if(ioRead)return Result::Io;auto it=files.find(key(m,path));if(it==files.end())return Result::Missing;
- if(it->second.size()>cap)return Result::TooLarge;n=it->second.size();if(n)memcpy(out,it->second.data(),n);return Result::Ok;}
+ if(it->second.size()>cap)return Result::TooLarge;n=it->second.size();memcpy(out,it->second.data(),n);return Result::Ok;}
 Result write(Medium m,const char* path,const uint8_t* in,size_t n,Cancel cancel){if(cancel&&cancel())return Result::Cancelled;
  ++writes;auto& bytes=files[key(m,path)];size_t actual=writes==failWrite?std::min(n,cut):n;bytes.assign(in,in+actual);
  if(corruptWrite&&actual)bytes.back()^=1;
@@ -114,6 +116,7 @@ Result download(core::app_store::Download&,Package& out,Cancel cancel){
  return pack("qr-app","QR App","1","function widget.start() end",27,"{}",2,out);
 }
 bool workerAvailable=true;bool startPolling(){return workerAvailable;}void requestPoll(){}
+int syncFromBackend(char*,size_t){return 0;}
 int syncOne(const char*,const char*,char*,size_t,services::custom_apps::Identity*){return 0;}
 }}
 bool cancel(){return ++checkpoints==cancelPoint;}
@@ -264,11 +267,25 @@ int main(){
  assert(strcmp(installed.origin,"local")&& !strcmp(installed.id,"qr-app"));expectVersion(installed,"1");
  ticket=jobs::requestDownload(qr.c_str());assert(ticket);jobs::process(nullptr);
  assert(jobs::take(ticket,result,nullptr,nullptr,&installed)&&result==Result::Ok);
- assert(installed.medium==Medium::Sd);expectVersion(installed,"1");
- // With the customapps partition (USB-flashed table), downloads go to internal flash.
- hal::app_storage::flashStore=true;ticket=jobs::requestDownload(qr.c_str());assert(ticket);jobs::process(nullptr);
- assert(jobs::take(ticket,result,nullptr,nullptr,&installed)&&result==Result::Ok&&installed.medium==Medium::Flash);
- hal::app_storage::flashStore=false;
+ assert(installed.medium==Medium::Flash);expectVersion(installed,"1");
+ // A Kami whose partition table predates customapps (updated over the air) keeps SD.
+ hal::app_storage::flashStore=false;ticket=jobs::requestDownload(qr.c_str());assert(ticket);jobs::process(nullptr);
+ assert(jobs::take(ticket,result,nullptr,nullptr,&installed)&&result==Result::Ok&&installed.medium==Medium::Sd);
+ hal::app_storage::flashStore=true;
+ // Phone-delivered bytes (Kami Link app.push): hash-pinned, store identity, no network.
+ Package pushed;assert(pack("pushed-app","Pushed","1","return {}",9,nullptr,0,pushed)==Result::Ok);
+ uint8_t pushedHash[32];digest(pushed.bytes,pushed.size,pushedHash);
+ char pushedHex[65];for(int i=0;i<32;++i)snprintf(pushedHex+i*2,3,"%02x",pushedHash[i]);
+ const char* pushedUrl="https://apps.example.com/pushed.kapp";
+ assert(!jobs::requestReceived(pushed.bytes,pushed.size,"http://bad",pushedHex));
+ assert(!jobs::requestReceived(pushed.bytes,pushed.size,pushedUrl,"abc"));
+ ticket=jobs::requestReceived(pushed.bytes,pushed.size,pushedUrl,std::string(64,'a').c_str());
+ assert(ticket&&jobs::pending()&&!jobs::networkPending());
+ jobs::process(nullptr);assert(jobs::take(ticket,result)&&result==Result::Corrupt);
+ ticket=jobs::requestReceived(pushed.bytes,pushed.size,pushedUrl,pushedHex);assert(ticket&&!jobs::networkPending());
+ pauseDownload=true;jobs::process(workerPaused);assert(jobs::pending()&&!jobs::take(ticket,result));pauseDownload=false;
+ jobs::process(nullptr);assert(jobs::take(ticket,result,nullptr,nullptr,&installed)&&result==Result::Ok);
+ assert(!strcmp(installed.id,"pushed-app")&&strcmp(installed.origin,"local"));expectVersion(installed,"1");
  // Real USB adapter drives the real job owner and store, without a serial device.
  Print serial;
  auto command=[&](const std::string& line){serial.output.clear();assert(tooling::handleCustomAppCommand(line.c_str(),serial));return serial.output;};

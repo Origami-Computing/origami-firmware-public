@@ -66,6 +66,8 @@ void setHealthSnapshot(const char* json);
 bool stopRequested();
 /** TLS boundary: cancel only this worker's handshake after a stop request. */
 bool cancelHandshakeForCurrentTask();
+/** TLS boundary: identify the registered periodic worker, not another caller. */
+bool isCurrentWorker();
 
 }  // namespace net_poll
 }  // namespace services

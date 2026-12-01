@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess,tempfile,os
 ROOT=Path(__file__).resolve().parents[1]
-JSON=Path(os.environ.get('ARDUINOJSON_SRC',ROOT/'.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src'))
+JSON=Path(os.environ.get('ARDUINOJSON_SRC',ROOT/'.pio/libdeps/esp32-s3-menu-n16r8/ArduinoJson/src'))
 with tempfile.TemporaryDirectory() as directory:
  p=Path(directory)
  (p/'esp_heap_caps.h').write_text('''#pragma once
@@ -45,8 +45,8 @@ BackendResult request(BackendOperation op,const core::secrets::BackendRequest&,c
  if(changeDuringRequest)++config.revision;
  return {expected.outcome,expected.code};
 }
-TransferResult transfer(const char*,const char*,Resume& r,const core::video_upload::Response& admission,bool (*check)(void*),void* context){
- assert(check(context)&&admission.hasUpload&&r.session[0]&&r.media.bytes);assert(!strcmp(persisted.endpoint,r.endpoint));++transfers;if(createUrl&&!r.location[0]){strcpy(r.location,"https://storage.invalid/storage/v1/upload/resumable/sign/new");persisted=r;if(cancelAfterCreate)stopped=true;return {Transfer::Progress,201};}return transferred;
+TransferResult transfer(const char*,const char*,Resume& r,const core::video_upload::Response& admission,bool (*check)(void*),void* context,void (*progress)(void*,uint32_t,uint32_t)){
+ assert(check(context)&&admission.hasUpload&&r.session[0]&&r.media.bytes);if(progress)progress(context,40,r.media.bytes);assert(!strcmp(persisted.endpoint,r.endpoint));++transfers;if(createUrl&&!r.location[0]){strcpy(r.location,"https://storage.invalid/storage/v1/upload/resumable/sign/new");persisted=r;if(cancelAfterCreate)stopped=true;return {Transfer::Progress,201};}return transferred;
 }
 }}
 bool checkpoint(void*){return !stopped;}
@@ -103,6 +103,9 @@ int main(){
  reset();noMemory=true;assert(run().step==Step::Deferred);
  reset();stopped=true;assert(run().step==Step::Cancelled);
  reset();reply(BackendOperation::Status);reply(BackendOperation::Admit);transferred={Transfer::Cancelled,0};assert(run().step==Step::Cancelled);
+ {reset();reply(BackendOperation::Status);reply(BackendOperation::Admit);uint32_t seen[2]={0,0};
+  auto result=advance("VID_test.avi","/videos/VID_test.avi",checkpoint,seen,[](void* c,uint32_t sent,uint32_t total){auto* s=static_cast<uint32_t*>(c);s[0]=sent;s[1]=total;});
+  assert(result.step==Step::Progress&&seen[0]==40&&seen[1]==100&&!allocations);}
  puts("PASS actual video coordinator: identity/session persistence, scoped renewal, verification, lost recovery, URL expiry, cancellation and account changes");
 }
 ''')

@@ -22,6 +22,9 @@ static bool matches(const char* path,bool cancelled) {
        !hal::sd::fileInfo(path,bytes,modified) ||
        !describe(path,account,bytes,modified,marker,expected)) return false;
     if(cancelled) {if(strlen(marker)+5>=sizeof(marker))return false;strcat(marker,".hold");}
+    // Missing receipts are the normal pending state, not an SD read failure.
+    // Avoid the SDK's error logging for an expected absent optional marker.
+    if(!hal::sd::exists(marker)) return false;
     const size_t n=hal::sd::readFile(marker,actual,sizeof(actual));
     return n==strlen(expected) && !memcmp(actual,expected,n);
 }

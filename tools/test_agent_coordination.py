@@ -22,7 +22,7 @@ extern SerialStub Serial;
         write('freertos/FreeRTOS.h', '#define pdMS_TO_TICKS(x) (x)\n')
         write('freertos/task.h', '#include <stdint.h>\nusing TaskHandle_t=void*;\nTaskHandle_t xTaskGetCurrentTaskHandle();\nvoid vTaskDelay(uint32_t);\n')
         write('esp_arduino_version.h', '#define ESP_ARDUINO_VERSION_VAL(a,b,c) ((a)*10000+(b)*100+(c))\n#define ESP_ARDUINO_VERSION ESP_ARDUINO_VERSION_VAL(2,0,17)\n')
-        write('mbedtls/ssl.h', '#pragma once\nstruct mbedtls_ssl_context {};\n#define MBEDTLS_ERR_SSL_INTERNAL_ERROR -0x6C00\n')
+        write('mbedtls/ssl.h', '#pragma once\nstruct mbedtls_ssl_config {int transport=0;};\nstruct mbedtls_ssl_context {const mbedtls_ssl_config* conf=nullptr;int state=0;};\n#define MBEDTLS_SSL_TRANSPORT_STREAM 0\n#define MBEDTLS_SSL_HANDSHAKE_OVER 16\n#define MBEDTLS_ERR_SSL_WANT_READ -0x6900\nint mbedtls_ssl_handshake_step(mbedtls_ssl_context*);\n#define MBEDTLS_ERR_SSL_INTERNAL_ERROR -0x6C00\n')
         write('main.cpp', r'''
 #include "services/agent_coordination.h"
 #include <Arduino.h>
@@ -31,8 +31,8 @@ extern SerialStub Serial;
 #include <functional>
 #include <type_traits>
 #include <mbedtls/ssl.h>
-bool pollCancel=false;
-namespace services {namespace net_poll {bool cancelHandshakeForCurrentTask(){return pollCancel;}}}
+bool pollCancel=false, pollWorker=false;
+namespace services {namespace net_poll {bool cancelHandshakeForCurrentTask(){return pollCancel;} bool isCurrentWorker(){return pollWorker;}}}
 namespace control=services::agent_coordination;
 SerialStub Serial;
 uint32_t now=0; bool workerResponds=false;
@@ -42,6 +42,8 @@ void* task=&otherIdentity;
 void* xTaskGetCurrentTaskHandle() { return task; }
 int calls=0, result=0;
 mbedtls_ssl_context context;
+int steps=0, stepResult=0;
+int mbedtls_ssl_handshake_step(mbedtls_ssl_context* ssl){++steps;if(!stepResult)++ssl->state;return stepResult;}
 extern "C" int __wrap_mbedtls_ssl_handshake(mbedtls_ssl_context*);
 extern "C" int __real_mbedtls_ssl_handshake(mbedtls_ssl_context* ssl) {
     assert(ssl==&context); ++calls; return result;
@@ -67,6 +69,17 @@ void vTaskDelay(uint32_t ms) {
     }
 }
 int main() {
+    mbedtls_ssl_config config;context.conf=&config;pollWorker=true;
+    // Each stage returns to Arduino for its deadline check, without declaring
+    // a partially negotiated connection successful. Fatal and WANT errors survive.
+    for(int i=0;i<16;++i)assert(__wrap_mbedtls_ssl_handshake(&context)==(i==15?0:MBEDTLS_ERR_SSL_WANT_READ));
+    assert(steps==16&&calls==0);
+    assert(__wrap_mbedtls_ssl_handshake(&context)==0&&steps==16);
+    context.state=0;
+    for(int code:{-0x6900,-0x6880,-0x7000}){stepResult=code;assert(__wrap_mbedtls_ssl_handshake(&context)==code);}
+    pollCancel=true;int before=steps;assert(__wrap_mbedtls_ssl_handshake(&context)==MBEDTLS_ERR_SSL_INTERNAL_ERROR&&steps==before);
+    pollCancel=false;pollWorker=false;context.conf=nullptr;
+
     using Pause=control::TransportPause;
     static_assert(!std::is_copy_constructible<Pause>::value,"pause ownership is unique");
     static_assert(!std::is_move_constructible<Pause>::value,"addresses retain ownership");

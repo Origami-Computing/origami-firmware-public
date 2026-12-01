@@ -33,7 +33,7 @@ public:
 namespace core {namespace wifi_qr {struct Credentials {int marker;};}}
 namespace hal { namespace wifi {
 enum class QrPhase { Preparing, Scanning, Connecting, Failed }; struct QrStatus {uint32_t id;QrPhase phase;};
-uint32_t requestQrScan();QrStatus qrStatus();void releaseQrSession(uint32_t);
+uint32_t requestQrScan(bool=false);QrStatus qrStatus();void releaseQrSession(uint32_t);
 bool requestQrJoin(uint32_t,const core::wifi_qr::Credentials&,uint32_t);
 } }
 ''')
@@ -77,7 +77,7 @@ bool scanBusy(){return busy;}
 bool submitForScanCenterCrop(int w,int h){assert(borrowed&&w==320&&h==240);trace+='Q';return submit;}
 } }
 namespace hal { namespace wifi {
-uint32_t requestQrScan(){trace+='I';return 42;}
+uint32_t requestQrScan(bool retain){trace+=retain?'R':'I';return 42;}
 QrStatus qrStatus(){return status;}
 void releaseQrSession(uint32_t id){assert(id==42&&stop&&!live);trace+='L';}
 bool requestQrJoin(uint32_t id,const core::wifi_qr::Credentials& c,uint32_t now){

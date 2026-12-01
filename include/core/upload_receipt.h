@@ -15,17 +15,33 @@ bool readReceiptBody(ReadByte readByte, char* body, size_t capacity, size_t& len
     length=0;
     char line[LineCapacity];
     size_t envelopeBytes=0;
-    auto readLine=[&]() {
+    auto readLine=[&](bool allowLongHeader=false) {
         size_t n=0;
+        bool overflow=false;
+        int previous=-1;
         for (;;) {
             const int c=readByte();
             if (c<0 || ++envelopeBytes>4096) return false;
             if (c=='\n') {
-                if (!n || line[n-1]!='\r') return false;
-                line[n-1]=0; return true;
+                if (previous!='\r') return false;
+                if (!overflow) { line[n-1]=0; return true; }
+                // Proxy telemetry headers (e.g. Report-To) can exceed this
+                // scratch buffer. Discard their values within the same total
+                // envelope budget, without truncating a framing/encoding field.
+                line[n]=0;
+                if (!allowLongHeader) return false;
+                char* colon=strchr(line,':');
+                if (!colon || colon==line) return false;
+                *colon=0;
+                const bool framing=!strcasecmp(line,"Content-Length") ||
+                    !strcasecmp(line,"Transfer-Encoding") || !strcasecmp(line,"Content-Encoding");
+                *colon=':';
+                return !framing;
             }
-            if (!c || n>=sizeof(line)-1) return false;
-            line[n++]=char(c);
+            if (!c) return false;
+            previous=c;
+            if (n<sizeof(line)-1) line[n++]=char(c);
+            else overflow=true;
         }
     };
     auto number=[](const char* value, unsigned base, size_t limit, size_t& result) {
@@ -44,7 +60,7 @@ bool readReceiptBody(ReadByte readByte, char* body, size_t capacity, size_t& len
     bool haveLength=false,chunked=false;
     size_t contentLength=0;
     for (;;) {
-        if (!readLine()) return false;
+        if (!readLine(true)) return false;
         if (!line[0]) break;
         char* colon=strchr(line,':');
         if (!colon || colon==line) return false;

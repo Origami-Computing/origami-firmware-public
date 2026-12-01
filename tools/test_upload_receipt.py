@@ -5,7 +5,7 @@ No network or device writes. Uses the pinned ArduinoJson dependency and sanitize
 from pathlib import Path
 import os, subprocess, tempfile
 ROOT=Path(__file__).resolve().parents[1]
-json_src=Path(os.environ.get('ARDUINOJSON_SRC',ROOT/'.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src'))
+json_src=Path(os.environ.get('ARDUINOJSON_SRC',ROOT/'.pio/libdeps/esp32-s3-menu-n16r8/ArduinoJson/src'))
 if not (json_src/'ArduinoJson.h').exists():
     raise SystemExit('Install the project ArduinoJson dependency, or set ARDUINOJSON_SRC (7.4.3)')
 code=r'''
@@ -45,7 +45,18 @@ int main() {
      "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n", "Transfer-Encoding: gzip\r\n",
      "Content-Encoding: gzip\r\n", "Content-Length : 100\r\n", "broken\r\n", "Content-Length: 100\n"})assert(!accept(std::string(headers)+"\r\n"+receipt));
  assert(!accept("\r\n"+receipt));
- assert(!accept("X: "+std::string(256,'a')+"\r\n"+wire));
+ // The real proxy's variable Report-To field crosses the 256-byte scratch
+ // boundary. Ignore long optional values, preserving the total 4 KiB budget.
+ for(int n=240;n<300;++n) {
+   const std::string report="Report-To: "+std::string(n,'a')+"\r\n";
+   assert(accept(report+wire));assert(accept(report+chunked));
+   for(size_t cut=0;cut<report.size();++cut)assert(!accept(report.substr(0,cut)));
+ }
+ assert(accept("X: "+std::string(1000,'a')+"\r\n"+wire));
+ for(auto field:{"Content-Length: ","Transfer-Encoding: ","Content-Encoding: "})
+   assert(!accept(std::string(field)+std::string(256,'a')+"\r\n"+wire));
+ assert(!accept(std::string(260,'a')+": value\r\n"+wire));
+ assert(!accept("Report-To: "+std::string(4096,'a')+"\r\n"+wire));
  assert(!accept("Transfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFFFFFF\r\n"));
  assert(!accept("Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"));
  std::string headers;for(int i=0;i<1500;++i)headers+="X:a\r\n";assert(!accept(headers+wire));

@@ -64,6 +64,10 @@ jobs:
           python3 tools/test_upload_file_mutation.py
           python3 tools/test_app_store_lifecycle.py
           python3 tools/test_wifi_removal_contract.py
+          python3 tools/test_camera_task_compat.py
+          python3 tools/test_upload_receipt.py
+          python3 tools/test_upload_discovery_admission.py
+          python3 tools/test_upload_reliability.py
           python3 tools/test_lua_security.py
           python3 -m unittest discover -s tests/ota -v
       - name: Build production firmware

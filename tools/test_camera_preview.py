@@ -66,7 +66,6 @@ struct Decoder {unsigned MCUWidth=16,MCUHeight=16,MCUx=0,MCUy=0;uint16_t* pImage
 extern Decoder JpegDec;
 ''')
     write('esp_heap_caps.h','#include <stddef.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\nvoid* heap_caps_malloc(size_t,int);void heap_caps_free(void*);void* heap_caps_aligned_calloc(size_t,size_t,size_t,int);')
-    write('pgmspace.h', '#pragma once\n#define PROGMEM\n#define pgm_read_byte(address) (*(const unsigned char*)(address))\n')
     write('esp_timer.h','#include <stdint.h>\nint64_t esp_timer_get_time();')
     write('main.cpp',r'''
 #include "ui/camera_preview.h"

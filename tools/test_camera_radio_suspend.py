@@ -17,7 +17,10 @@ def function(signature):
 code = r'''
 #include <cassert>
 #include <cstdio>
-bool s_wasConnected, s_restorePending, s_wifiSuspended, online, ble;
+#include <atomic>
+bool s_wasConnected, s_restorePending, s_restoreFailed, s_wifiSuspended, online, ble;
+std::atomic<bool> s_phoneSession{false};   // no phone session: BLE is released
+void logInternalHeap(const char*){}
 int releases, wifiStops;
 enum class RadioState { Suspended, OfflineBle };
 RadioState state;
@@ -45,9 +48,9 @@ int main(){
  for(bool deep:{false,true})for(bool initialBle:{false,true})for(bool connected:{false,true})
  for(int result:{ESP_OK,ESP_ERR_WIFI_NOT_INIT,99}){
   ble=initialBle;online=connected;releases=wifiStops=0;deinitResult=result;
-  s_restorePending=true;s_wifiSuspended=false;state=RadioState::OfflineBle;
+  s_restorePending=true;s_restoreFailed=true;s_wifiSuspended=false;state=RadioState::OfflineBle;
   if(deep)powerDown();else stop();
-  assert(!ble && s_wifiSuspended && !s_restorePending && s_wasConnected==online);
+  assert(!ble && s_wifiSuspended && !s_restorePending && !s_restoreFailed && s_wasConnected==online);
   assert(releases==int(initialBle)&&wifiStops==1);
   // Repeated suspension must not attempt to tear down an absent BLE stack.
   if(deep)powerDown();else stop();

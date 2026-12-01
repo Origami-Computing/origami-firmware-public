@@ -19,7 +19,7 @@ Changes since v1.0.16.
 - Redesign voice turns around Kami's eyes with new sounds; A+B tap starts agent mode, hold is push-to-talk, and releasing late keeps the reply.
 - Refine menus with consistent four-row lists, typography and smoother 220 ms transitions that redraw only the rows that change.
 - Upload large photo backlogs steadily beyond the 20-slot queue, keep uploads running through Camera, and explain video upload failures.
-- Show an animated Camera opening screen, return idle Camera home after 60 seconds, and light the screen first when waking.
+- Show an animated Camera opening screen, return idle Camera home after 60 seconds, fix a camera task crash, and light the screen first when waking.
 - Keep installed apps in internal flash on Kamis with this partition table; Kamis updated from an older table keep using the SD card.
 
 ## v1.0.16

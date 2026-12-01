@@ -987,17 +987,30 @@ UploadQueue::UploadResult UploadQueue::doUpload(QueueItem& item) {
         // Keep response scratch off the shared UploadQ/NetPoll internal stack.
         char* body=static_cast<char*>(heap_caps_malloc(1024,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         size_t length=0;
+        size_t responseBytes=0, responseLine=0, maxResponseLine=0;
+        bool responseEof=false;
         auto readByte=[&]() -> int {
             while (millis()-startMs<kRespWaitMs && !m_workerStop && !m_uploadPaused) {
-                if (client.available()) return client.read();
+                if (client.available()) {
+                    const int c=client.read();
+                    if(c<0) responseEof=true;
+                    else {
+                        ++responseBytes;
+                        if(c=='\n') responseLine=0;
+                        else if(++responseLine>maxResponseLine) maxResponseLine=responseLine;
+                    }
+                    return c;
+                }
                 if (!client.connected()) break;
                 core::watchdog::feed();
                 vTaskDelay(pdMS_TO_TICKS(2));
             }
-            return -1;
+            responseEof=true; return -1;
         };
-        const bool receipt=body && core::uploads::readReceiptBody(readByte,body,1024,length) &&
-            core::uploads::validReceipt(body,length,item.type);
+        const bool framed=body && core::uploads::readReceiptBody(readByte,body,1024,length);
+        const bool receipt=framed && core::uploads::validReceipt(body,length,item.type);
+        if(!receipt) Serial.printf("[queue-receipt] allocated=%u framed=%u bytes=%u body=%u maxLine=%u eof=%u\n",
+            body?1:0,framed?1:0,(unsigned)responseBytes,(unsigned)length,(unsigned)maxResponseLine,responseEof?1:0);
         free(body);
         if (!receipt) {
             client.stop();

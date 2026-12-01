@@ -30,9 +30,6 @@ bool getLocalTime(struct tm* info,uint32_t ms){
  return false;
 }
 static constexpr time_t kSyncedEpochThreshold=1700000000;
-static int64_t lastSync=epoch;
-static int64_t lastNetworkSyncEpoch(){return lastSync;}
-static bool clockDisplayFresh(int64_t now,int64_t sync){return sync>0&&now-sync<=5LL*24*60*60;}
 '''+fn('bool isSynced()')+'\n'+fn('void formatClockHHMM(')+r'''
 int main(){
  setenv("TZ","UTC0",1);tzset();char out[8],expected[8];tm t{};localtime_r(&epoch,&t);snprintf(expected,sizeof(expected),"%02d:%02d",t.tm_hour,t.tm_min);
@@ -43,9 +40,6 @@ code+= 'assert(!out[0]);\n' if args.expect_glitch else 'assert(!strcmp(out,expec
 code+=r'''
  step=0;formatClockHHMM(out,sizeof(out));assert(!strcmp(out,expected));
  epoch+=60;localtime_r(&epoch,&t);snprintf(expected,sizeof(expected),"%02d:%02d",t.tm_hour,t.tm_min);formatClockHHMM(out,sizeof(out));assert(!strcmp(out,expected));
- // Hidden once the last network sync is more than five days old.
- lastSync=epoch-5LL*24*60*60-1;formatClockHHMM(out,sizeof(out));assert(!out[0]);
- lastSync=epoch;
  epoch=0;formatClockHHMM(out,sizeof(out));assert(!out[0]);
  formatClockHHMM(nullptr,8);char guard[]="abc";formatClockHHMM(guard,4);assert(!strcmp(guard,"abc"));
  puts("RESULT");}

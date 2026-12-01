@@ -77,6 +77,7 @@ inline void portEXIT_CRITICAL(portMUX_TYPE* m){--criticalDepth;m->unlock();}
   while depth:depth+=(background[b]=='{')-(background[b]=='}');b+=1
   return background[a:b]
  bridge=r'''
+namespace widgets {namespace sync {void restartPollingIfRequested(){}}}
 namespace hal {namespace audio {bool retirementPending(){return false;}}}
 namespace services {namespace background_network {
 struct AudioSuspension {enum class Poller {NotRequested,Stopped,StopPending};bool uploadsReady;Poller poller;};
@@ -102,7 +103,9 @@ namespace uploads {Queue* readyQueue(){return queueReady?&queue:nullptr;}}
  code=code.replace('assert(queries==0);','assert(queries==0);if(testRestartAdmission())return 0;')
  # This harness deliberately keeps Wi-Fi offline. Network admission must never run;
  # production ownership/contention is covered by test_background_network.py.
- code+='\nnamespace services {namespace background_network {struct PeriodicWork {bool tryEnter(){assert(false);return false;}bool yieldIfNeeded(){assert(false);return false;}void release(){assert(false);}};}}\n'
+ code+='\nnamespace services {namespace background_network {struct PeriodicWork {static bool hasMemoryReserve(){assert(false);return false;}bool tryEnter(bool=false,bool=true){assert(false);return false;}bool yieldIfNeeded(){assert(false);return false;}void release(){assert(false);}};}}\n'
+ # Registration admission (phone setup) reads the account; also unreachable offline.
+ code+='namespace core {namespace secrets {struct BackendConfig {char url[8];char apiKey[8];};inline bool hasDeviceToken(){assert(false);return false;}inline BackendConfig backendConfig(){assert(false);return {};}}}\n'
  code+='namespace services {namespace net_poll {void phase(const char*){} void publishRegistrationPriority(bool){} bool onboardingRequestPending(){assert(false);return false;}}}\n'
  code+='#include "registration_retry.h"\nnamespace services {namespace net_poll {RegistrationRetry s_registrationRetry;}}\n'
  code+='namespace services {namespace account_info {void poll(){assert(false);}}}\n'
