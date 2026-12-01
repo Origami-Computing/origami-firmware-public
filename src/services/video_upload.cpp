@@ -10,8 +10,10 @@ struct Work {
     Resume record;
     core::video_upload::Response response;
     core::secrets::BackendRequest backend;
-    bool (*checkpoint)(void*);void* context;
+    bool (*checkpoint)(void*);void* context;ProgressFn onProgress=nullptr;
     Work(bool (*check)(void*),void* user):backend(core::secrets::backendRequest()),checkpoint(check),context(user){}
+    static void report(void* value,uint32_t sent,uint32_t total){
+        auto& w=*static_cast<Work*>(value);if(w.onProgress)w.onProgress(w.context,sent,total);}
     bool ready(){
         if(!checkpoint(context))return false;
         // Do not continue a multi-request turn after credentials changed. The
@@ -65,7 +67,7 @@ bool saveResponse(const char* id,Work& w){
     return save(id,w.record)==Save::Saved;
 }
 }
-Result advance(const char* id,const char* path,bool (*checkpoint)(void*),void* context){
+Result advance(const char* id,const char* path,bool (*checkpoint)(void*),void* context,ProgressFn onProgress){
     if(!id||!path||!checkpoint)return rejected("Video request invalid");
     Owned owned(checkpoint,context);if(!owned.value)return deferred("Video memory unavailable");
     Work& w=*owned.value;
@@ -129,14 +131,15 @@ Result advance(const char* id,const char* path,bool (*checkpoint)(void*),void* c
     } else if(strcmp(w.record.endpoint,w.response.endpoint))return rejected("Video storage destination changed");
     if(!w.ready())return cancelled();
     const bool creating=!w.record.location[0];
-    auto sent=transfer(id,path,w.record,w.response,Work::check,&w);
+    w.onProgress=onProgress;
+    auto sent=transfer(id,path,w.record,w.response,Work::check,&w,Work::report);
     // Empty TUS creation durably saves its URL before returning. Use the same
     // scoped admission for the first chunk; do not stop/restart the worker and
     // renew authorization for an object created moments ago. Still one PATCH
     // per turn, and cancellation/credential revision is checked at the boundary.
     if(creating&&sent.outcome==Transfer::Progress&&w.record.location[0]){
         if(!w.ready())return cancelled();
-        sent=transfer(id,path,w.record,w.response,Work::check,&w);
+        sent=transfer(id,path,w.record,w.response,Work::check,&w,Work::report);
     }
     if(!w.ready())return cancelled();
     if(sent.outcome==Transfer::Cancelled)return cancelled();

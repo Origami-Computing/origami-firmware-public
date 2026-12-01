@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory(prefix="cine-service-") as td:
         "Arduino.h",
         "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n",
     )
+    put('services/gallery_receipt.h','extern bool reviewStorage;namespace services {namespace gallery_receipt {inline bool holdForReview(const char*){return reviewStorage;}}}')
     put(
         "esp_camera.h",
         "#pragma once\nconstexpr int FRAMESIZE_QXGA=20,PIXFORMAT_JPEG=4;\n",
@@ -101,6 +102,7 @@ bool Session::configureCineIsp(const hal::camera::CineIspRequest& r,hal::camera:
 void Session::releaseIspPreview(){}
 bool Session::renderIspPreview(const hal::camera::CameraFrame&,bool(*abort)(void*),void* p){if(abort&&abort(p)){status_.previewInterrupted=true;return false;}return !failDecode;}
 }}
+bool reviewStorage=true;
 int main(){using services::cine_camera::Session;using services::cine_camera::ColorMode;
  {Session c;assert(c.prepareOpen()==Session::Preparation::Pending&&!running&&!allocations);c.close();assert(!reserved);
  services::camera::preparation=services::camera::Session::PrepareResult::Ready;
@@ -139,6 +141,7 @@ int main(){using services::cine_camera::Session;using services::cine_camera::Col
  clockUs+=1000000;beforeQueued=queued;failWrite=true;assert(!c.capture()&&!c.status().queued&&queued==beforeQueued);failWrite=false;
  clockUs+=1000000;failQueue=true;assert(c.capture()&&!c.status().queued&&files.count(c.status().photoPath)&&strstr(c.status().message,"not queued"));failQueue=false;
  clockUs+=1000000;beforeQueued=queued;assert(c.capture(nullptr,false)&&!c.status().queued&&queued==beforeQueued);
+ clockUs+=1000000;reviewStorage=false;const auto beforeReview=files.size();assert(!c.capture(nullptr,false)&&files.size()==beforeReview&&!held);reviewStorage=true;
  clockUs+=1000000;captureTime=0;assert(c.capture()&&queuedPath==c.status().photoPath);
  clockUs+=1000000;auto original=jpeg;jpeg[7]=0;jpeg[8]=240;jpeg[9]=1;jpeg[10]=64;
  failWrite=false;assert(!c.capture()&&!fullSize&&!held);jpeg=original;

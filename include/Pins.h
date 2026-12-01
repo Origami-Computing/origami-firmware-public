@@ -154,7 +154,8 @@
 // --- Port 2 (P20..P27) ---
 // P20 (16): no-connect on rev4.
 /** BQ24040 ~PG status output — open-drain, active LOW = "USB/adapter present". No internal
- * pull on the TCA6424A; the board provides the external pull-up. */
+ * pull on the TCA6424A, and the schematic shows no external one either, so the line can
+ * float on battery. Battery sleep tests and parks it (hal::io::parkFloatingInputs). */
 #define IOX_CHARGER_PG 17         // P21 = linear index 16+1
 /** BQ24040 ~CHG status output — open-drain, active LOW = "actively charging". */
 #define IOX_CHARGER_CHG 18        // P22 = linear index 16+2

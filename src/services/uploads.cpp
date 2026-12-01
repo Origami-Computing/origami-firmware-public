@@ -1,5 +1,7 @@
 #include "services/uploads.h"
 #include "services/background_network.h"
+#include "services/photo_upload_backlog.h"
+#include "services/media_upload_index.h"
 #include "hal/hal_sd.h"
 #include "core/watchdog.h"
 #include <atomic>
@@ -49,7 +51,16 @@ UploadQueue& queue() {
 UploadQueue* readyQueue() { return s_inited.load() ? &s_queue : nullptr; }
 
 void tick() {
-  if (s_inited && !background_network::audioPriorityActive()) s_queue.tick();
+  if (s_inited && !background_network::audioPriorityActive()) {
+    s_queue.tick();
+    // The uploader gets first admission. Discovery never competes with an
+    // active network worker; refill resumes as soon as it releases ownership.
+    if(!s_queue.workerRunning()) {
+      media_upload_index::tick(s_queue);
+      photo_upload_backlog::tick(s_queue);
+      s_queue.tick();
+    }
+  }
 }
 
 } }

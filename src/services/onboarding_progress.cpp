@@ -30,6 +30,7 @@ Progress load() {
 }
 bool markOffered() { return core::store::putBool(kNamespace, "offered", true); }
 bool save(unsigned page,bool completed,unsigned interest,bool account,bool joinWifi,bool setupPublished,bool connected) {
+    if(page==150||page==151)page=0; // phone setup pages resume at welcome
     if((page>143&&page!=160&&page!=161&&page!=162&&page!=165)||page==44||interest>2)return false;
     if(page==161||page==162)page=160;
     if(page==12)page=setupPublished||account&&interest?40:41;

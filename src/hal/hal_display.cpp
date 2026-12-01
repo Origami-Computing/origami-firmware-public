@@ -21,6 +21,10 @@ namespace hal {
 namespace display {
 
 static TFT_eSPI s_tft;
+// ST7789 timing: 120 ms must separate SLPIN and SLPOUT in either order, and
+// commands may resume 5 ms after SLPOUT. GRAM survives sleep-in.
+static bool s_panelAsleep = false;
+static uint32_t s_panelSleepChangedMs = 0;
 static PixelScale565 s_brightness;
 static unsigned s_brightnessPercent = 100;
 static bool s_frozen = false;
@@ -116,6 +120,7 @@ bool init() {
 
   ensureControlPins();
   s_tft.init();
+  s_panelAsleep = false;  // init() resets the controller out of sleep-in
   s_tft.setOutputScale(&s_brightness);
   s_tft.setRotation(0);
   // The backlight is still off, but initialize panel RAM to black so an early
@@ -613,6 +618,26 @@ void setBacklight(bool on) {
   // rev4: backlight is on the expander (DISP.BL) — simple on/off, no PWM.
   hal::io::setBacklight(on);
 #endif
+}
+
+void setPanelSleep(bool asleep) {
+  if (asleep == s_panelAsleep) return;
+  const uint32_t since = millis() - s_panelSleepChangedMs;
+  if (s_panelSleepChangedMs && since < 120u) delay(120u - since);
+  hal::bus::lockSpi();
+  s_tft.dmaWait();
+  if (asleep) {
+    s_tft.writecommand(0x28);  // DISPOFF: no garbage while the clocks stop
+    s_tft.writecommand(0x10);  // SLPIN
+  } else {
+    s_tft.writecommand(0x11);  // SLPOUT
+    delay(5);
+    s_tft.writecommand(0x29);  // DISPON
+  }
+  hal::bus::unlockSpi();
+  s_panelAsleep = asleep;
+  s_panelSleepChangedMs = millis();
+  if (!s_panelSleepChangedMs) s_panelSleepChangedMs = 1;
 }
 
 void rampBacklight(uint16_t durationMs) {

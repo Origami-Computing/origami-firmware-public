@@ -44,6 +44,8 @@
 #include "services/uploads.h"
 #include "services/device_fs.h"
 #include "hal/hal_sd.h"
+#include "apps/connect_phone_app.h"
+#include "apps/wifi_phone_app.h"
 #include "apps/wifi_setup_app.h"
 #include "nav_handler.h"
 #include "services.h"
@@ -141,6 +143,7 @@ static void showAbout();
 // the dynamic labels (server/heart) update the right slots too.
 enum MainRow {
   ROW_WIFI = 0,
+  ROW_CONNECT_APP,
   ROW_SOUND,
   ROW_HAPTICS,
   ROW_BRIGHTNESS,
@@ -161,6 +164,7 @@ enum MainRow {
 
 static const char* kLabels[kRows] = {
     "WiFi",
+    "Connect to app",
     "Sound",
     "Haptics on",
     "Screen brightness",
@@ -214,7 +218,7 @@ static void updateOtaChannelLabel() {
 
 enum WifiRow { WIFI_QR, WIFI_AUDIO, WIFI_HELP, WIFI_NETWORKS, kWifiRows };
 static const char* kWifiLabels[kWifiRows] = {
-    "Join WiFi (QR)", "Join Wi-Fi Audio", "How to Join WiFi", "Saved Networks"};
+    "Join with phone", "Join Wi-Fi Audio", "How to Join WiFi", "Saved Networks"};
 
 enum SoundRow { SOUND_MUSIC_OUTPUT, SOUND_SFX_VOLUME, kSoundRows };
 static const char* kSoundLabels[kSoundRows] = {
@@ -417,7 +421,7 @@ static ui::ListItem settingsMainItemFn(int idx, void*) {
     if (idx == -1) { item.label="Update available"; item.opensScreen=true; item.fg=kUiFg; setSettingsIcon(item,settings_icons::kDownload,s_sel==-1); return item; }
     item.label = (idx >= 0 && idx < kRows) ? kLabels[idx] : "";
     item.opensScreen = idx == ROW_WIFI || idx == ROW_UPLOADS || idx == ROW_SOUND ||
-                       idx == ROW_SLEEP || idx == ROW_SENSORS || idx == ROW_ABOUT || idx == ROW_REPLAY_TUTORIAL || idx == ROW_MANAGE_APPS || idx == ROW_APP_DOWNLOADER;
+                       idx == ROW_SLEEP || idx == ROW_SENSORS || idx == ROW_ABOUT || idx == ROW_REPLAY_TUTORIAL || idx == ROW_MANAGE_APPS || idx == ROW_APP_DOWNLOADER || idx == ROW_CONNECT_APP;
     item.fg = kUiFg;
     if(s_valueEditing && idx==s_sel) {
       static char draft[40];
@@ -427,7 +431,7 @@ static ui::ListItem settingsMainItemFn(int idx, void*) {
       else if(idx==ROW_OTA_CHANNEL) snprintf(draft,sizeof(draft),"Updates: %s",services::ota_client::releaseChannelName(static_cast<services::ota_client::ReleaseChannel>(s_valueDraft)));
       item.label=draft; item.editing=true; item.blinkOn=s_valueBlink;
     }
-    static const settings_icons::Icon* const icons[] = {&settings_icons::kWifi,&settings_icons::kVolume,&settings_icons::kToggle,&settings_icons::kBrightness,&settings_icons::kBell,&settings_icons::kTutorial,&settings_icons::kServer,&settings_icons::kMoon,&settings_icons::kSensors,&settings_icons::kChannel,&settings_icons::kDownload,&settings_icons::kPower,&settings_icons::kInfo,&settings_icons::kUpload,&settings_icons::kDelete,&settings_icons::kDownload};
+    static const settings_icons::Icon* const icons[] = {&settings_icons::kWifi,&settings_icons::kConnect,&settings_icons::kVolume,&settings_icons::kToggle,&settings_icons::kBrightness,&settings_icons::kBell,&settings_icons::kTutorial,&settings_icons::kServer,&settings_icons::kMoon,&settings_icons::kSensors,&settings_icons::kChannel,&settings_icons::kDownload,&settings_icons::kPower,&settings_icons::kInfo,&settings_icons::kUpload,&settings_icons::kDelete,&settings_icons::kDownload};
     static_assert(sizeof(icons)/sizeof(icons[0]) == kRows, "Settings icon row mapping");
     if (idx >= 0 && idx < kRows) setSettingsIcon(item,*icons[idx],idx==s_sel);
     return item;
@@ -793,7 +797,7 @@ void onInput(hal::input::InputEvent ev) {
       if (s_wifiMenuSel == WIFI_QR || s_wifiMenuSel == WIFI_AUDIO || s_wifiMenuSel == WIFI_HELP) {
         s_resumeSub = SUB_WIFI_MENU;
         s_preserveMainSelection = true;
-        if(s_wifiMenuSel == WIFI_QR) NavHandler::instance().push(&apps::wifi_setup::app);
+        if(s_wifiMenuSel == WIFI_QR) NavHandler::instance().push(&apps::wifi_phone::app);  // QR stays on C there
         else if(s_wifiMenuSel == WIFI_AUDIO) apps::wifi_setup::beginAudio();
         else apps::tutorial::beginWifiSetup();
       } else {
@@ -880,6 +884,9 @@ void onInput(hal::input::InputEvent ev) {
       case ROW_WIFI:
         showWifiMenu();
         return;
+      case ROW_CONNECT_APP:
+        s_resumeSub=SUB_MAIN;s_preserveMainSelection=true;
+        NavHandler::instance().push(&apps::connect_phone::app);return;
       case ROW_APP_DOWNLOADER:
         s_resumeSub=SUB_MAIN;s_preserveMainSelection=true;
         NavHandler::instance().push(&apps::app_store::app);return;
@@ -1127,7 +1134,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
     case SUB_ABOUT: {
       const auto account=services::account_info::snapshot();
       char rows[7][128];
-      snprintf(rows[0],sizeof(rows[0]),"kamiOS %s",OTA_FIRMWARE_VERSION);
+      snprintf(rows[0],sizeof(rows[0]),"Firmware: %s",OTA_FIRMWARE_VERSION);
       snprintf(rows[1],sizeof(rows[1]),"Account: %s",account.name);
       snprintf(rows[2],sizeof(rows[2]),"Build: %s",services::ota_client::buildKindName());
       snprintf(rows[3],sizeof(rows[3]),"Board: %s",OTA_HARDWARE_ID);
@@ -1220,7 +1227,6 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       const bool notice=s_uploadNotice[0] && millis()-s_uploadNoticeMs<3500u;
       scene.addLabel("uploads.hint",{16,224,(int16_t)(width-32),13},
           notice?s_uploadNotice:failed?"Fix error, then use Send file now.":"Turn: action   C: select   LB: back",kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
-
       break;
     }
   }

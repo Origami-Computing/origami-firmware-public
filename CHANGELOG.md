@@ -13,14 +13,14 @@ Unreleased.
 
 Changes since v1.0.16.
 
-- Show photos and videos full screen, cropped to fill the display, with the capture date from each photo's EXIF data and controls (play, upload, delete) only when needed; uploads show progress over the photo.
-- Open videos on a title card that the first frame takes over, and keep the Photos card stack moving while the library loads.
-- Redesign voice turns around Kami's eyes: your words on one line, short answers large and longer ones scrolling; A+B tap starts agent mode and hold is push-to-talk, with new interface sounds.
+- Set up Kami with the Kami app: Kami shows a setup QR, pairs with your phone over Bluetooth, and the app guides Wi-Fi, account, controls, talking and a first photo.
+- Join Wi-Fi and install apps from the Kami app as well as by QR code or audio.
+- Show photos and videos full screen with EXIF capture dates, on-demand controls, a video title card and upload progress over the photo.
+- Redesign voice turns around Kami's eyes with new sounds; A+B tap starts agent mode, hold is push-to-talk, and releasing late keeps the reply.
 - Refine menus with consistent four-row lists, typography and smoother 220 ms transitions that redraw only the rows that change.
-- Show an animated Camera opening screen, return an idle Camera home after 60 seconds (to setup when opened from onboarding), and keep background uploads running through and after Camera use.
-- Light the screen first when waking from sleep instead of after boot finishes.
-- Explain video upload failures and stop retrying files over the upload size limit.
-- Keep installed apps in internal flash on Kamis flashed with this partition table; Kamis updated over the air from an older table keep using the SD card.
+- Upload large photo backlogs steadily beyond the 20-slot queue, keep uploads running through Camera, and explain video upload failures.
+- Show an animated Camera opening screen, return idle Camera home after 60 seconds, and light the screen first when waking.
+- Keep installed apps in internal flash on Kamis with this partition table; Kamis updated from an older table keep using the SD card.
 
 ## v1.0.16
 

@@ -43,14 +43,6 @@ static constexpr uint8_t  kTapQuietTime  = 0x01;
 static constexpr uint32_t kTapDebounceMs = 300;
 static uint32_t s_tapLastEventMs = 0;
 
-// ── Hardware wake-up (WAKE_UP_SRC 0x1B, INT1 = GPIO IMU_INT1_PIN) ────────────
-// Threshold: 6-bit, 1 LSB = FS/2^6. At FS=2g: 1 LSB ≈ 31.25 mg.
-// WakeUpDur: consecutive samples above threshold required before INT1 fires.
-static constexpr uint8_t kWakeUpThreshold = 0x08;  // ~250 mg — catches a deliberate shake; 0x10 (~500 mg) was
-                                                   // too stiff (a firm shake on battery would not wake the device).
-                                                   // Brief footstep spikes are still rejected by kWakeUpDur below.
-static constexpr uint8_t kWakeUpDur       = 0x02;  // 3 samples (~7 ms at 416 Hz) — rejects footstep impulses
-
 bool init() {
   if (s_imu) return true;
   // Rev-4 assembled N16R8 hardware places the LSM6DSL on the accessory bus
@@ -93,8 +85,8 @@ bool init() {
   }
   // Games acquire the gyro on demand; leave it powered down while idle.
 
-  // Pedometer is enabled FIRST so the subsequent tap/wake-up calls (both force
-  // ODR → 416 Hz) win the ODR race.  services::init() → enableStepCounter()
+  // Pedometer is enabled FIRST so the subsequent tap call (forces
+  // ODR → 416 Hz) wins the ODR race.  services::init() → enableStepCounter()
   // will see s_pedoEnabled = true and return early, not touching ODR again.
   if (sensor->Enable_Pedometer() == LSM6DSL_STATUS_OK) {
     // Enable_Pedometer() routes step-detection to INT1 by default, which would
@@ -105,20 +97,17 @@ bool init() {
     s_pedoEnabled = true;
   }
 
-  // Single-tap: route interrupt to INT2 so INT1 stays dedicated to wake-up.
+  // Single-tap: route interrupt to INT2 (not wired; read by polling TAP_SRC).
   // Forces ODR → 416 Hz.
   sensor->Enable_Single_Tap_Detection(LSM6DSL_INT2_PIN);
   sensor->Set_Tap_Threshold(kTapThreshold);
   sensor->Set_Tap_Shock_Time(kTapShockTime);
   sensor->Set_Tap_Quiet_Time(kTapQuietTime);
 
-  // Wake-up: route to INT1 (IMU_INT1_PIN) for esp_sleep_enable_ext0_wakeup.
-  // Forces ODR → 416 Hz, winning the race against pedometer's 26 Hz.
-  sensor->Enable_Wake_Up_Detection(LSM6DSL_INT1_PIN);
-  // Require 2 consecutive samples above threshold before declaring a wake event,
-  // filtering out single-sample spikes (table bumps, transients).
-  LSM6DSL_ACC_GYRO_W_WAKE_DUR((void*)sensor, kWakeUpDur);
-  sensor->Set_Wake_Up_Threshold(kWakeUpThreshold);
+  // No shake-to-wake: INT1 stays quiet so motion never pulls the expander's
+  // shared interrupt (P05) and wakes the CPU from battery sleep. VSYS can stay
+  // up across a software reboot, so clear a routing left by older firmware.
+  LSM6DSL_ACC_GYRO_W_WUEvOnInt1((void*)sensor, LSM6DSL_ACC_GYRO_INT1_WU_DISABLED);
 
   s_imu = sensor;  // Publish only a fully initialized driver.
   return true;
@@ -336,16 +325,28 @@ bool pollTap(uint32_t nowMs) {
   return true;
 }
 
-// ── Wake-up (hardware, WAKE_UP_SRC 0x1B) ─────────────────────────────────────
+// ── Battery sleep rate ───────────────────────────────────────────────────────
+// CTRL6_C (0x15) bit 4 XL_HM_MODE: 1 disables accelerometer high-performance
+// mode, so ODRs up to 208 Hz run in low-power/normal mode.
+static constexpr uint8_t kCtrl6C = 0x15;
+static constexpr uint8_t kXlHmModeOff = 0x10;
+static bool s_sleepMode = false;
 
-bool pollWakeUp() {
+bool setSleepMode(bool asleep) {
   if (!s_imu) return false;
-  uint8_t src = 0;
-  if (s_imu->ReadReg(LSM6DSL_ACC_GYRO_WAKE_UP_SRC, &src) != LSM6DSL_STATUS_OK) return false;
-  return (src & 0x08) != 0;  // WU_IA = bit 3
+  if (asleep == s_sleepMode) return true;
+  if (asleep && s_gyroUsers > 0) return false;
+  uint8_t ctrl6 = 0;
+  if (s_imu->ReadReg(kCtrl6C, &ctrl6) != LSM6DSL_STATUS_OK) return false;
+  ctrl6 = asleep ? (uint8_t)(ctrl6 | kXlHmModeOff) : (uint8_t)(ctrl6 & ~kXlHmModeOff);
+  // Rate first when leaving sleep keeps the step engine fed throughout.
+  const float odr = asleep ? 26.0f : 416.0f;
+  const bool ok = asleep
+      ? s_imu->Set_X_ODR(odr) == LSM6DSL_STATUS_OK && s_imu->WriteReg(kCtrl6C, ctrl6) == LSM6DSL_STATUS_OK
+      : s_imu->WriteReg(kCtrl6C, ctrl6) == LSM6DSL_STATUS_OK && s_imu->Set_X_ODR(odr) == LSM6DSL_STATUS_OK;
+  if (ok) s_sleepMode = asleep;
+  return ok;
 }
-
-int wakeUpIntPin() { return IMU_INT1_PIN; }
 
 }  // namespace imu
 }  // namespace hal

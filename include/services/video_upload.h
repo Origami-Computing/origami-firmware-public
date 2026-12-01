@@ -15,5 +15,9 @@ struct Result {
 // a binding; source remains immutable until this item leaves the queue.
 // checkpoint executes synchronously outside SPI locks; caller feeds/yields and
 // returns false on stop/cancellation. Resources remain owned until return.
-Result advance(const char* queueId,const char* path,bool (*checkpoint)(void*),void* context);
+// progress (optional) reports item bytes on the same task and context as
+// checkpoint: the storage-confirmed offset, then bytes submitted in this PATCH.
+using ProgressFn = void (*)(void* context, uint32_t sent, uint32_t total);
+Result advance(const char* queueId,const char* path,bool (*checkpoint)(void*),void* context,
+               ProgressFn progress=nullptr);
 } }

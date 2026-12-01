@@ -46,14 +46,14 @@ bool Session::begin(Observer observer) {
     id_ = hal::wifi::requestQrScan();
     return true;
 }
-Session::Startup Session::pollBegin() {
+Session::Startup Session::pollBegin(bool retainBle) {
     pollCleanup();
     if (closing_ || id_) return Startup::Busy;
     using Result = camera::Session::PrepareResult;
     const auto admission = camera_.pollPrepareScan();
     if (admission == Result::Pending) return Startup::Pending;
     if (admission != Result::Ready) return Startup::Busy;
-    id_ = hal::wifi::requestQrScan();
+    id_ = hal::wifi::requestQrScan(retainBle);
     return Startup::Ready;
 }
 void Session::cancelPendingBegin() {

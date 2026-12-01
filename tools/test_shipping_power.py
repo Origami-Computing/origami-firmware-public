@@ -34,6 +34,7 @@ struct WireT{
 };extern WireT Wire;
 ''')
     write('driver/gpio.h','#pragma once\nusing gpio_num_t=int;inline void gpio_hold_en(int){} inline void gpio_deep_sleep_hold_en(){}\n')
+    write('esp_err.h','#pragma once\nusing esp_err_t=int;\n')
     write('esp_sleep.h','''#pragma once
 #include <cstdint>
 using esp_err_t=int;constexpr int ESP_OK=0,ESP_SLEEP_WAKEUP_ALL=0;
@@ -50,10 +51,14 @@ struct Slept{};inline void esp_deep_sleep_start(){throw Slept{};}
 #include <cassert>
 #include <cstring>
 int interruptLevel=1,locks=0,ext=0;uint64_t timer=0;WireT Wire;SerialT Serial;
+namespace hal{namespace sleep_pins{int parked=0;void parkForRailsOff(){++parked;}
+esp_err_t armExpanderWake(){return esp_sleep_enable_ext0_wakeup(IO_EXPANDER_INT_B_PIN,0);}}}
 int main(){
  memset(Wire.reg,255,sizeof(Wire.reg));assert(hal::shipping::prepare());assert(!locks);
  assert(Wire.writes.size()==6);for(int i=0;i<3;++i){assert(Wire.writes[i].first==4+i);assert(Wire.writes[i+3].first==12+i);}
  assert(Wire.reg[4]==0 && Wire.reg[5]==0 && Wire.reg[6]==0x40);
+ // IMU/codec INT and no-connect pins become low outputs; direct pads parked once.
+ assert(Wire.reg[12]==0 && Wire.reg[13]==uint8_t(~0x87) && Wire.reg[14]==uint8_t(~0x79) && hal::sleep_pins::parked==1);
  hal::shipping::Inputs in{};assert(hal::shipping::read(in) && in.buttons==0 && !in.usb);
  Wire.reg[1]=uint8_t(~(1<<4));Wire.reg[2]=uint8_t(~(1<<1));assert(hal::shipping::read(in)&&in.buttons==4&&in.usb);
  Wire.reg[5]=0x80;assert(!hal::shipping::outputsOff());assert(hal::shipping::prepare());
@@ -66,4 +71,4 @@ int main(){
     exe=root/'test'
     subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-I'+str(root),'-I'+str(ROOT/'include'),str(ROOT/'src/hal/shipping_power.cpp'),str(root/'test.cpp'),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print('PASS shipping HAL latch-before-direction, safe outputs, inputs, bus errors and stuck-interrupt backoff')
+print('PASS shipping HAL latch-before-direction, safe outputs incl. parked INT inputs and direct pads, inputs, bus errors and stuck-interrupt backoff')

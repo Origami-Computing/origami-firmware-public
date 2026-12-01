@@ -6,7 +6,8 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / 'src/hal/hal_sd.cpp').read_text()
 start = source.index('bool fileInfo(')
-end = source.index('\nint listFiles(', start)
+# fileInfo ends at the next SD operation (directory reads, then listing).
+end = min(i for i in (source.find('\nbool openDirectory(', start), source.index('\nint listFiles(', start)) if i > 0)
 function = source[start:end]
 code = r'''
 #include <cassert>

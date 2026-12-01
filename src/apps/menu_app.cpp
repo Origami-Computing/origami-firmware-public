@@ -36,6 +36,7 @@
 #include "apps/trex_app.h"
 #include "apps/voice_recorder_app.h"
 #include "apps/wifi_setup_app.h"
+#include "apps/wifi_phone_app.h"
 #include "config/menu_layout.h"
 #include "config/ui_theme.h"
 #include "assets/menu_icons.h"
@@ -134,7 +135,7 @@ static bool animatedMainMenu() {
   return s_page == PAGE_MAIN && !apps::tutorial::navigationLessonActive();
 }
 
-static const MenuEntry kJoinWifi = {"Join Wi-Fi", &apps::wifi_setup::app, PAGE_COUNT, icons::kWifi};
+static const MenuEntry kJoinWifi = {"Join Wi-Fi", &apps::wifi_phone::app, PAGE_COUNT, icons::kWifi};
 static const MenuEntry kUpdateFirmware = {"Update Firmware", &apps::ota_update::app, PAGE_COUNT, nullptr};
 
 static const PageDef& currentPage() {

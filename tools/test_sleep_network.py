@@ -8,5 +8,5 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-for name in ('test_background_network.py', 'test_sleep_network_boundary.py'):
+for name in ('test_background_network.py', 'test_sleep_wake.py', 'test_sleep_network_boundary.py'):
     subprocess.run([sys.executable, str(ROOT / 'tools' / name)], check=True)

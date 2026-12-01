@@ -7,7 +7,7 @@ using services::custom_apps::Identity;
 using services::custom_apps::Package;
 using services::custom_apps::Catalog;
 using services::custom_apps::Result;
-enum class Operation { Catalog, Load, Install, Import, Remove, InitializeFlash, Sync, Download, PrepareNative };
+enum class Operation { Catalog, Load, Install, Import, Remove, InitializeFlash, Sync, Download, PrepareNative, Receive };
 // UI task only. Returns a nonzero operation ticket or zero if busy/unavailable.
 // Submission owns a copy of package bytes. No storage/network I/O on UI task.
 uint32_t request(Operation,const Identity& = Identity{},const uint8_t* bytes=nullptr,size_t size=0,
@@ -21,6 +21,13 @@ enum class DownloadTarget { ByKind, Sd, Flash };
 // depend on an SD card; only a Kami without the customapps partition (an older
 // table, updated over the air) uses SD. Flash and Sd force that medium.
 uint32_t requestDownload(const char* qr, DownloadTarget target=DownloadTarget::ByKind);
+// UI task: install a store package whose bytes arrived another way (Kami Link
+// from the phone). `url`/`sha256` are the store's resolved package descriptor;
+// the worker verifies the hash against the bytes, then applies exactly the
+// identity, medium and replacement rules of requestDownload. Copies the bytes;
+// needs no network. Zero if busy or the descriptor is invalid.
+uint32_t requestReceived(const uint8_t* bytes,size_t size,const char* url,const char* sha256,
+                         DownloadTarget target=DownloadTarget::ByKind);
 // UI task: take terminal result once; transfers owned snapshot to package.
 // Catalog output optional. Outputs untouched until completion. No blocking.
 bool take(uint32_t ticket,Result& result,Package* package=nullptr,Catalog* catalog=nullptr,Identity* identity=nullptr);

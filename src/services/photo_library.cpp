@@ -1,6 +1,7 @@
 #include "services/photo_library.h"
 #include "services/agent_coordination.h"
 #include "services/uploads.h"
+#include "services/photo_upload_backlog.h"
 #include "services/media_delete.h"
 #include "services/background_network.h"
 #include "hal/hal_wifi.h"
@@ -41,6 +42,7 @@ bool Library::removeAt(size_t index,int* removedUploads) {
     if (!catalog_.removeAt(index)) return false;
     int removed=0;
     while (uploads::queue().removeByFilePath(path)) ++removed;
+    photo_upload_backlog::changed();
     if (removedUploads) *removedUploads=removed;
     return true;
 }
@@ -54,17 +56,19 @@ int Library::beginSync() {
         return -1;
     }
     auto& queue=uploads::queue();
+    photo_upload_backlog::changed();
     queue.setUploadPaused(false);
     const auto counts = queue.counts();
     syncStartConfirmed_ = counts.confirmed;
     hal::wifi::scheduleRestore();
     reservation_.release();
-    return counts.pending + counts.active + counts.failed;
+    return counts.total-counts.photos+photo_upload_backlog::pending(counts);
 }
 Library::SyncStatus Library::syncStatus() const {
     auto& queue=uploads::queue();
     const auto counts=queue.counts();
-    return {counts.pending + counts.active,counts.failed,hal::wifi::connected(),counts.confirmed - syncStartConfirmed_,counts.active>0};
+    const auto pending=counts.total-counts.photos+photo_upload_backlog::pending(counts);
+    return {int(pending)-counts.failed,counts.failed,hal::wifi::connected(),counts.confirmed - syncStartConfirmed_,counts.active>0};
 }
 void Library::close() {
     browseReady_=false;

@@ -24,7 +24,9 @@ struct UploadQueue {
     write('core/menu_config.h','')
     write('services/net_poll.h','#include <stdint.h>\nnamespace services {namespace net_poll {bool onboardingRegistrationPriority();void requestStop();bool running();bool stop(uint32_t);bool start();void requestStart();bool startRequested();}}')
     write('hal/hal_sd.h','namespace hal {namespace sd {bool mounted();}}')
-    write('widgets/sync.h','#include <stdint.h>\nnamespace widgets {namespace sync {void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
+    write('widgets/sync.h','#include <stdint.h>\nnamespace widgets {namespace sync {inline bool reclaimPollingStack(uint32_t){return true;}inline void restartPollingIfRequested(){}void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
+    write('services/photo_upload_backlog.h','#include "upload_queue.h"\nnamespace services {namespace photo_upload_backlog {inline void tick(UploadQueue&) {}}}')
+    write('services/media_upload_index.h','#include "upload_queue.h"\nnamespace services {namespace media_upload_index {inline void tick(UploadQueue&) {}}}')
     write('services/firmware_update.h','namespace services {namespace firmware_update {inline bool noticeInFlight(){return false;}}}')
     write('main.cpp',r'''
 #include "services/uploads.h"

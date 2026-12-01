@@ -22,6 +22,7 @@ bool write(const Target& target, const uint8_t* jpeg, size_t length);
 // A zero segment length preserves the original write path (metadata unavailable).
 bool write(const Target& target, const uint8_t* jpeg, size_t length,
            const uint8_t* exif, size_t exifLength);
-// Queue failure retains the saved photo for local browsing; no implicit deletion.
+// Accept a saved photo for upload. A full 20-item window leaves it in the SD
+// backlog for automatic refill; true need not mean an active queue entry yet.
 bool enqueue(const Target& saved);
 } }

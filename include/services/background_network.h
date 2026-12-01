@@ -7,7 +7,8 @@ namespace services { namespace background_network {
 // Single HTTP batch across periodic polling, uploads and Settings OTA notices.
 // Nonblocking admission:
 // busy or low-internal-memory callers defer instead of competing with foreground
-// TLS/DMA. Memory admission requires 24 KB free and a 12 KB contiguous block.
+// TLS/DMA. Generic admission requires 24 KiB free / 12 KiB contiguous. Exclusive
+// retained-stack UploadQ also permits 32 KiB free / 10 KiB contiguous after handoff.
 // Release before idle/pause acknowledgment. Notice admission precedes worker
 // allocation, with ownership transferred via its atomic state. Not an Agent lock.
 class PeriodicWork {
@@ -16,7 +17,10 @@ public:
     ~PeriodicWork() { release(); }
     PeriodicWork(const PeriodicWork&) = delete;
     PeriodicWork& operator=(const PeriodicWork&) = delete;
-    bool tryEnter(bool installWorker=false);
+    // `network` false: local storage work (no HTTP/TLS). It keeps exclusivity
+    // and audio priority but skips the network memory reserve, which phone
+    // setup's BLE + Wi-Fi coexistence can never meet.
+    bool tryEnter(bool installWorker=false, bool network=true);
     static void prioritizeInstall(bool wanted);
     // At a completed HTTP boundary, yield to a waiting peer or memory pressure.
     // Caller must delay before retrying; never call with live HTTP/SD resources.
@@ -27,11 +31,17 @@ public:
     static bool hasMemoryReserve();
     void release();
 private:
+    friend bool acquireUploadNetwork(uint32_t timeoutMs);
+    bool tryEnterImpl(bool installWorker, bool network, bool retainedUpload);
     bool entered_ = false;
 };
 
 // UploadQueue callbacks: admission runs on svc_task; release runs on uploadq.
 // Own Agent/poller/widget handoff and defer poller restart until uploadq exits.
+// Reclaim idle worker resources before checking TLS memory headroom; low-memory
+// onboarding registration retains its bounded priority window.
+// Under pressure, retire paused widget_poll to reclaim its internal stack;
+// restart it from the service tick after UploadQ releases network ownership.
 bool acquireUploadNetwork(uint32_t timeoutMs);
 void releaseUploadNetwork();
 // svc_task, immediately after uploads::tick(), under the same ServiceWork guard.

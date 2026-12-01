@@ -6,6 +6,10 @@ enum class WifiResult { None, Back, Skipped, Failed, Joined };
 // Stable IDs retain the existing camera/menu/service handoff contracts.
 struct Flow {
  static constexpr unsigned kSelect=36,kInterest=37,kAccount=38,kWifiChoice=39,kLogin=40,kWifiWebsite=41,kProjects=42,kSending=43,kFinished=44,kBuildIntro=45,kBuildSetup=46,kBuildConnect=47,kBuildBrowse=48,kBuildDone=49,kPhotoSent=142,kPhotoError=143,kPowerHome=160,kPowerHeld=161,kPowerReturn=162,kPowerResume=165;
+ // Phone-led setup: unpaired first-boot page and the eye arrival. Any button
+ // falls back to today's welcome page (the caller ignores input while a phone
+ // is connected). Not persisted: progress stores them as the welcome page.
+ static constexpr unsigned kPhone=150,kLeap=151;
  unsigned page=0,origin=kProjects,selection=0,interest=0;
  bool account=false,joinWifi=false,practiced=false,wifiOnly=false,connected=false,setupPublished=false,installed=false;
  void reset(){*this=Flow{};}
@@ -15,6 +19,7 @@ struct Flow {
  bool canExitReplay(bool completed) const {
   if(!completed || wifiOnly)return false;
   switch(page){
+   case kPhone: case kLeap: // Phone-led setup retains control.
    case 3: case 4: // Individual A and B button lessons.
    case 25: // Hold A+B to speak to the live agent.
    case 122: case 123: case 124: // Scripted speaking demonstration.
@@ -39,6 +44,7 @@ struct Flow {
   else if(page==6&&i==Input::Rotate)setPage(5);
   else if(page==5&&i==Input::C)setPage(kSelect);
   else switch(page){
+   case kPhone:case kLeap:if(i!=Input::Rotate)setPage(0);break;
    case kSelect:if(i==Input::C&&selection==1)setPage(kInterest);break;
    case kInterest:if(i==Input::C){if(selection==3){reset();break;}interest=selection;account=false;connected=false;joinWifi=false;setupPublished=false;installed=false;setPage(interest?141:kWifiChoice);}break;
    case kAccount:if(i==Input::A)setPage(kInterest);else if(i==Input::C){setPage(selection? kWifiChoice:141);}break;

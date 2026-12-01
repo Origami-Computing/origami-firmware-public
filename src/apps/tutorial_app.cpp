@@ -38,6 +38,10 @@
 #include "ui/home_eyes.h"
 #include "ui/kami_motion.h"
 #include "services/automation.h"
+#include "ui/onboarding_phone_view.h"
+#include "services/phone_link.h"
+#include "hal/hal_ble.h"
+#include "sfx/sfx_lib.h"
 #include <Arduino.h>
 
 namespace apps { namespace tutorial {
@@ -54,6 +58,45 @@ services::custom_apps::Catalog* s_apps=nullptr;uint32_t s_catalogJob=0;bool s_ca
 onboarding::Controls s_controls;
 bool s_audioSelected=false;
 unsigned s_backCount=0;uint32_t s_usbSuccessAt=0;
+// Phone-led setup (services::phone_link hooks). The leap timeline is relative
+// to s_landAt; flags make its sound/haptic/event one-shot.
+uint32_t s_landAt=0;bool s_leapLanded=false,s_leapHappy=false,s_phoneCached=false;
+bool s_phoneLessons=false,s_phonePhoto=false;const char* s_lastLesson=nullptr;
+// The landed page ignores device buttons, so a phone that leaves would strand
+// Kami there. After this long without a phone it shows the setup QR again; a
+// phone reconnecting from that QR page lands Kami back where it was.
+constexpr uint32_t kPhoneGoneMs=180000;
+uint32_t s_phoneGoneAt=0;bool s_phoneReturnable=false;
+const char* lessonName(unsigned p){
+ switch(p){case 3:return "press_a";case 4:return "press_b";case 6:return "spin_c";case 5:return "press_c";case 36:case 18:case 19:return "menu";case 25:return "talk";default:return nullptr;}
+}
+void publishLessonName(const char* name,const char* text=nullptr){
+ if(name){if(name!=s_lastLesson)services::phone_link::publishLesson(name,text);s_lastLesson=name;}
+ else if(s_lastLesson){services::phone_link::publishLesson("done");s_lastLesson=nullptr;}
+}
+void publishLessonPage(){publishLessonName(lessonName(s_flow.page));}
+// Phone lessons: the live talk lesson needs a linked account and Wi-Fi.
+bool phoneCanTalk(){return core::secrets::backendConfig().apiKey[0]&&hal::wifi::connected();}
+// While the home agent owns the screen during the phone talk lesson, mirror
+// its turn to the phone. Between phases the last one stays published.
+// The reply carries Kami's words so the phone can show the exchange; `done`
+// repeats them because BLE is off during the turn and the phone may only
+// reconnect after it.
+char s_talkReply[400]={};
+void publishTalkPhase(){
+ if(!s_phoneLessons)return;
+ const char* name=apps::agent::isRecording()?"listening":apps::agent::isSending()?"thinking":
+  apps::agent::isShowingError()?"talk_error":apps::agent::isOnReplyScreen()?"reply":nullptr;
+ if(!name)return;
+ if(!strcmp(name,"listening"))s_talkReply[0]='\0';
+ if(!strcmp(name,"reply")&&name!=s_lastLesson)apps::agent::copyReplyText(s_talkReply,sizeof(s_talkReply));
+ publishLessonName(name,!strcmp(name,"reply")?s_talkReply:nullptr);
+}
+// Unpaired (no account key, no saved Wi-Fi) first boot: offer phone setup.
+void offerPhoneSetup(){
+ if(s_flow.page==0&&!core::secrets::backendConfig().apiKey[0]&&core::secrets::wifiNetworkCount()==0){s_flow.setPage(Flow::kPhone);s_landAt=0;}
+}
+void showLanded(){s_flow.setPage(Flow::kLeap);s_landAt=millis()-uint32_t(ui::onboarding_phone::kCaptionAt);s_leapLanded=s_leapHappy=true;}
 bool s_controlSuccessDrawn=false;
 services::photos::Target s_photo;
 // Keep the idle agent socket paused through capture/review/send. The upload
@@ -156,6 +199,7 @@ bool load(){
 }
 void enterView(){
  s_exitChoice=ExitChoice::Closed;
+ publishLessonPage();s_phoneCached=false;
  s_controls.reset(s_flow.page);s_controlSuccessDrawn=false;s_usbSuccessAt=0;s_catalogRequested=false;
  refreshCopy();s_reviewCached=false;
  stopSpeech();s_speechLetters=s_speechBlips=0;
@@ -166,6 +210,13 @@ void enterView(){
  s_started=millis();s_lastDraw=0;s_dirty=true;
 }
 void changed(){
+ // Phone-started lessons hand back to the phone after the menu lesson.
+ // With a linked account on Wi-Fi they first try talking to Kami (hold A+B).
+ if(s_phoneLessons&&s_flow.page==Flow::kInterest){
+  if(phoneCanTalk()){s_flow.account=s_flow.connected=true;s_flow.setPage(25);}
+  else{s_phoneLessons=false;showLanded();}
+ }
+ publishLessonPage();s_phoneCached=false;
  s_controls.reset(s_flow.page);s_controlSuccessDrawn=false;s_usbSuccessAt=0;s_catalogRequested=false;
  refreshCopy();s_reviewCached=false;
  stopSpeech();s_speechLetters=s_speechBlips=0;
@@ -180,7 +231,23 @@ void prepareWorkflow(){
  else if(s_flow.page==12){if(s_flow.interest||s_flow.setupPublished)s_flow.account=core::secrets::backendConfig().apiKey[0]!=0;s_flow.wifiReturned(apps::wifi_setup::takeTutorialResult());}
  else if(s_flow.page==19){s_flow.connected=s_flow.connected||hal::wifi::connected();s_flow.menuReturned();}
  else if(s_flow.page==129){auto result=apps::app_store::takeTutorialResult();s_flow.installed|=result==apps::app_store::TutorialResult::Installed;s_flow.setPage(result==apps::app_store::TutorialResult::Back?128:133);}
- else if(s_flow.page==30){auto photo=apps::cine_camera::takeTutorialPhoto();if(photo.valid()){s_photo=photo;s_photoQueued=false;s_flow.page=31;Serial.println("[tutorial-photo] review camera_released=1 reconnect_requested=1 queued=0");}else{s_photoTransport.release();s_flow.page=40;}}
+ else if(s_flow.page==30){auto photo=apps::cine_camera::takeTutorialPhoto();
+  if(photo.valid()&&s_phonePhoto){
+   // Phone-led setup: the photo uploads like any Kami photo and the phone
+   // finds it in the account; queue ownership keeps the file. Return to the
+   // phone-led waiting view; the device's own review/outro would otherwise
+   // run on and complete onboarding early.
+   const bool queued=services::photos::enqueue(photo);
+   services::phone_link::notePhotoTaken(photo.sequence,photo.path);
+   s_photoTransport.release();showLanded();
+   Serial.printf("[tutorial-photo] phone photo queued=%d; waiting for the phone\n",queued?1:0);}
+  else if(photo.valid()){s_photo=photo;s_photoQueued=false;s_flow.page=31;Serial.println("[tutorial-photo] review camera_released=1 reconnect_requested=1 queued=0");}
+  else{
+   s_photoTransport.release();
+   // Tell the phone why there is no photo rather than leaving it waiting.
+   if(s_phonePhoto){services::phone_link::notePhotoFailed(hal::sd::mounted()?"cancelled":"sd");showLanded();}
+   else s_flow.page=40;}
+  s_phonePhoto=false;}
  refreshCopy();
  save();
 }
@@ -221,6 +288,7 @@ void tick(uint32_t now){
  if(s_flow.page==5&&!s_controls.success){
   const bool down=hal::input::buttonCDown();
   if(down!=s_controls.held){
+   services::phone_link::publishInput('C',down);
    const unsigned feedback=s_controls.button(2,down,now);
    if(feedback)services::vibration::navigationFeedback(services::vibration::Cue::Scroll);
    s_dirty=true;
@@ -228,6 +296,24 @@ void tick(uint32_t now){
  }
  if(s_flow.wifiOnly && s_flow.page==Flow::kFinished){NavHandler::instance().pop();return;}
  if(now-s_lastDraw>=40)s_dirty=true;
+ if(s_flow.page==Flow::kLeap&&s_landAt){
+  const int32_t t=int32_t(now-s_landAt);
+  if(t>=0&&!s_leapLanded){s_leapLanded=true;sfx::play(sfx::kSfxBootEyeLand);services::vibration::navigationFeedback(services::vibration::Cue::Select);services::phone_link::leapLanded();}
+  if(t>=ui::onboarding_phone::kHappyAt&&!s_leapHappy){s_leapHappy=true;sfx::play(sfx::kSfxBootPresents);}
+ }
+ const bool phone=services::phone_link::connected();
+ if(s_flow.page==Flow::kLeap&&s_leapLanded){
+  if(phone)s_phoneGoneAt=0;
+  else if(!s_phoneGoneAt)s_phoneGoneAt=now|1;
+  else if(now-s_phoneGoneAt>=kPhoneGoneMs){
+   Serial.println("[tutorial] phone gone; showing the setup QR again");
+   s_phoneGoneAt=0;s_phoneReturnable=true;s_flow.setPage(Flow::kPhone);s_landAt=0;changed();
+  }
+ }else{
+  s_phoneGoneAt=0;
+  if(s_flow.page!=Flow::kPhone)s_phoneReturnable=false;
+  else if(s_phoneReturnable&&phone){s_phoneReturnable=false;showLanded();changed();}
+ }
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  if(s_frozen)return;
 #endif
@@ -291,16 +377,18 @@ void onInput(hal::input::InputEvent ev){
   }
   return;
  }
+
  if(onboarding::Controls::accepts(s_flow.page)){
   unsigned haptics=0;
   switch(ev.type){
-   case ET::ButtonA_Press:haptics=s_controls.button(0,true,millis());break;
-   case ET::ButtonA_Release:haptics=s_controls.button(0,false,millis());break;
-   case ET::ButtonB_Press:haptics=s_controls.button(1,true,millis());break;
-   case ET::ButtonB_Release:haptics=s_controls.button(1,false,millis());break;
-   case ET::ButtonC_Press:haptics=s_controls.button(2,true,millis());break;
-   case ET::ButtonC_Release:haptics=s_controls.button(2,false,millis());break;
-   case ET::Scroll:haptics=s_controls.turn(-ev.delta,millis(),ev.rotaryUndo);break;
+   case ET::ButtonA_Press:services::phone_link::publishInput('A',true);haptics=s_controls.button(0,true,millis());break;
+   case ET::ButtonA_Release:services::phone_link::publishInput('A',false);haptics=s_controls.button(0,false,millis());break;
+   case ET::ButtonB_Press:services::phone_link::publishInput('B',true);haptics=s_controls.button(1,true,millis());break;
+   case ET::ButtonB_Release:services::phone_link::publishInput('B',false);haptics=s_controls.button(1,false,millis());break;
+   // Page 5 publishes C from the physical level in tick().
+   case ET::ButtonC_Press:if(s_flow.page!=5)services::phone_link::publishInput('C',true);haptics=s_controls.button(2,true,millis());break;
+   case ET::ButtonC_Release:if(s_flow.page!=5)services::phone_link::publishInput('C',false);haptics=s_controls.button(2,false,millis());break;
+   case ET::Scroll:if(!ev.rotaryUndo)services::phone_link::publishWheel(-ev.delta);haptics=s_controls.turn(-ev.delta,millis(),ev.rotaryUndo);break;
    default:break;
   }
   if(haptics)services::vibration::navigationFeedback(services::vibration::Cue::Scroll);
@@ -338,6 +426,9 @@ void onInput(hal::input::InputEvent ev){
    s_photo={};s_flow.setPage(30);changed();return;
   }
  }
+ // Setup is phone-led: the waiting and leap pages ignore device buttons, so a
+ // press never drops Kami into the on-device (non-phone) welcome flow.
+ if(s_flow.page==Flow::kPhone||s_flow.page==Flow::kLeap){services::vibration::suppressInputFeedback();return;}
  if(s_flow.page==Flow::kLogin&&input==Input::B&&(s_flow.interest||s_flow.setupPublished))s_flow.account=core::secrets::backendConfig().apiKey[0]!=0;
  if(!s_flow.input(input)){services::vibration::suppressInputFeedback();return;}
  services::vibration::navigationFeedback(services::vibration::Cue::Select);changed();
@@ -411,7 +502,11 @@ void draw(TFT_eSprite& c){
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  if(s_preview){ui::onboarding_scenes::render(c,s_flow.page,ms,s_previewSelection,s_previewDetail);s_drawUs=micros()-started;hal::display::markAllDirty();return;}
 #endif
- if(s_flow.page==31){
+ if(s_flow.page==Flow::kPhone){
+  if(!s_phoneCached){ui::onboarding_phone::waiting(c);s_phoneCached=true;}
+ }else if(s_flow.page==Flow::kLeap){
+  ui::onboarding_phone::leap(c,s_landAt?int(int32_t(millis()-s_landAt)):-100000);
+ }else if(s_flow.page==31){
   if(!s_reviewCached){
    c.fillSprite(kUiBg);
    const bool rendered=s_photo.valid()&&hal::display::drawJpegFileScaled(s_photo.path,0,0,280,240,hal::display::ImageFit::Cover);
@@ -520,10 +615,20 @@ void beginWifiSetup(){
 }
 void serviceBootOffer(){
  auto& nav=NavHandler::instance();
+ // Service the whole workflow, including its scanner, menu and Agent children.
+ // No hidden exit: holding A+B (also "back" in the lessons) must never leave
+ // onboarding halfway, which stranded the phone setup without Wi-Fi or photo.
  if(s_talkPending){
   if(!apps::agent::isAtHomescreen())s_agentStarted=true;
+  publishTalkPhase();
   if(s_agentStarted&&nav.depth()==1&&!nav.systemScreenActive()&&apps::agent::isAtHomescreen()){
-   s_talkPending=false;s_flow.agentReturned();nav.push(&app);nav.setWorkflowPolicy({});
+   s_talkPending=false;
+   if(s_phoneLessons){
+    s_phoneLessons=false;showLanded();
+    // `done` with the reply; enterView must not republish a bare `done`.
+    services::phone_link::publishLesson("done",s_talkReply);s_lastLesson=nullptr;
+   }else s_flow.agentReturned();
+   nav.push(&app);nav.setWorkflowPolicy({});
   }
   return;
  }
@@ -540,12 +645,57 @@ void serviceBootOffer(){
  load();
  if(!progress.completed){
   if(!progress.offered && !services::onboarding_progress::markOffered()){Serial.println("[tutorial] first-boot marker save failed");return;}
+  offerPhoneSetup();
+  // Kami restarted mid phone setup so BLE could start (after the talk
+  // lesson): land back on the phone-led page; the phone continues.
+  if(services::phone_link::takeSetupRestart()){showLanded();services::phone_link::publishLesson("done");}
   s_active=true;services::notifyUserActivity();nav.push(&app);
  }
 }
+// ---- services::phone_link hooks (UI task) ----
+// Phone actions apply only while this workflow is the visible top app; a
+// covering camera/menu/agent keeps ownership and the phone gets `unavailable`.
+static bool phoneTarget(){
+ auto& nav=NavHandler::instance();
+ if(isActive())return s_exitChoice==ExitChoice::Closed;
+ if(s_active||nav.depth()!=1||nav.systemScreenActive())return false;
+ if(services::onboarding_progress::load().completed)return false;
+ s_bootChecked=true;load();s_active=true;services::notifyUserActivity();nav.push(&app);
+ return isActive();
+}
+bool phoneLeap(uint32_t landInMs){
+ if(!phoneTarget()||s_flow.wifiOnly)return false;
+ s_flow.setPage(Flow::kLeap);changed();
+ s_landAt=millis()+landInMs;s_leapLanded=s_leapHappy=false;
+ return true;
+}
+bool phoneLessons(){
+ if(!phoneTarget()||s_flow.wifiOnly)return false;
+ s_phoneLessons=true;s_flow.setPage(3);changed();return true;
+}
+bool phonePhoto(){
+ if(!phoneTarget()||s_flow.wifiOnly)return false;
+ s_phoneLessons=false;s_phonePhoto=true;s_flow.setPage(30);changed();return true;
+}
+bool phoneFinish(){
+ if(!s_active){
+  // Setup already left on the device: record completion only.
+  s_completed=true;return services::onboarding_progress::save(0,true);
+ }
+ if(!isActive()||s_flow.wifiOnly)return false;
+ s_phoneLessons=s_phonePhoto=false;s_flow.setPage(34);changed();return true;
+}
+bool phoneSetupDone(){return services::onboarding_progress::load().completed;}
+// Keep BLE beside Wi-Fi only for the onboarding workflow itself, not the
+// Settings Wi-Fi reuse of these pages.
+bool phoneSetupActive(){return s_active&&!s_flow.wifiOnly;}
+bool phoneSetupVisible(){return isActive()&&!s_flow.wifiOnly;}
+
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 bool restartForTesting(){
- if(!services::onboarding_progress::resetForDevelopment())return false;
+ // Keep "offered": a development board without a passed factory checklist
+ // otherwise boots into the factory test if it restarts before this reopens.
+ if(!services::onboarding_progress::resetForDevelopment()||!services::onboarding_progress::markOffered())return false;
  NavHandler::instance().setWorkflowPolicy({});
  s_talkPending=s_agentStarted=false;NavHandler::instance().popToRoot();s_bootChecked=false;return true;
 }

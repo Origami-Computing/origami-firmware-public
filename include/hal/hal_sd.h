@@ -127,6 +127,15 @@ int listFiles(const char* dir, const char* ext, char* out, int maxFiles, int max
 // opening a file handle. Requires an absolute SD path; outputs change on success only.
 bool fileInfo(const char* path, size_t& bytes, uint32_t& modified);
 
+// Bounded directory enumeration: one entry per call, SPI owned only during I/O.
+// Single service owner; close on completion/error. Entries can change during a
+// scan; callers reconcile periodically rather than treating this as a snapshot.
+struct DirectoryReader { void* handle = nullptr; };
+enum class DirectoryResult { Entry, End, Error };
+bool openDirectory(const char* path, DirectoryReader& reader);
+DirectoryResult nextDirectoryEntry(DirectoryReader& reader, char* name, size_t capacity, bool& directory);
+void closeDirectory(DirectoryReader& reader);
+
 // Scan dir for subdirectories. out is a flat char array:
 // out[i * maxNameLen] = bare directory name (not full path) of dir i.
 // Skips files and macOS ._* entries. Sorts alphabetically. Returns dir count.

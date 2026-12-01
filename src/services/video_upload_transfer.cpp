@@ -204,7 +204,7 @@ BackendResult request(BackendOperation operation,const core::secrets::BackendReq
     return {BackendOutcome::Reply,w.reply.status};
 }
 TransferResult transfer(const char* id,const char* path,Resume& record,const core::video_upload::Response& admission,
-                        bool (*checkpoint)(void*),void* context){
+                        bool (*checkpoint)(void*),void* context,void (*progress)(void*,uint32_t,uint32_t)){
     using namespace core::video_upload;
     if(!id||!path||!checkpoint||!validIdentity(record.media)||!admission.hasUpload||admission.state!=State::Pending||
        strnlen(record.backendBinding,sizeof(record.backendBinding))>=sizeof(record.backendBinding)||
@@ -244,6 +244,7 @@ TransferResult transfer(const char* id,const char* path,Resume& record,const cor
     if(!w.begin(record.location,"HEAD",admission.token,true)||!w.text("\r\n")||!w.response())return failure();
     uint32_t offset=0;
     if(!resumeOffset(w.reply,record.media.bytes,offset))return failure();
+    if(progress)progress(context,offset,record.media.bytes);
     if(!w.ready())return failure();
     services::media_upload::current().set(offset,record.media.bytes);
     if(offset==record.media.bytes)return {Transfer::Verify,w.reply.status};
@@ -268,6 +269,7 @@ TransferResult transfer(const char* id,const char* path,Resume& record,const cor
         if(!w.send(payload.data,got,true))return failure();
         sent+=got;
         services::media_upload::current().set(offset+sent,record.media.bytes);
+        if(progress)progress(context,offset+sent,record.media.bytes);
     }
     // Storage may finalize the object before acknowledging the last PATCH.
     // Keep cancellation live while allowing that bounded provider operation.
