@@ -11,11 +11,11 @@ builds, not published updates; their changes are included under v1.0.8.
 
 Unreleased.
 
-Changes since v1.0.16.
+Changes since v1.0.15.
 
 - Set up Kami with the Kami app: Kami shows a setup QR, pairs with your phone over Bluetooth, and the app guides Wi-Fi, account, controls, talking and a first photo.
 - Join Wi-Fi and install apps from the Kami app as well as by QR code or audio.
-- Show photos and videos full screen with EXIF capture dates, on-demand controls, a video title card and upload progress over the photo.
+- Show photos and videos full screen with EXIF capture dates (now recorded in Camera photos when the clock is known), on-demand controls, a video title card and upload progress.
 - Redesign voice turns around Kami's eyes with new sounds; A+B tap starts agent mode, hold is push-to-talk, and releasing late keeps the reply.
 - Refine menus with consistent four-row lists, typography and smoother 220 ms transitions that redraw only the rows that change.
 - Upload large photo backlogs steadily beyond the 20-slot queue, keep uploads running through Camera, and explain video upload failures.
