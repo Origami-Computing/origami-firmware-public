@@ -109,6 +109,11 @@ uint32_t teEdgeCount();
 
 void setEnabled(bool on);
 void setBacklight(bool on);
+/** UI task, with no flush in progress. Puts the ST7789 into sleep-in (display
+ *  off, oscillator and charge pumps stopped, GRAM kept) or brings it back.
+ *  Idempotent. Enforces the controller's 120 ms SLPIN/SLPOUT spacing by
+ *  blocking, and takes the SPI lock for the commands. Backlight is separate. */
+void setPanelSleep(bool asleep);
 /**
  * Soft-start the backlight: PWM duty 0->100% over durationMs, then hand the pin
  * back to plain digital HIGH (so setBacklight()/sleep paths stay digital). Used

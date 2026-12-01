@@ -1,5 +1,6 @@
 #include "hal/shipping_power.h"
 #include "hal/hal_bus.h"
+#include "hal/sleep_pins.h"
 #include "Pins.h"
 #include <Wire.h>
 #include <driver/gpio.h>
@@ -8,7 +9,10 @@
 namespace hal { namespace shipping {
 namespace {
 constexpr uint8_t address=0x22;
-constexpr uint8_t outputs[3]={0x9c,0x84,0x78};
+// Also drive low every input that can float into the shared interrupt and
+// turn shipping sleep into a boot loop: IMU/codec INT (P05/P06, unpowered with
+// VSYS off) and the no-connect pins P00, P01, P10, P11 and P20.
+constexpr uint8_t outputs[3]={0xff,0x87,0x79};
 constexpr uint8_t levels[3]={0,0,0x40}; // camera PWDN asserted; all enables low
 bool writeReg(uint8_t reg,uint8_t value) {
     Wire.beginTransmission(address); Wire.write(reg); Wire.write(value);
@@ -27,14 +31,8 @@ bool prepare() {
     for(uint8_t p=0;p<3;++p) ok=writeReg(4+p,levels[p]) && ok;
     for(uint8_t p=0;p<3;++p) ok=writeReg(12+p,uint8_t(~outputs[p])) && ok;
     hal::bus::unlockI2c();
-    // Drop direct pins before releasing any existing deep-sleep holds.
-    pinMode(LCD_RESET_PIN,OUTPUT); digitalWrite(LCD_RESET_PIN,LOW);
-    pinMode(LCD_CS_PIN,OUTPUT); digitalWrite(LCD_CS_PIN,HIGH);
-    pinMode(SD_CS,OUTPUT); digitalWrite(SD_CS,HIGH);
-    gpio_hold_en((gpio_num_t)LCD_RESET_PIN);
-    gpio_hold_en((gpio_num_t)LCD_CS_PIN);
-    gpio_hold_en((gpio_num_t)SD_CS);
-    gpio_deep_sleep_hold_en();
+    // Panel and VSYS rails are off: park direct pads low so none back-feeds them.
+    hal::sleep_pins::parkForRailsOff();
     pinMode(IO_EXPANDER_INT_B_PIN,INPUT_PULLUP);
     return ok && outputsOff();
 }
@@ -62,7 +60,7 @@ void sleep(uint32_t retrySeconds,bool expectedUsb) {
     Inputs unused{}; const bool ok=read(unused); // acknowledge all ports
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     if(!ok || digitalRead(IO_EXPANDER_INT_B_PIN)==LOW) retrySeconds=30;
-    else if(esp_sleep_enable_ext0_wakeup((gpio_num_t)IO_EXPANDER_INT_B_PIN,0)!=ESP_OK) retrySeconds=30;
+    else if(hal::sleep_pins::armExpanderWake()!=ESP_OK) retrySeconds=30;
     if(ok && unused.usb!=expectedUsb) retrySeconds=1;
     if(retrySeconds) esp_sleep_enable_timer_wakeup(uint64_t(retrySeconds)*1000000ULL);
     Serial.printf("[shipping] sleeping retry_s=%lu\n",(unsigned long)retrySeconds);

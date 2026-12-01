@@ -102,6 +102,11 @@ const Spec& spec(Id id);
  * Logs the spawn (name, core, priority, stack) on success, and an error on
  * failure — useful for catching priority / stack misconfiguration at boot.
  */
+/** Phone setup only (UI task): while true, a widget_poll spawn that finds no
+ * heap block borrows the shared network stack once it is Free. The caller
+ * quiesces its owners (net_poll) first and restores them after widget_poll
+ * retires; deleteCurrent() returns the slot. */
+void allowWidgetPollOnNetworkStack(bool allow);
 TaskHandle_t spawn(Id id, TaskFunction_t fn, void* arg = nullptr);
 
 /** Self-delete after publishing service quiescence. UploadQ/NetPoll/OtaDownload/VideoCapture must use

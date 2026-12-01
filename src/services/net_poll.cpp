@@ -392,7 +392,14 @@ void lifecycle::run(void*) {
       // telemetry queue preserves work until WiFi returns.
       if (hal::wifi::connected()) {
         background_network::PeriodicWork periodic;
-        if (!periodic.tryEnter()) {
+        // Registration is one short HTTPS request (TLS buffers in PSRAM). Phone
+        // setup keeps BLE beside Wi-Fi, which never meets the general reserve,
+        // so an unregistered device with an account key may register without
+        // it. Only registration runs under that relaxed admission.
+        const bool registrationOnly = !background_network::PeriodicWork::hasMemoryReserve() &&
+            (onboardingRequestPending() ||
+             (!core::secrets::hasDeviceToken() && core::secrets::backendConfig().apiKey[0]));
+        if (!periodic.tryEnter(false, !registrationOnly)) {
           phase("periodic_wait");
           ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
           continue; // No transport acquired; normal stop check and watchdog feed next tick.
@@ -416,6 +423,12 @@ void lifecycle::run(void*) {
         if (!registered && s_registrationRetry.priority(millis())) {
           periodic.release();
           phase("registration_retry_wait");
+          ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
+          continue;
+        }
+        if (registrationOnly) {
+          periodic.release();
+          phase("registration_only");
           ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
           continue;
         }

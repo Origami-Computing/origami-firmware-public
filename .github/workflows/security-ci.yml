@@ -53,6 +53,17 @@ jobs:
           python3 tools/test_tutorial_progress.py
           python3 tools/test_onboarding_controls.py --state-only
           python3 tools/test_sleep_network_boundary.py
+          python3 tools/test_sleep_network.py
+          python3 tools/test_sleep_wake.py
+          python3 tools/test_phone_link_frame.py
+          python3 tools/test_media_upload_index.py
+          python3 tools/test_photo_upload_backlog.py
+          python3 tools/test_sync_backlog_counts.py
+          python3 tools/test_gallery_upload_completion.py
+          python3 tools/test_upload_suspension.py
+          python3 tools/test_upload_file_mutation.py
+          python3 tools/test_app_store_lifecycle.py
+          python3 tools/test_wifi_removal_contract.py
           python3 tools/test_lua_security.py
           python3 -m unittest discover -s tests/ota -v
       - name: Build production firmware

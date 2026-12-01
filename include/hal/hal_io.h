@@ -61,6 +61,23 @@ bool readExpanderPort(uint8_t port, uint8_t* value, uint8_t* txError,
 void pauseButtonInterrupt();
 /** Restore the expander ~INT GPIO interrupt. */
 void resumeButtonInterrupt();
+/** Deep sleep only, after VSYS is off: drive the IMU/codec interrupt inputs
+ *  (P05/P06) and the no-connect expander pins low as outputs, so no floating
+ *  input can keep waking the CPU. configureDefaultPins() at boot returns
+ *  P05/P06 to inputs; the no-connect pins stay low outputs. */
+void parkSwitchedRailInputs();
+
+/** Battery sleep only (UI task): find which `candidates` inputs (bits 1u << IOX
+ *  index) have no external bias and park those as LOW outputs, so their noise
+ *  cannot keep tripping the shared ~INT. Each line is driven low for a moment
+ *  and read back; a pulled-up line returns HIGH and stays an input. A line its
+ *  driver holds low (charger present, card inserted) is parked low too, which is
+ *  harmless against an open-drain or switch-to-ground driver. Never pass buttons.
+ *  Returns every currently parked bit. While parked, chargerPgActiveLow() and
+ *  chargerChgActiveLow() report not asserted. */
+uint32_t parkFloatingInputs(uint32_t candidates);
+/** Return every parked line to an input. configureDefaultPins() also does this. */
+void restoreParkedInputs();
 void enableRegulators(bool enable2v8, bool enable1v8);
 
 /** Enable/disable the Stemma QT 3.3V rail (controlled via expander IOX_STEMMA_POWER_EN). */

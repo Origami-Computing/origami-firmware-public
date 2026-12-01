@@ -1,5 +1,6 @@
 #include "services/cine_camera.h"
 #include "services/photo_storage.h"
+#include "services/gallery_receipt.h"
 #include "hal/hal_sd.h"
 #include "core/watchdog.h"
 #include "core/cine_shutter.h"
@@ -220,6 +221,10 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
   auto target = photos::prepare();
   if (!target.valid()) {
     snprintf(status_.message, sizeof(status_.message), "Could not create photo");
+    return false;
+  }
+  if(!enqueueUpload && !gallery_receipt::holdForReview(target.path)) {
+    snprintf(status_.message,sizeof(status_.message),"Could not reserve photo review");
     return false;
   }
   status_.sequence = target.sequence;

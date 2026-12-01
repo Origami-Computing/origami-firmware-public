@@ -39,6 +39,11 @@ static void compositeNavigationHint(uint16_t*){}
 using apps::onboarding::Flow;
 using apps::onboarding::WifiResult;
 Flow s_flow;
+bool s_phoneCached=false,s_phoneLessons=false,s_phonePhoto=false;
+void publishLessonPage(){}void showLanded(){s_flow.setPage(Flow::kLeap);}
+bool talkReady=false;bool phoneCanTalk(){return talkReady;}
+const char* photoFailure=nullptr;bool sdMounted=true;namespace hal {namespace sd {bool mounted(){return sdMounted;}}}
+namespace services {namespace phone_link {void publishInput(char,bool){}void notePhotoTaken(unsigned,const char*){}void notePhotoFailed(const char* r){photoFailure=r;}} namespace photos {bool enqueue(const Target&){return true;}}}
 unsigned s_usbSuccessAt=0;bool s_controlSuccessDrawn=false;bool s_catalogRequested=false;
 namespace core {namespace secrets {struct Config{char apiKey[2]={};};Config& backendConfig(){static Config c;return c;}}}
 namespace hal {namespace wifi {bool connected(){return false;}}namespace input {bool cDown=false;bool buttonCDown(){return cDown;}}}
@@ -56,7 +61,7 @@ struct {unsigned releases=0;void release(){++releases;}} s_photoTransport;
 unsigned photoTakes=0,copyRefreshes=0,motionPreparations=0;
 void refreshCopy(){++copyRefreshes;}
 void prepareMotion(){++motionPreparations;}
-struct {void println(const char*){}} Serial;
+struct {void println(const char*){} template<class...T>void printf(const char*,T...){} } Serial;
 namespace apps {namespace cine_camera {
 services::photos::Target takeTutorialPhoto(){++photoTakes;auto result=photoResult;photoResult={};return result;}
 }}
@@ -141,6 +146,19 @@ int main(){
   assert(s_photoTransport.releases==releases+(captured?0:1));
   resume();assert(photoTakes==before+1);
  }
+ s_phoneLessons=true;s_flow.page=Flow::kInterest;changed();assert(!s_phoneLessons&&s_flow.page==Flow::kLeap);
+ // Linked and online: the phone lessons continue into the talk lesson.
+ talkReady=true;s_flow.account=s_flow.connected=false;
+ s_phoneLessons=true;s_flow.page=Flow::kInterest;changed();assert(s_phoneLessons&&s_flow.page==25&&s_flow.account&&s_flow.connected);
+ s_phoneLessons=false;talkReady=false;
+ s_phonePhoto=true;s_flow.page=30;photoResult.sequence=43;std::strcpy(photoResult.path,"/photos/phone.jpg");resume();
+ assert(!s_phonePhoto&&s_flow.page==Flow::kLeap);
+ // No photo (camera closed, or no SD card): the phone is told why.
+ photoResult=decltype(photoResult){};
+ s_phonePhoto=true;s_flow.page=30;sdMounted=false;resume();
+ assert(!s_phonePhoto&&s_flow.page==Flow::kLeap&&photoFailure&&!std::strcmp(photoFailure,"sd"));
+ s_phonePhoto=true;s_flow.page=30;sdMounted=true;resume();
+ assert(!std::strcmp(photoFailure,"cancelled"));
  s_flow.page=7;const auto before=saves;changed();assert(saves==before+1&&savedPage==7);
 }
 '''

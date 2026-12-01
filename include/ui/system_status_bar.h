@@ -31,6 +31,11 @@ class SystemStatusBar {
   const char* displayedClock() const { return shown_clock_; }
   // Last painted mask, for timing-sensitive bench checks without full USB frames.
   int8_t displayedWifiTier() const { return shown_wifi_tier_; }
+  // Last painted upload meter: filled pixels 0..31, or 255 when hidden.
+  uint8_t displayedSyncProgress() const { return shown_sync_progress_; }
+  // Display-only fixture for the sync glyph and its progress meter (no queue
+  // or network change). count 0 clears it; it also expires after 120 s.
+  static void setSyncFixture(uint8_t count, uint32_t sent, uint32_t total, bool blocked);
 #endif
 
  private:
@@ -53,6 +58,7 @@ class SystemStatusBar {
   uint8_t last_sync_count_ = 0;
   uint8_t last_sync_frame_ = 0;
   uint8_t last_sync_direction_ = 0;
+  uint8_t last_sync_progress_ = 0xFF;
   uint16_t background_color_ = 0xFFFF;
   uint16_t last_background_color_ = 0xFFFF;
 
@@ -70,6 +76,7 @@ class SystemStatusBar {
   uint8_t  shown_sync_count_ = 0;
   uint8_t  shown_sync_frame_ = 0;
   uint8_t  shown_sync_direction_ = 0;
+  uint8_t  shown_sync_progress_ = 0xFF;
   char     shown_clock_[8]{};
 };
 

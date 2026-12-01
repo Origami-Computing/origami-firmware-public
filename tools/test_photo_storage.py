@@ -9,9 +9,12 @@ with tempfile.TemporaryDirectory() as directory:
     write('services/uploads.h',r'''#pragma once
 #include <stddef.h>
 #include <stdint.h>
-struct Queue {uint32_t generatePath(const char*,const char*,char*,size_t);bool enqueue(const char*,const char*,const char*,bool,uint32_t);};
-namespace services {namespace uploads {bool ensureInit();Queue& queue();}}
+struct Queue {struct Counts{};Counts counts(){return {};}uint32_t generatePath(const char*,const char*,char*,size_t);bool enqueue(const char*,const char*,const char*,bool,uint32_t);};
+namespace services {namespace uploads {bool ensureInit();Queue& queue();inline Queue* readyQueue(){return &queue();}}}
 ''')
+    write('services/photo_upload_backlog.h','#include "services/uploads.h"\nnamespace services {namespace photo_upload_backlog {inline void changed(){}inline void saved(const Queue::Counts&) {}}}')
+    write('services/gallery_receipt.h','extern bool reviewHeld; namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return reviewHeld;}}}')
+    write('services/media_upload_index.h','namespace services {namespace media_upload_index {inline bool remember(const char*,const char*,const char*,bool,unsigned){return true;}}}')
     write('hal/hal_sd.h',r'''#pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -27,7 +30,7 @@ namespace hal {namespace sd {bool ensureDir(const char*);bool ensureMediaMounted
 #include <cstring>
 #include <map>
 #include <string>
-bool synced=true; uint32_t sentCapture=0;
+bool synced=true,reviewHeld=false; uint32_t sentCapture=0;
 namespace core {namespace time {bool isSynced(){return synced;}}}
 bool mounted=true,dirOk=true,initOk=true,writeOk=true,queueOk=true;
 int initializes=0,directories=0,writes=0,deletes=0,queued=0;
@@ -60,7 +63,9 @@ synced=false; // Losing time later must not overwrite the original capture.
 uint8_t jpeg[]={0xff,0xd8,1,0xff,0xd9};
 assert(photos::write(target,jpeg,sizeof(jpeg)));assert(files[target.path].size()==sizeof(jpeg));
 assert(photos::enqueue(target)&&queued==1&&sentCapture==captured);
-queueOk=false;assert(!photos::enqueue(target)&&files.count(target.path)&&sentCapture==captured);
+queueOk=false;assert(photos::enqueue(target)&&files.count(target.path)&&sentCapture==captured);
+reviewHeld=true;assert(!photos::enqueue(target)); // Failed approval-marker removal is not accepted backlog work.
+reviewHeld=false;
 auto unknown=target;photos::markCaptured(unknown);assert(unknown.capturedAtUnix==0);
 assert(!photos::prepare().valid());assert(writes==1&&deletes==0); // collision leaves existing photo untouched
 files.clear();writeOk=false;assert(!photos::write(target,jpeg,sizeof(jpeg)));assert(files.empty()&&deletes==1);

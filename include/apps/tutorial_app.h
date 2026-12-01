@@ -19,6 +19,15 @@ bool returnFromNavigation();
 void replay();
 // Reuse just the Wi-Fi lessons, returning to the caller without saving progress.
 void beginWifiSetup();
+// services::phone_link hooks, wired by boot composition (UI task). False means
+// the onboarding workflow is not the visible top app (or setup is complete).
+bool phoneLeap(uint32_t landInMs);   // show the leap page; eyes touch down at now+landInMs
+bool phoneLessons();                 // open the controls lessons (page 3)
+bool phonePhoto();                   // open the first-photo camera (page 30)
+bool phoneFinish();                  // play the outro, then home; completes onboarding
+bool phoneSetupDone();
+bool phoneSetupVisible();            // setup is on screen (not its agent/camera child)
+bool phoneSetupActive();             // onboarding (not Settings Wi-Fi reuse) is mounted
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 // Developer-only controls for repeatable first-boot and persistence checks.
 bool restartForTesting();

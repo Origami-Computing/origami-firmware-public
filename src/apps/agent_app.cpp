@@ -1,5 +1,7 @@
-#include "services/agent_voice.h"
+#include "core/secrets.h"
 #include "services/agent_speech.h"
+#include "services/onboarding_progress.h"
+#include "services/agent_voice.h"
 #include "services/agent_transport.h"
 // agent_app.cpp — Kami app coordinator.
 //
@@ -37,6 +39,13 @@
 #include "apps/agent/agent_motion.h"
 #include "nav_handler.h"
 #include "sfx/sfx.h"
+
+
+// The Agent's socket task takes internal RAM that phone setup needs for Wi-Fi
+// beside BLE; wait until a network exists and onboarding has finished.
+static bool transportAllowed() {
+    return core::secrets::wifiNetworkCount() > 0 && services::onboarding_progress::load().completed;
+}
 
 namespace apps {
 namespace agent {
@@ -196,7 +205,9 @@ void prepareHome() {
     // PTT instead (see flow::startRecording).
     render::releaseChatSprites(s);
 
-    (void)flow::ensureTransport(true);
+    // First-time phone setup has no network and needs this task's internal
+    // stack for Wi-Fi beside BLE. Eyes entry and recording prepare it later.
+    if (transportAllowed()) (void)flow::ensureTransport(true);
 
     // The agent is the root app; on first push we're always on Eyes.
     s.stage = Stage::Eyes;
@@ -215,7 +226,7 @@ void enterEyesScreen() {
     sfx::loadVolume();
     // Preserve the post-view retry if initial app preparation could not spawn
     // the persistent transport. View allocation and volume loading precede it.
-    (void)flow::ensureTransport();
+    if (transportAllowed()) (void)flow::ensureTransport();
 }
 
 static void resumeWorkflow() {
@@ -297,6 +308,20 @@ void drawRecordingOverlay() {
 }
 uint8_t recordingLevel() { return flow::micLevel(); }
 bool isSending()         { return S().stage == Stage::Thinking; }
+size_t copyReplyText(char* out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    out[0] = '\0';
+    if (S().stage != Stage::Reply) return 0;
+    size_t length = 0;
+    for (int i = 0; i < S().conv.segmentCount() && length + 1 < capacity; ++i) {
+        const char* part = S().conv.segment(i);
+        if (!part || !part[0]) continue;
+        if (length) out[length++] = ' ';
+        for (; *part && length + 1 < capacity; ++part) out[length++] = *part;
+    }
+    out[length] = '\0';
+    return length;
+}
 bool isConversationTyping() { return render::typewriterInProgress(S()); }
 
 // ─── App workflow service before the visible screen ticks ───────────────────

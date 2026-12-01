@@ -158,9 +158,9 @@
 #define MENU_CHORD_HOLD_MS 320u
 #endif
 
-/** BLE device advertised name. */
+/** BLE advertised name prefix; hal::ble appends "-XXXX" (Kami Link contract). */
 #ifndef BLE_DEVICE_NAME
-#define BLE_DEVICE_NAME "Origami"
+#define BLE_DEVICE_NAME "Kami"
 #endif
 
 #include "config/ota_host.h"

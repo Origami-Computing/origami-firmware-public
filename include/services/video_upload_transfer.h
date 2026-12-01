@@ -33,7 +33,10 @@ struct TransferResult { Transfer outcome; unsigned httpStatus; };
 // preserves the saved URL; next call recovers authoritative offset using HEAD.
 // checkpoint runs synchronously outside SPI locks; feed/yield and return false
 // to cancel. TLS/connect/write calls can delay acknowledgement up to their timeout.
+// progress (optional, same context): confirmed offset after HEAD, then bytes
+// submitted during the PATCH. Submitted bytes are not yet acknowledged.
 TransferResult transfer(const char* queueId,const char* path,Resume& record,
                         const core::video_upload::Response& admission,
-                        bool (*checkpoint)(void*),void* context);
+                        bool (*checkpoint)(void*),void* context,
+                        void (*progress)(void*,uint32_t,uint32_t)=nullptr);
 } }

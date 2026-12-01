@@ -38,7 +38,7 @@ int readGyroFifo(int32_t outMdps[][3], int maxSamples);
 void stopGyroFifo();
 
 /** Temporarily route accelerometer data-ready to INT1 for an electrical
- *  continuity diagnostic. Disable it afterward to restore wake-only INT1. */
+ *  continuity diagnostic. Disable it afterward; INT1 is otherwise unused. */
 bool setAccelDataReadyInterrupt(bool enabled);
 
 // Hardware pedometer (LSM6DSL Embedded Functions, datasheet §9, EMB_FUNC_EN_A.PEDO_EN).
@@ -52,14 +52,11 @@ bool resetStepCounter();
 /** Hardware single-tap from TAP_SRC (0x1C SINGLE_TAP bit). Call from main loop. */
 bool pollTap(uint32_t nowMs);
 
-/** Hardware wake-up from WAKE_UP_SRC (0x1B WU_IA bit). Reading self-clears the flag.
- *  Call once before entering battery sleep to drain any pending event, then use
- *  wakeUpIntPin() with esp_sleep_enable_ext0_wakeup for actual shake-to-wake. */
-bool pollWakeUp();
-
-/** GPIO connected to IMU INT1 (active-high when WU_IA fires). Pass to
- *  esp_sleep_enable_ext0_wakeup(gpio_num_t(wakeUpIntPin()), 1). */
-int wakeUpIntPin();
+/** Battery sleep. true: accelerometer to 26 Hz low-power (pedometer keeps
+ *  counting; tap stays on unwired INT2), false: back to the awake 416 Hz
+ *  high-performance rate tap needs. UI task only. Refuses (false) while a gyro
+ *  consumer is active. Idempotent. */
+bool setSleepMode(bool asleep);
 
 }  // namespace imu
 }  // namespace hal

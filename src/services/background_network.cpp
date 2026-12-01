@@ -23,6 +23,17 @@ bool PeriodicWork::hasMemoryReserve() {
     return memory.dramFree >= 24u * 1024u && memory.dramLargest >= 12u * 1024u;
 }
 namespace {
+bool uploadMemoryReserve() {
+    if(PeriodicWork::hasMemoryReserve())return true;
+    // UploadQ already owns a retained internal stack; TLS and its 1 KiB
+    // transfer buffer use PSRAM. After exclusive handoff, accept fragmented
+    // heaps with MORE total reserve (32 KiB) and a 10 KiB block. Camera churn
+    // leaves a stable 12276-byte block, so the generic 12288-byte pre-worker
+    // guard otherwise defers forever despite 39 KiB free. Other HTTP callers
+    // keep the generic guard, including workers that still allocate a stack.
+    const auto memory=core::memory::snapshot();
+    return memory.dramFree>=32u*1024u && memory.dramLargest>=10u*1024u;
+}
 std::atomic<bool> periodicOwned{false}, periodicContended{false};
 ServicePause s_peripheralPause;
 uint32_t s_peripheralHolders = 0; // UI-task retained requests/reservations.
@@ -49,15 +60,19 @@ void resumeAudioIfIdle() {
 
 static std::atomic<bool> installWaiting{false};
 void PeriodicWork::prioritizeInstall(bool wanted) { installWaiting.store(wanted); }
-bool PeriodicWork::tryEnter(bool installWorker) {
+bool PeriodicWork::tryEnter(bool installWorker, bool network) {
+    return tryEnterImpl(installWorker,network,false);
+}
+bool PeriodicWork::tryEnterImpl(bool installWorker, bool network, bool retainedUpload) {
     if(!installWorker && installWaiting.load())return false;
     if (entered_) return true;
-    if (audioPriorityActive() || !hasMemoryReserve() || pauseOwner.load()) return false;
+    const auto reserved = [network,retainedUpload] { return !network || (retainedUpload ? uploadMemoryReserve() : hasMemoryReserve()); };
+    if (audioPriorityActive() || !reserved() || pauseOwner.load()) return false;
     bool idle = false;
     entered_ = periodicOwned.compare_exchange_strong(idle, true);
     // Close the check/acquire race with a foreground request. Admission must
     // be rechecked before the caller allocates a worker or starts HTTP.
-    if (entered_ && (audioPriorityActive() || !hasMemoryReserve() || pauseOwner.load())) {
+    if (entered_ && (audioPriorityActive() || !reserved() || pauseOwner.load())) {
         release();return false;
     }
     if (!entered_) periodicContended.store(true);
@@ -188,6 +203,12 @@ bool acquireUploadNetwork(uint32_t timeoutMs) {
   struct Guard { Guard(){uploadAcquiring.store(true);} ~Guard(){uploadAcquiring.store(false);} } guard;
   if(audioPriorityActive() || installWaiting.load()) return false;
   if (services::agent_coordination::isSessionActive()) return false;
+  // Preserve onboarding's bounded registration window under memory pressure.
+  // Otherwise reclaim the idle Agent/poller/widget resources before checking
+  // TLS headroom: their stacks can be the blocks needed by the upload worker.
+  // Upload admission below still enforces its exclusive memory reserve.
+  if (!PeriodicWork::hasMemoryReserve() &&
+      services::net_poll::onboardingRegistrationPriority()) return false;
   if (!uploadAgentPause.acquire(timeoutMs)) return false;
 
   if (!services::net_poll::stop(timeoutMs)) {
@@ -202,10 +223,29 @@ bool acquireUploadNetwork(uint32_t timeoutMs) {
   }
 
   if(audioPriorityActive()){uploadAgentPause.release();return false;}
+  // Pausing widget_poll releases HTTP but retains its 10 KiB internal stack.
+  // Camera/Wi-Fi churn can leave the unchanged 24/12 KiB reserve unattainable.
+  // Retire that idle owner before evaluating the upload-specific reserve.
+  if(!uploadMemoryReserve()) {
+    const auto before=core::memory::snapshot();
+    const bool reclaimed=widgets::sync::reclaimPollingStack(timeoutMs);
+    const auto after=core::memory::snapshot();
+    Serial.printf("[queue] Widget stack handoff: retired=%u free=%u->%u largest=%u->%u\n",
+                  (unsigned)reclaimed,(unsigned)before.dramFree,(unsigned)after.dramFree,
+                  (unsigned)before.dramLargest,(unsigned)after.dramLargest);
+    if(!reclaimed) {
+      widgets::sync::resumePolling();services::net_poll::requestStart();uploadAgentPause.release();return false;
+    }
+  }
   // Settings OTA notices use the same nonblocking HTTP admission before their
   // worker stack is allocated. Stopping periodic workers alone does not exclude
   // an already admitted notice.
-  if (!uploadNetworkWork.tryEnter()) {
+  if (!uploadNetworkWork.tryEnterImpl(false,true,true)) {
+    const auto memory = core::memory::snapshot();
+    Serial.printf("[queue] Admission deferred: dramFree=%u dramLargest=%u reserve=%u owned=%u paused=%u audio=%u install=%u\n",
+                  (unsigned)memory.dramFree, (unsigned)memory.dramLargest,
+                  (unsigned)uploadMemoryReserve(), (unsigned)periodicOwned.load(),
+                  (unsigned)pauseOwner.load(), (unsigned)audioPriorityActive(), (unsigned)installWaiting.load());
     widgets::sync::resumePolling();
     services::net_poll::requestStart();
     uploadAgentPause.release();
@@ -228,6 +268,7 @@ void releaseUploadNetwork() {
 void tick() {
   if(audioPriorityActive()) return;
   auto* queue = uploads::readyQueue();
+  if(!queue || !queue->workerRunning())widgets::sync::restartPollingIfRequested();
   if ((!queue || !queue->workerRunning()) && services::net_poll::startRequested()) {
     Serial.println("[queue] net_poll restarted after upload worker exit");
   }

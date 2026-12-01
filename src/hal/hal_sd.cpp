@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <errno.h>
+#include <dirent.h>
 #include <esp_heap_caps.h>
 #include "Pins.h"
 #include "hal/hal_bus.h"
@@ -716,6 +717,35 @@ bool fileInfo(const char* path, size_t& bytes, uint32_t& modified) {
   if (ok) { bytes = size_t(info.st_size); modified = (uint32_t)info.st_mtime; }
   hal::bus::unlockSpi();
   return ok;
+}
+
+bool openDirectory(const char* path, DirectoryReader& reader) {
+  if (!s_mounted || !path || path[0]!='/' || reader.handle) return false;
+  char full[288];
+  const int n=snprintf(full,sizeof(full),"%s%s",kMountPath,path);
+  if(n<0 || size_t(n)>=sizeof(full) || !hal::bus::lockSpi()) return false;
+  reader.handle=::opendir(full);
+  hal::bus::unlockSpi();
+  return reader.handle!=nullptr;
+}
+DirectoryResult nextDirectoryEntry(DirectoryReader& reader, char* name, size_t capacity, bool& directory) {
+  if(!s_mounted || !reader.handle || !name || !capacity || !hal::bus::lockSpi()) return DirectoryResult::Error;
+  errno=0;
+  const auto* entry=::readdir(static_cast<DIR*>(reader.handle));
+  auto result=entry ? DirectoryResult::Entry : errno ? DirectoryResult::Error : DirectoryResult::End;
+  if(entry) {
+    const size_t length=strlen(entry->d_name);
+    if(length>=capacity) result=DirectoryResult::Error;
+    else {memcpy(name,entry->d_name,length+1);directory=entry->d_type==DT_DIR;}
+  }
+  hal::bus::unlockSpi();
+  return result;
+}
+void closeDirectory(DirectoryReader& reader) {
+  if(!reader.handle) return;
+  if(!hal::bus::lockSpi()) return;
+  ::closedir(static_cast<DIR*>(reader.handle));reader.handle=nullptr;
+  hal::bus::unlockSpi();
 }
 
 int listFiles(const char* dir, const char* ext, char* out, int maxFiles, int maxNameLen) {

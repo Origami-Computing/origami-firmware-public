@@ -9,6 +9,8 @@ namespace io {
 static constexpr uint8_t kTcaAddr = 0x22;  // rev4: TCA6424A (was MCP23017 @ 0x20)
 static TCA6424A s_tca;
 static bool s_initialized = false;
+// Inputs parkFloatingInputs() turned into low outputs, as (1u << IOX index).
+static uint32_t s_parkedInputs = 0;
 
 static volatile bool s_buttonIntPending = false;
 static void IRAM_ATTR buttonIntIsr() {
@@ -99,8 +101,9 @@ bool restartBusAndReconnect() { return reconnectBus(true); }
 namespace {
 
 void configureChargerStatusPinsUnlocked() {
-  // rev4: BQ24040 ~PG / ~CHG are open-drain status outputs on the expander with
-  // board-side external pull-ups (the TCA6424A has no internal pulls). Configure
+  // rev4: BQ24040 ~PG / ~CHG are open-drain status outputs on the expander. The
+  // TCA6424A has no internal pulls and the schematic shows no external ones, so
+  // they may float on battery; battery sleep tests and parks them. Configure
   // them as plain inputs and read as active-low.
   s_tca.pinMode(IOX_CHARGER_PG, INPUT);
   s_tca.pinMode(IOX_CHARGER_CHG, INPUT);
@@ -111,6 +114,7 @@ void configureChargerStatusPinsUnlocked() {
 }  // namespace
 
 void configureDefaultPins() {
+  s_parkedInputs = 0;  // Every candidate is set back to an input below.
   // --- Inputs (no internal pulls on TCA6424A — external bias on the board) ---
   s_tca.pinMode(IOX_BUTTON_A, INPUT);
   s_tca.pinMode(IOX_BUTTON_B, INPUT);
@@ -193,7 +197,8 @@ void setInputCurrentMode(InputCurrentMode mode) {
 }
 
 bool chargerPgActiveLow() {
-  if (!s_initialized) return false;
+  // A parked line has no pull-up: the charger was not driving it.
+  if (!s_initialized || (s_parkedInputs & (1u << IOX_CHARGER_PG))) return false;
   hal::bus::lockI2c();
   bool low = s_tca.digitalRead(IOX_CHARGER_PG) == LOW;
   hal::bus::unlockI2c();
@@ -201,7 +206,8 @@ bool chargerPgActiveLow() {
 }
 
 bool chargerChgActiveLow() {
-  if (!s_initialized) return false;
+  // A parked line has no pull-up: the charger was not driving it.
+  if (!s_initialized || (s_parkedInputs & (1u << IOX_CHARGER_CHG))) return false;
   hal::bus::lockI2c();
   bool low = s_tca.digitalRead(IOX_CHARGER_CHG) == LOW;
   hal::bus::unlockI2c();
@@ -289,6 +295,62 @@ void pauseButtonInterrupt() {
 void resumeButtonInterrupt() {
   pinMode(IO_EXPANDER_INT_B_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(IO_EXPANDER_INT_B_PIN), buttonIntIsr, FALLING);
+}
+
+// rev4 no-connect expander pins (P00, P01, P10, P11, P20). The TCA6424A has no
+// internal pulls, so as inputs they float and their noise trips the shared
+// interrupt. Driving them low is harmless and may stay that way after boot.
+static constexpr uint8_t kNoConnectPins[] = {0, 1, 8, 9, 16};
+
+void parkSwitchedRailInputs() {
+  // Every expander input edge wakes deep sleep through the shared ~INT, and a
+  // wake boots the ESP far enough to filter it. A floating input therefore
+  // turns deep sleep into a boot loop at tens of mA. IMU INT1 (P05) and codec
+  // INT (P06) lose their driver when VSYS is off; the no-connect pins never had
+  // one. As outputs none of them counts for change detection.
+  // configureDefaultPins() returns P05/P06 to inputs at boot.
+  if (!hal::bus::lockI2c(pdMS_TO_TICKS(100))) return;
+  s_tca.digitalWrite(IOX_IMU_INT1, LOW);
+  s_tca.digitalWrite(IOX_AUDIO_INT, LOW);
+  s_tca.pinMode(IOX_IMU_INT1, OUTPUT);
+  s_tca.pinMode(IOX_AUDIO_INT, OUTPUT);
+  for (uint8_t pin : kNoConnectPins) {
+    s_tca.digitalWrite(pin, LOW);
+    s_tca.pinMode(pin, OUTPUT);
+  }
+  hal::bus::unlockI2c();
+}
+
+uint32_t parkFloatingInputs(uint32_t candidates) {
+  if (!s_initialized || !hal::bus::lockI2c(pdMS_TO_TICKS(100))) return s_parkedInputs;
+  for (uint8_t pin = 0; pin < 24; ++pin) {
+    const uint32_t bit = 1u << pin;
+    if (!(candidates & bit) || (s_parkedInputs & bit)) continue;
+    // Drive low for a moment, release, and read back after 1 ms. Any pull-up
+    // (even 1 MOhm against ~20 pF) restores HIGH within microseconds; a floating
+    // CMOS input keeps the low charge. A line held low by its driver (charger
+    // present, card inserted) also stays low and is safely parked low.
+    s_tca.digitalWrite(pin, LOW);
+    s_tca.pinMode(pin, OUTPUT);
+    s_tca.pinMode(pin, INPUT);
+    delay(1);
+    if (s_tca.digitalRead(pin) == LOW) {
+      s_tca.pinMode(pin, OUTPUT);  // Latch is already LOW.
+      s_parkedInputs |= bit;
+    }
+  }
+  const uint32_t parked = s_parkedInputs;
+  hal::bus::unlockI2c();
+  return parked;
+}
+
+void restoreParkedInputs() {
+  if (!s_initialized || !s_parkedInputs) return;
+  hal::bus::lockI2c();
+  for (uint8_t pin = 0; pin < 24; ++pin)
+    if (s_parkedInputs & (1u << pin)) s_tca.pinMode(pin, INPUT);
+  s_parkedInputs = 0;
+  hal::bus::unlockI2c();
 }
 
 void enableRegulators(bool enable2v8, bool enable1v8) {

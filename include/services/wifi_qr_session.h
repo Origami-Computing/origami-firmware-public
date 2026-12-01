@@ -18,7 +18,8 @@ public:
     Session& operator=(const Session&) = delete;
     bool begin(Observer observer);
     enum class Startup { Pending, Ready, Busy };
-    Startup pollBegin();
+    // retainBle: radio-only join without camera/decoder (Kami Link phone setup).
+    Startup pollBegin(bool retainBle = false);
     void cancelPendingBegin();
     Decoder prepareDecoder(Observer observer);
     enum class Exposure { SettleBeforePreview, SettleDuringPreview };

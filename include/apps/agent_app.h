@@ -54,6 +54,13 @@ uint8_t recordingLevel();
 bool isSending();
 
 /**
+ * UI task. Copies the reply on screen (its segments joined by spaces) into
+ * `out`, truncated to `capacity - 1` bytes and NUL-terminated; returns the
+ * length. Empty when no reply is shown. Phone setup mirrors it to the phone.
+ */
+size_t copyReplyText(char* out, size_t capacity);
+
+/**
  * Request exiting to the app list while a reply is still streaming. Cooperative polling inside the
  * WebSocket worker handles most navigation; this lets the chord handler latch an escape before the
  * next network tick.

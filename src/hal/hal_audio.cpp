@@ -261,6 +261,15 @@ void invalidateForWake() {
   ++s_codecConfigGeneration;
 }
 
+void powerDownForSleep() {
+  if (retirementPending()) return;
+  // Same cache invalidation as a wake, then hold ~RESET low: the TLV320 drops to
+  // its hardware power-down floor with the speaker amp and HP drivers off. The
+  // next playback's ensurePlaybackCodec() runs hardwareReset(), which releases it.
+  invalidateForWake();
+  hal::io::setAudioReset(true);
+}
+
 void setSpeakerEnabled(bool on) {
   if (retirementPending()) return;
   if (!s_codecInitialized) return;

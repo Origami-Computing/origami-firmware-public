@@ -34,6 +34,10 @@ bool connectSaved(const char* ssid);
  * Callers must re-read the list rather than assuming failure left it unchanged.
  */
 bool forgetSaved(int index);
+/** Remove every saved network under one radio pause and one reconciliation.
+ * UI-task operation with forgetSaved's contract; returns how many were removed
+ * (0 while a previous forget is still reconciling or a consumer is busy). */
+int forgetAll();
 /** UI-task tick: release network ownership only after Core-0 reconciliation.
  * Must continue across Settings exit; never releases an in-flight radio change. */
 void service();

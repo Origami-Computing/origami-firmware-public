@@ -44,8 +44,8 @@ ReleaseChannel releaseChannel();
 bool setReleaseChannel(ReleaseChannel channel);
 const char* releaseChannelName(ReleaseChannel channel);
 
-// Fetch the signed channel manifest. Public needs no access key; Private and
-// Staging authenticate the developer role before making any release request.
+// Fetch the signed channel manifest. Public requires no enrollment key;
+// Private and Staging require server-confirmed developer authorization.
 // Blocking (~1 s). Returns false on failure.
 bool fetchLatestRelease(ReleaseChannel channel, ReleaseInfo* out);
 bool isReleaseNewer(ReleaseChannel channel, const char* candidateTag);

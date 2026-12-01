@@ -14,6 +14,9 @@
 #include "hal/hal_display.h"
 #include "hal/hal_io.h"
 #include "hal/hal_sd.h"
+#include "hal/sleep_pins.h"
+#include "core/sleep_wake.h"
+#include "core/telemetry.h"
 
 namespace core {
 namespace board {
@@ -35,6 +38,49 @@ void armDeepSleepWake(int64_t targetEpoch) {
   esp_sleep_enable_timer_wakeup((uint64_t)(stage > 0 ? stage : 1) * 1000000ULL);
 }
 
+// Survives deep sleep: what the night looked like, logged after the next full
+// boot so the uploaded device logs show it. Garbage after power loss, so every
+// field is covered by the check word.
+struct DeepSleepLog {
+  int64_t enteredEpoch;
+  uint32_t ignoredWakes, alarmStages, parkedInputs;
+  uint8_t enteredPercent;
+  uint32_t check;
+};
+static RTC_NOINIT_ATTR DeepSleepLog s_night;
+static const char* s_wakeKind = nullptr;
+
+static uint32_t nightCheck(const DeepSleepLog& n) {
+  return ~((uint32_t)n.enteredEpoch ^ (uint32_t)((uint64_t)n.enteredEpoch >> 32) ^
+           (n.ignoredWakes * 31u) ^ (n.alarmStages * 131u) ^ (n.parkedInputs * 7u) ^
+           ((uint32_t)n.enteredPercent << 24) ^ 0x5AFE51EEu);
+}
+static bool nightValid() { return s_night.check == nightCheck(s_night); }
+static void countNight(uint32_t DeepSleepLog::*field) {
+  if (!nightValid()) return;
+  s_night.*field += 1;
+  s_night.check = nightCheck(s_night);
+}
+
+void noteDeepSleepEntry(uint8_t batteryPercent, uint32_t parkedInputs) {
+  s_night = DeepSleepLog{(int64_t)::time(nullptr), 0, 0, parkedInputs, batteryPercent, 0};
+  s_night.check = nightCheck(s_night);
+}
+
+void reportDeepSleep() {
+  if (!nightValid()) return;
+  const int64_t now = (int64_t)::time(nullptr);
+  // 2023-11-14 or later on both ends means the clock was valid throughout.
+  const long long slept = (s_night.enteredEpoch > 1700000000 && now > s_night.enteredEpoch)
+                              ? (long long)(now - s_night.enteredEpoch) : -1;
+  LOGI("sleep", "deep sleep report: slept_s=%lld entered_pct=%u ignored_wakes=%lu "
+                "alarm_stages=%lu parked=0x%06lX wake=%s",
+       slept, (unsigned)s_night.enteredPercent, (unsigned long)s_night.ignoredWakes,
+       (unsigned long)s_night.alarmStages, (unsigned long)s_night.parkedInputs,
+       s_wakeKind ? s_wakeKind : "other");
+  s_night.check = ~nightCheck(s_night);  // Report once.
+}
+
 struct SleepInputs { uint8_t port0, port2, check; };
 static RTC_NOINIT_ATTR SleepInputs s_sleepInputs;
 
@@ -44,7 +90,7 @@ void rememberSleepInputs(uint8_t port0, uint8_t port2) {
 
 static void resumeDeepSleep() {
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)IO_EXPANDER_INT_B_PIN,0);
+  (void)hal::sleep_pins::armExpanderWake();
   armDeepSleepWake(scheduledWakeEpoch());
   Serial.flush();
   esp_deep_sleep_start();
@@ -60,8 +106,10 @@ static void filterDeepSleepWake() {
     const int64_t target=scheduledWakeEpoch();
     if(target>0 && core::time::scheduledWakeStageSeconds(target-(int64_t)::time(nullptr))>0) {
       Serial.println("[power-control] scheduled wake stage; sleeping on");
+      countNight(&DeepSleepLog::alarmStages);
       resumeDeepSleep();
     }
+    s_wakeKind="alarm";
     return;
   }
   if(cause!=ESP_SLEEP_WAKEUP_EXT0) return;
@@ -76,9 +124,9 @@ static void filterDeepSleepWake() {
   const bool firstOk=readPort(1,first);
   delay(15);
   const bool secondOk=readPort(1,second);
-  const uint8_t buttons=(1u<<(IOX_BUTTON_A&7))|(1u<<(IOX_BUTTON_B&7))|(1u<<(IOX_BUTTON_C&7));
-  if(firstOk && secondOk && (~first&~second&buttons)) {
+  if(firstOk && secondOk && (~first&~second&core::sleep_wake::kButtonMask)) {
     Serial.println("[power-control] button accepted after deep sleep");
+    s_wakeKind="button";
     return;
   }
   uint8_t port0=0,port2=0,unused;
@@ -89,10 +137,12 @@ static void filterDeepSleepWake() {
   if(port0Ok && port2Ok && remembered &&
      port0==s_sleepInputs.port0 && port2==s_sleepInputs.port2) {
     Serial.println("[power-control] button tap accepted after deep sleep");
+    s_wakeKind="tap";
     return;
   }
   if(port0Ok && port2Ok) rememberSleepInputs(port0,port2);
   Serial.println("[power-control] ignored non-button wake; accessories remain off");
+  countNight(&DeepSleepLog::ignoredWakes);
   resumeDeepSleep();  // Keeps any scheduled wake; a charger edge must not lose it.
 }
 
@@ -100,6 +150,11 @@ bool bringupMenuHardware(bool shippingWakeAuthorized) {
 #if defined(ARDUINO_USB_CDC_ON_BOOT)
   Serial.setTxTimeoutMs(5);
   Serial.setTxBufferSize(2048);
+#if defined(ORIGAMI_DEV_SERIAL_INPUT)
+  // Desktop QA streams Kami Link frames over serial (hal::ble::serialLink*):
+  // keep whole frame lines between UI-task reads.
+  Serial.setRxBufferSize(4096);
+#endif
 #endif
   Serial.begin(115200);
 #if defined(ORIGAMI_WAIT_FOR_SERIAL_ON_BOOT)
@@ -110,12 +165,9 @@ bool bringupMenuHardware(bool shippingWakeAuthorized) {
   Serial.println("=== Origami Menu ===");
   if (!shippingWakeAuthorized) filterDeepSleepWake();
 
-  // A prior SW1 deep sleep holds shared control pins in safe states. Release
-  // those holds before normal bringup reconfigures the display and SD pins.
-  gpio_deep_sleep_hold_dis();
-  gpio_hold_dis((gpio_num_t)LCD_RESET_PIN);
-  gpio_hold_dis((gpio_num_t)LCD_CS_PIN);
-  gpio_hold_dis((gpio_num_t)SD_CS);
+  // A prior deep sleep or shipping park holds shared pins low. Release those
+  // holds before normal bringup reconfigures the display and SD pins.
+  hal::sleep_pins::releaseAfterDeepSleep();
 
   bool ioOk = false;
   for (uint8_t attempt = 0; attempt < 3 && !ioOk; attempt++) {

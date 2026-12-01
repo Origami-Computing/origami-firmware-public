@@ -109,8 +109,18 @@ static_assert(kSpecs[(size_t)Id::Mp3Play].stackBytes == kPlaybackStackBytes &&
               kSpecs[(size_t)Id::Mp3Play].core == CORE_SVC &&
               kSpecs[(size_t)Id::WavPlay].core == CORE_SVC,
               "Playback workers must fit the shared internal stack");
+static_assert(kSpecs[(size_t)Id::WidgetPoll].stackBytes <= kNetworkStackBytes &&
+              kSpecs[(size_t)Id::WidgetPoll].core == CORE_SVC,
+              "widget_poll may borrow the shared internal network stack");
+// widget_poll normally owns a heap stack. During phone setup BLE and Wi-Fi leave
+// no internal block that large; the phone-link owner then quiesces net_poll and
+// widget_poll borrows the network slot for one install (see spawn()).
+static std::atomic<bool> s_widgetOnNetworkSlot{false};
+static std::atomic<bool> s_widgetMayBorrow{false};
+void allowWidgetPollOnNetworkStack(bool allow) { s_widgetMayBorrow.store(allow); }
 static RetainedStack* retainedStack(Id id) {
     if (usesNetworkStack(id)) return &s_networkSlot;
+    if (id == Id::WidgetPoll && s_widgetOnNetworkSlot.load()) return &s_networkSlot;
     if (id == Id::Mp3Play || id == Id::WavPlay) return &s_playbackSlot;
     return nullptr;
 }
@@ -158,6 +168,27 @@ TaskHandle_t spawn(Id id, TaskFunction_t fn, void* arg) {
         else slot->state.store(StackSlot::Free);
     } else {
         ok = xTaskCreatePinnedToCore(fn, s.name, s.stackBytes, arg, s.priority, &handle, s.core);
+        // No heap block for widget_poll: borrow the network slot if its owners
+        // have released it. Retirement returns it through deleteCurrent().
+        auto available = StackSlot::Free;
+        if (ok != pdPASS && id == Id::WidgetPoll && s_widgetMayBorrow.load() &&
+            s_networkSlot.state.compare_exchange_strong(available, StackSlot::Active)) {
+            if (!s_networkSlot.hookRegistered)
+                s_networkSlot.hookRegistered =
+                    esp_register_freertos_idle_hook_for_cpu(reclaimNetworkStack, CORE_SVC) == ESP_OK;
+            if (s_networkSlot.hookRegistered) {
+                s_widgetOnNetworkSlot.store(true);
+                handle = xTaskCreateStaticPinnedToCore(fn, s.name, s.stackBytes, arg, s.priority,
+                                                       s_networkSlot.stack, &s_networkSlot.tcb, s.core);
+            }
+            if (handle) {
+                ok = pdPASS;
+                Serial.printf("[tasks] '%s' borrowed the network stack\n", s.name);
+            } else {
+                s_widgetOnNetworkSlot.store(false);
+                s_networkSlot.state.store(StackSlot::Free);
+            }
+        }
     }
     if (ok != pdPASS) {
         Serial.printf("[tasks] FAILED to spawn '%s' (core=%d prio=%u stack=%u) "
@@ -179,7 +210,11 @@ TaskHandle_t spawn(Id id, TaskFunction_t fn, void* arg) {
 }
 
 void deleteCurrent(Id id) {
-    if (auto* slot = retainedStack(id)) slot->state.store(StackSlot::Retiring);
+    if (auto* slot = retainedStack(id)) {
+        slot->state.store(StackSlot::Retiring);
+        if (id == Id::WidgetPoll) s_widgetOnNetworkSlot.store(false);
+    }
+    s_observations[(size_t)id].handle.store(nullptr);
     // No blocking operation between publication and deletion: all shared-slot workers are
     // pinned above idle priority on CORE_SVC. The idle hook owns actual reuse.
     vTaskDelete(nullptr);

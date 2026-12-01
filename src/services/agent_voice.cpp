@@ -26,6 +26,9 @@ bool acquireResources() {
     // Voice historically permits a pending net_poll stop once uploads are paused.
     if (!suspension.uploadsReady) return false;
 
+    // Hold BLE down for the whole session: phone-setup radio policy would
+    // otherwise restart it alongside Wi-Fi from wifi_mgr.
+    hal::ble::setSuspended(true);
     if (hal::ble::started()) {
         hal::ble::deinit();
         s_blePaused = true;
@@ -43,6 +46,7 @@ void releaseResourcesImpl() {
     // Only bring BLE back if WiFi is down. Device-wide rule: BLE stays off while
     // WiFi is up (it starves internal RAM / TLS). When WiFi is up the wifi-task
     // owns BLE and keeps it down; re-initing here would just flap it.
+    hal::ble::setSuspended(false);
     if (s_blePaused) {
         if (!hal::wifi::connected() && hal::ble::init(BLE_DEVICE_NAME)) {
             hal::wifi::applyModemSleepPolicy();

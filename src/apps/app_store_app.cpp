@@ -5,6 +5,7 @@
 #include "services/wifi_qr_session.h"
 #include "services/qr_decode.h"
 #include "services/background_network.h"
+#include "services/phone_link.h"
 #include "hal/hal_display.h"
 #include "hal/hal_input.h"
 #include "hal/hal_wifi.h"
@@ -45,15 +46,18 @@ char serviceCode[7]{};
 void setStep(Step next){if(next==Step::Start){started=loadingAt=millis();presented=false;paintLoading(true);}services::background_network::PeriodicWork::prioritizeInstall(next==Step::Release||next==Step::WaitNetwork||next==Step::Install);if(next==Step::Install)progress={};step=next;NavHandler::instance().runtimePolicyChanged();hal::display::markAllDirty();}
 void retire(){preview.close();if(bypass)hal::display::exitOptimizedRender();bypass=false;hal::display::markAllDirty();}
 void error(const char* text){snprintf(message,sizeof(message),"%s",text);if(ownsScanner)scanner.fail();retire();setStep(Step::Error);}
-void enter(){tutorial=requestTutorial;requestTutorial=false;preview.setAppLesson(tutorial);tutorialSelection=0;retryDownload=false;setStep(tutorial?Step::Start:Step::Choose);started=millis();payload[0]=message[0]=0;}
+void enter(){tutorial=requestTutorial;requestTutorial=false;preview.setAppLesson(tutorial);tutorialSelection=0;retryDownload=false;setStep(tutorial?Step::Start:Step::Choose);started=millis();payload[0]=message[0]=0;
+ if(!tutorial)services::phone_link::openVisit(services::phone_link::Visit::Apps);}
 void closeScanner(){if(step==Step::Start)scanner.cancelPendingBegin();if(ownsScanner){(void)scanner.close(retire);ownsScanner=false;}else retire();}
 void exit(){
+ services::phone_link::closeVisit();
  services::background_network::PeriodicWork::prioritizeInstall(false);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  serviceCode[0]=0;
 #endif
  if(job)widgets::storage::abandon(job);job=0;closeScanner();payload[0]=0;}
-void cover(){if(ownsScanner||step==Step::Start){closeScanner();snprintf(message,sizeof(message),"Scanner interrupted.\nRetry to scan.");setStep(Step::Error);}}
+void resume(){if(!tutorial&&step==Step::Choose)services::phone_link::openVisit(services::phone_link::Visit::Apps);}
+void cover(){services::phone_link::closeVisit();if(ownsScanner||step==Step::Start){closeScanner();snprintf(message,sizeof(message),"Scanner interrupted.\nRetry to scan.");setStep(Step::Error);}}
 bool frame(const hal::camera::CameraFrame& f){
  const bool grayReady=preview.render(f.buf,f.len);
  // The first decoder submission follows a successful JPEG presentation.
@@ -65,9 +69,14 @@ bool frame(const hal::camera::CameraFrame& f){
  }
  return grayReady;
 }
-void tick(uint32_t){
- // Input may start a new step after the navigation loop sampled its clock.
- const uint32_t now=millis();
+uint32_t visitKey=0;
+void tick(uint32_t now){
+ if(step==Step::Choose){
+  const auto v=services::phone_link::installView();
+  const uint32_t key=uint32_t(services::phone_link::visitState())|uint32_t(v.active)<<4|uint32_t(v.done)<<5|uint32_t(v.failed)<<6|uint32_t(v.percent+1)<<8;
+  if(key!=visitKey){visitKey=key;hal::display::markAllDirty();}
+  return;
+ }
  if(tutorial && now-lastLoadingPaint>=40 && (step==Step::Install||step==Step::WaitNetwork||step==Step::Release||step==Step::Done)){lastLoadingPaint=now;hal::display::markAllDirty();}
  if(step==Step::Error){if(ownsScanner&&scanner.releaseStopped())ownsScanner=false;return;}
  if(step==Step::Start){
@@ -174,7 +183,7 @@ void input(hal::input::InputEvent ev){
 
  if(ui::nav::isBackTap(ev)){NavHandler::instance().pop();return;}
  if(ui::nav::isEnterTap(ev)){
-  if(step==Step::Choose){setStep(Step::Start);return;}
+  if(step==Step::Choose){services::phone_link::closeVisit();setStep(Step::Start);return;}
   if(step==Step::Error){if(!ownsScanner){if(retryDownload){setStep(Step::WaitNetwork);started=millis();}else enter();}return;}
   if(step==Step::Confirm){
    retryDownload=true;setStep(Step::WaitNetwork);started=millis();return;
@@ -193,10 +202,20 @@ void build(ui::scene::Scene& s,int16_t,int16_t){
  s.clear();s.addRect("store.bg",{0,0,280,202},kPaper);
  const bool failed=step==Step::Error;
  const uint16_t rule=failed?kRose:kRule;
- const char* title=step==Step::Done?"App installed":failed?"Let's try again":"Install an app";
+ const char* title=step==Step::Done?"App installed":failed?"Let's try again":step==Step::Choose?"Get apps":"Install an app";
  label(s,"store.title",{16,24,248,24},title,kPaper,true);
  s.addRect("store.heading",{24,60,232,1},rule);
- const char* body=step==Step::Choose?"Pick an app in the store.\nScan its QR to install.":step==Step::Confirm?"App QR found.\nReady to install?":step==Step::Done?"Ready in Custom Apps.\nYour other apps are unchanged.":failed?message:step==Step::Install?"Downloading app...":(step==Step::Release||step==Step::WaitNetwork)?"Connecting to Wi-Fi...":"Starting the camera...";
+ char visitText[40];const char* visitBody=nullptr;
+ if(step==Step::Choose){
+  using VS=services::phone_link::VisitState;
+  const auto v=services::phone_link::installView();
+  const auto vs=services::phone_link::visitState();
+  if(v.active){if(v.percent>=0)snprintf(visitText,sizeof(visitText),"Receiving app... %d%%",v.percent);else snprintf(visitText,sizeof(visitText),"Installing...");visitBody=visitText;}
+  else if(v.done)visitBody="App installed.\nSend another from your phone.";
+  else if(v.failed)visitBody="Install failed.\nSend it again from your phone.";
+  else visitBody=vs==VS::Ready?"Open Kami on your phone.\nPick an app to send.":vs==VS::Unavailable?"Bluetooth unavailable.\nScan a QR instead.":"Turning on Bluetooth...";
+ }
+ const char* body=step==Step::Choose?visitBody:step==Step::Confirm?"App QR found.\nReady to install?":step==Step::Done?"Ready in Custom Apps.\nYour other apps are unchanged.":failed?message:step==Step::Install?"Downloading app...":(step==Step::Release||step==Step::WaitNetwork)?"Connecting to Wi-Fi...":"Starting the camera...";
  char progressText[48];
  if(step==Step::Install){
   using Phase=widgets::storage::DownloadProgress::Phase;
@@ -211,7 +230,7 @@ void build(ui::scene::Scene& s,int16_t,int16_t){
  char* second=strchr(lines,'\n');if(second)*second++=0;
  label(s,"store.body",{16,76,248,20},lines,kPaper);
  if(second)label(s,"store.body2",{16,100,248,20},second,kPaper);
- if(step==Step::Choose)label(s,"store.connection",{16,132,248,20},hal::wifi::connected()?"No account needed":"Wi-Fi needed to download",kPaper);
+ if(step==Step::Choose){const auto v=services::phone_link::installView();if(v.active&&v.percent>=0)s.addProgressBar("store.progress",{24,132,232,12},v.percent,100,kTrack,kInk,4,2);}
  s.addRect("store.footer",{24,164,232,1},rule);
  label(s,"store.hint",{16,172,248,20},step==Step::Choose?"C: scan QR   A: back":step==Step::Confirm?"C: install   A: cancel":step==Step::Done?"C: return to apps":failed?(retryDownload?"C: retry   A: cancel":"C: scan again   A: back"):"A: cancel",kPaper);
 }
@@ -243,6 +262,7 @@ TutorialResult takeTutorialResult(){auto result=tutorialResult;tutorialResult=Tu
 const char* lastInstalledName(){return installedName[0]?installedName:"Ready in Custom Apps";}
 App app=[] { App descriptor=SCENE_APP_CATALOG_LIFECYCLE_POLICIES("Install app","app-store",&screen,enter,exit,"src/apps/app_store_app.cpp",screens,nullptr,policy);
  descriptor.onCover=cover;
+ descriptor.onResume=resume;
  // The scanner loading view paints and flushes the whole panel from tick, so the
  // status bar must not be composited over it, or the two alternate every frame.
  // The tutorial owns the whole panel too.
