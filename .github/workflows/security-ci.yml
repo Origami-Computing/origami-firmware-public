@@ -64,6 +64,8 @@ jobs:
           python3 tools/test_upload_file_mutation.py
           python3 tools/test_app_store_lifecycle.py
           python3 tools/test_wifi_removal_contract.py
+          python3 tools/test_camera_task_compat.py
+          python3 tools/test_upload_discovery_admission.py
           python3 tools/test_lua_security.py
           python3 -m unittest discover -s tests/ota -v
       - name: Build production firmware
@@ -74,6 +76,9 @@ jobs:
           python3 tools/check_sdk_review.py --map .pio/build/esp32-s3-menu-n16r8-production/firmware.map
           python3 tools/test_sd_write_compat.py
           python3 tools/test_ota_boot_health.py
+          # Receipt parsing compiles against the build's pinned ArduinoJson.
+          ARDUINOJSON_SRC=.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src python3 tools/test_upload_receipt.py
+          ARDUINOJSON_SRC=.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src python3 tools/test_upload_reliability.py
       - name: Analytics durability and Public default regressions
         env:
           ARDUINOJSON_SRC: .pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src

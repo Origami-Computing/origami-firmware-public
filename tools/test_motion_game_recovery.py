@@ -44,6 +44,8 @@ struct LSM6DSLSensor {
 };
 void LSM6DSL_ACC_GYRO_W_STEP_DET_on_INT1(void*,int){}
 void LSM6DSL_ACC_GYRO_W_WAKE_DUR(void*,int){}
+constexpr int LSM6DSL_ACC_GYRO_INT1_WU_DISABLED=0;
+void LSM6DSL_ACC_GYRO_W_WUEvOnInt1(void*,int){}
 void* heap_caps_malloc(size_t n,int){return malloc(n);} void heap_caps_free(void* p){free(p);}
 namespace hal {namespace imu {
 LSM6DSLSensor* s_imu=nullptr; bool s_pedoEnabled=false; uint8_t s_gyroUsers=0;

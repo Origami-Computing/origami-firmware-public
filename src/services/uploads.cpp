@@ -53,11 +53,18 @@ UploadQueue* readyQueue() { return s_inited.load() ? &s_queue : nullptr; }
 void tick() {
   if (s_inited && !background_network::audioPriorityActive()) {
     s_queue.tick();
-    // The uploader gets first admission. Discovery never competes with an
-    // active network worker; refill resumes as soon as it releases ownership.
+    // The uploader gets first admission. SD discovery runs on higher-priority
+    // svc, so it must share periodic-work admission with HTTP as well as uploads.
+    // Otherwise receipt scans can starve net_poll inside TLS until its watchdog
+    // expires. Release local-work ownership before attempting upload admission.
     if(!s_queue.workerRunning()) {
-      media_upload_index::tick(s_queue);
-      photo_upload_backlog::tick(s_queue);
+      {
+        background_network::PeriodicWork discovery;
+        if(discovery.tryEnter(false,false)) {
+          media_upload_index::tick(s_queue);
+          photo_upload_backlog::tick(s_queue);
+        }
+      }
       s_queue.tick();
     }
   }

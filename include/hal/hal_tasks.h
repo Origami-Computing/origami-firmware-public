@@ -43,6 +43,11 @@ static constexpr UBaseType_t PRIO_REALTIME   = 5;  // ui_task, mp3_play
 static constexpr BaseType_t CORE_UI  = 1;  // display pipeline / display-safe helpers
 static constexpr BaseType_t CORE_SVC = 0;  // all background tasks
 
+// The pinned camera SDK owns/deletes cam_task outside our application registry.
+// Its 2 KiB default overflowed in diagnostic vfprintf on COM56. The local linker
+// adapter supplies 4 KiB; this memory exists only while the camera is initialized.
+static constexpr uint32_t CAMERA_DRIVER_STACK_BYTES = 4096;
+
 // ── Task identifiers ─────────────────────────────────────────────────────────
 // One entry per FreeRTOS task.  The enum order must match kSpecs[] in hal_tasks.cpp.
 

@@ -15,7 +15,7 @@ def main():
         write('core/menu_config.h','#define BLE_DEVICE_NAME "test"')
         write('core/memory.h','namespace core { namespace memory { inline void logSnapshot(const char*) {} } }')
         write('hal/hal_audio.h','namespace hal { namespace audio { void restoreForUiPlayback(); } }')
-        write('hal/hal_ble.h','namespace hal { namespace ble { bool started(); void deinit(); bool init(const char*); } }')
+        write('hal/hal_ble.h','namespace hal { namespace ble { bool started(); void deinit(); bool init(const char*); void setSuspended(bool); } }')
         write('hal/hal_wifi.h','namespace hal { namespace wifi { bool connected(); bool connect(); void applyModemSleepPolicy(); } }')
         write('services/agent_transport.h','namespace services { namespace agent_transport { void detachAudio(); } }')
         write('services/background_network.h','namespace services { namespace background_network { struct AudioSuspension {bool uploadsReady;}; AudioSuspension suspendForKamiVoice(); void resumeAfterKamiVoice(); bool kamiVoiceNetworkReady(); } }')
@@ -62,7 +62,7 @@ bool allocationOk=true,micOk=true,backgroundOk=true,wifi=false,ble=true;
 int allocations=0,starts=0,stops=0,pauses=0,resumes=0,bleStarts=0,restores=0;
 namespace hal {
 namespace audio { void restoreForUiPlayback(){++restores;} }
-namespace ble { bool started(){return ::ble;} void deinit(){::ble=false;} bool init(const char*){++bleStarts;::ble=true;return true;} }
+namespace ble { bool held=false; bool started(){return ::ble;} void deinit(){::ble=false;} bool init(const char*){assert(!held);++bleStarts;::ble=true;return true;} void setSuspended(bool h){held=h;} }
 namespace wifi { bool connected(){return ::wifi;} bool connect(){return true;} void applyModemSleepPolicy(){} }
 }
 namespace services { namespace agent_transport { void detachAudio(){detached=true;} } namespace background_network {

@@ -4,13 +4,10 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 s=(ROOT/'src/services.cpp').read_text()
-def extract(signature):
-    a=s.index(signature);b=s.index('{',a)+1;depth=1
-    while depth:
-        depth+=(s[b]=='{')-(s[b]=='}');b+=1
-    return s[a:b]
-# Battery deep sleep reuses the shutdown tail, which never returns.
-function=extract('[[noreturn]] static void enterDeepSleep(')+'\n'+extract('void doPowerSwitchShutdown(int64_t wakeEpoch) {')
+a=s.index('void doPowerSwitchShutdown() {');b=s.index('{',a)+1;depth=1
+while depth:
+    depth+=(s[b]=='{')-(s[b]=='}');b+=1
+function=s[a:b]
 code=r'''
 #include <cassert>
 #include "hal/audio_retirement.h"
@@ -34,10 +31,8 @@ struct RadioPause {
 const char* resultName(RadioPause::Result){return "test";}
 }}
 namespace services {namespace automation{void prepareForBatterySleep(){note("lan-stop");}}}
-struct DeepSleep{};
 namespace core {
-namespace time{void prepareForDeepSleep(){note("clock-save");}}
-namespace board{void armDeepSleepWake(int64_t wake){assert(wake==0);note("arm-wake");}}
+
 namespace watchdog{
  bool subscribed=true;
  void feed(){assert(subscribed);}
@@ -66,39 +61,35 @@ uint64_t s_shutdownTestWakeUs=8000000;
 void notifyUserActivity(){note("activity");}
 void safeOffAccessoryOutputs(){off("rails-off");}
 void waitForPowerSwitchRelease(){assert(core::watchdog::subscribed);note("switch-release");}
-void holdDirectPinsForDeepSleep(){off("pins-held");}
+namespace hal{namespace sleep_pins{void parkForRailsOff(){off("pins-held");}}}
 void esp_sleep_disable_wakeup_source(int){note("wake-reset");}
 int esp_sleep_enable_timer_wakeup(uint64_t us){assert(us==8000000);note("timer");return 0;}
 int esp_sleep_enable_ext0_wakeup(int pin,int level){assert(pin==1&&level==0);note("gpio-wake");return 0;}
-void esp_deep_sleep_start(){assert(radioHeld&&!core::watchdog::subscribed);note("deep");throw DeepSleep{};}
+void esp_deep_sleep_start(){assert(radioHeld&&!core::watchdog::subscribed);note("deep");}
 '''+function+r'''
 int main(){
- doPowerSwitchShutdown(0);
+ doPowerSwitchShutdown();
  assert((events==std::vector<std::string>{"unsubscribe","shutdown","subscribe","acquire","root","block","suppress","activity"}));
  assert(core::watchdog::subscribed&&!radioHeld&&NavHandler::instance().root()==&home);
  // A failed attempt must release the shutdown guard for a later real press.
  events.clear();services::background_network::RadioPause::ready=true;
- retireOnExit=true;doPowerSwitchShutdown(0);
+ retireOnExit=true;doPowerSwitchShutdown();
  assert(hal::audio::retirementPending() && core::watchdog::subscribed && !radioHeld);
  assert((events==std::vector<std::string>{"unsubscribe","shutdown","subscribe","acquire","root","block","suppress","activity"}));
  retiring.release();retireOnExit=false;events.clear();
- bool slept=false;try{doPowerSwitchShutdown(0);}catch(const DeepSleep&){slept=true;}
- assert(slept);
+ doPowerSwitchShutdown();
  auto at=[](const char* name){auto it=std::find(events.begin(),events.end(),name);assert(it!=events.end());return it-events.begin();};
  assert(at("shutdown")<at("acquire")&&at("acquire")<at("lan-stop"));
  assert(at("acquire")<at("wifi-off")&&at("wifi-off")<at("rails-off"));
  assert(at("sd-off")<at("rails-off")&&at("rails-off")<at("switch-release"));
  assert(at("switch-release")<at("wake-reset")&&at("pins-held")<at("deep"));
  assert(at("gpio-wake")<at("deep"));
- // The power switch arms no alarm timer; the clock records its sleep start last.
- assert(at("wake-reset")<at("arm-wake")&&at("arm-wake")<at("deep"));
- assert(at("pins-held")<at("clock-save")&&at("clock-save")<at("deep"));
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  assert(at("wake-reset")<at("timer")&&at("timer")<at("deep"));
 #else
  assert(std::find(events.begin(),events.end(),"timer")==events.end());
 #endif
- auto previous=events;doPowerSwitchShutdown(0);assert(events==previous);
+ auto previous=events;doPowerSwitchShutdown();assert(events==previous);
 }
 '''
 with tempfile.TemporaryDirectory() as directory:

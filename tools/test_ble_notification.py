@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
-headers=ROOT/'.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src'
+headers=ROOT/'.pio/libdeps/esp32-s3-menu-n16r8/ArduinoJson/src'
 assert (headers/'ArduinoJson.h').exists(), 'Run the N16R8 build first'
 source=(ROOT/'src/hal/hal_ble.cpp').read_text()
 callback=source[source.index('class NotifyWriteCB'):source.index('class FileWriteCB')]
@@ -31,6 +31,7 @@ static bool available=true,locked=false;
 using SemaphoreHandle_t=int;constexpr int pdTRUE=1;
 int s_notifMtx=1;bool s_notifPending=false;char s_notifJson[512];
 int pdMS_TO_TICKS(int x){return x;}
+struct LifecycleGuard{bool held=true;explicit LifecycleGuard(int){}};  // single-threaded host stand-in
 int xSemaphoreTake(int mutex,int){assert(mutex==1);if(!available)return 0;assert(!locked);locked=true;return 1;}
 void xSemaphoreGive(int mutex){assert(mutex==1&&locked);locked=false;}
 struct Logger {std::vector<std::string> messages;void println(const char* s){messages.push_back(s);}template<class... T>void printf(const char* fmt,T...args){char text[1024];snprintf(text,sizeof(text),fmt,args...);messages.push_back(text);}} Serial;

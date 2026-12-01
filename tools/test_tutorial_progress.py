@@ -56,7 +56,7 @@ int main(){
  assert(!save(44,false)&&!save(0,false,3));
 }
 '''
-with tempfile.TemporaryDirectory() as d:
+with tempfile.TemporaryDirectory(dir=ROOT/'.cache') as d:
  p=Path(d);(p/'test.cpp').write_text(code);(p/'Preferences.h').write_text('#pragma once\n')
  compiler=shlex.split(os.environ.get('CXX','c++'))
  subprocess.run(compiler+['-std=c++14','-DORIGAMI_DEV_SERIAL_INPUT','-I'+str(p),'-I'+str(ROOT/'include'),str(p/'test.cpp'),'-o',str(p/'test.exe')],check=True)
