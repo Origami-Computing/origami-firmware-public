@@ -34,7 +34,8 @@ inline Queue* readyQueue(){return &queue();}
 }}
 ''')
     (p/'services/photo_upload_backlog.h').write_text('#include "services/uploads.h"\nnamespace services {namespace photo_upload_backlog {inline void changed(){}inline void saved(const uploads::Queue::Counts&) {}}}')
-    (p/'services/gallery_receipt.h').write_text('namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return false;}}}')
+    (p/'services/gallery_receipt.h').write_text('namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return false;}inline bool recordOwnerAtCapture(const char*){return true;}}}')
+    (p/'services/media_upload_index.h').write_text('namespace services {namespace media_upload_index {inline bool remember(const char*,const char*,const char*,bool,unsigned){return true;}}}')
     source = (ROOT / "src/hal/hal_sd.cpp").read_text()
     cpp = r'''
 #include "core/cine_exif.h"

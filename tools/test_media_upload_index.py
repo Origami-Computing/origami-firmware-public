@@ -32,11 +32,24 @@ class UploadQueue {public:
 };
 ''')
  write('services/video_upload_state.h','''#pragma once
-namespace core {namespace secrets {inline int backendConfig(){return 0;}}}
+namespace core {namespace secrets {struct BackendRequest {int backend;};inline int backendConfig(){return 0;}inline BackendRequest backendRequest(){return {0};}}}
 namespace services {namespace video_upload {bool binding(int,char (&)[65]);}}
 ''')
+ write('services/video_upload_accounts.h','''#pragma once
+#include "services/video_upload_state.h"
+namespace services {namespace video_upload_accounts {
+enum class Access {Unavailable,SameAccount,UnknownAccount,Review,Send,Keep};
+extern Access result;extern int reviews;
+inline Access access(const core::secrets::BackendRequest&,const char*){return result;}
+inline Access requestReview(const core::secrets::BackendRequest&){++reviews;return result;}
+}}
+''')
  write('services/gallery_receipt.h','''#pragma once
-namespace services {namespace gallery_receipt {bool confirmed(const char*);bool suppressed(const char*);}}
+#include <cstring>
+namespace services {namespace gallery_receipt {
+enum class Ownership {Unavailable,SentHere,Unowned,Mine,Declined,Foreign};
+inline bool tracked(const char* p){return !strncmp(p,"/photos/",8)||!strncmp(p,"/videos/",8)||!strncmp(p,"/recordings/",12);}
+Ownership classify(const char*,bool);bool suppressed(const char*);Ownership adoptLegacyRequest(const char*,const char*);}}
 ''')
  write('hal/hal_sd.h','''#pragma once
 #include <stddef.h>
@@ -51,7 +64,9 @@ DirectoryResult nextDirectoryEntry(DirectoryReader&,char*,size_t,bool&);void clo
 ''')
  write('main.cpp',r'''
 #include "services/media_upload_index.h"
+#include "services/video_upload_accounts.h"
 #include "upload_queue.h"
+#include "services/gallery_receipt.h"
 #include "hal/hal_sd.h"
 #include <map>
 #include <vector>
@@ -59,10 +74,15 @@ DirectoryResult nextDirectoryEntry(DirectoryReader&,char*,size_t,bool&);void clo
 #include <cassert>
 #include <cstdio>
 std::map<std::string,std::string> disk;std::set<std::string> confirmed,held;
+std::map<std::string,services::gallery_receipt::Ownership> owners; // default: owned by this account
 uint32_t now=0;bool failWrite=false,failRemove=false,failAllocation=false;unsigned reads=0;
 uint32_t millis(){return now;}
-namespace services {namespace video_upload {bool binding(int,char (&out)[65]){strcpy(out,"account");return true;}}
-namespace gallery_receipt {bool confirmed(const char*p){return ::confirmed.count(p);}bool suppressed(const char*p){return held.count(p);}}}
+const char* account="account";
+namespace services {namespace video_upload_accounts {Access result=Access::Review;int reviews=0;}
+namespace video_upload {bool binding(int,char (&out)[65]){strcpy(out,account);return true;}}
+namespace gallery_receipt {Ownership classify(const char*p,bool){if(::confirmed.count(p))return Ownership::SentHere;auto i=owners.find(p);return i==owners.end()?Ownership::Mine:i->second;}
+bool suppressed(const char*p){return held.count(p);}
+Ownership adoptLegacyRequest(const char* p,const char* binding){assert(binding&&binding[0]);return owners[std::string(p)+"#legacy"]==Ownership::Foreign?Ownership::Foreign:Ownership::Mine;}}}
 namespace hal {namespace sd {
 bool fileInfo(const char*p,size_t&n,uint32_t&m){auto i=disk.find(p);if(i==disk.end())return false;n=i->second.size();m=42;return true;}
 bool exists(const char*p){return !strcmp(p,"/upload_pending")||disk.count(p);}bool ensureDir(const char*){return true;}
@@ -91,7 +111,25 @@ int main(){using namespace services::media_upload_index;
  assert(!prepareMutation("/photos",false)); // Overflow participates in mutation protection.
  disk["/photos/b.jpg"]="replacement bytes";UploadQueue replaced;ticks(replaced);assert(replaced.items.empty());
  assert(prepareMutation("/photos",true));
- puts("PASS durable index: pending persistence, fresh-queue recovery, failure retention, completion removal, torn record rejection, changed source rejection, no active-worker discovery");
+ disk["/videos/old.avi"]="avi";assert(remember("video","/videos/old.avi","video/x-msvideo",false,0));
+ account="new-account";UploadQueue videos;
+ // The receipt decides, not the key recorded with the request (spec: media-sync-ownership).
+ using O=services::gallery_receipt::Ownership;
+ owners["/videos/old.avi"]=O::Foreign;ticks(videos);assert(videos.items.empty());   // waits for the adoption prompt
+ owners["/videos/old.avi"]=O::Declined;ticks(videos);assert(videos.items.empty());
+ owners["/videos/old.avi"]=O::Mine;ticks(videos);assert(videos.items.count("/videos/old.avi")); // adopted
+ UploadQueue unowned;owners["/videos/old.avi"]=O::Unowned;ticks(unowned);assert(unowned.items.count("/videos/old.avi"));
+ // Unowned but recorded by another account's key: migration makes it that account's.
+ UploadQueue legacyOther;owners["/videos/old.avi#legacy"]=O::Foreign;ticks(legacyOther);assert(legacyOther.items.empty());
+ owners.erase("/videos/old.avi#legacy");
+ assert(services::video_upload_accounts::reviews==0); // the old per-switch review is never asked
+ // Delivered media retires its request; held media too.
+ confirmed.insert("/videos/old.avi");UploadQueue done;ticks(done);assert(done.items.empty());
+ // Untracked fixtures keep the recorded-key check.
+ disk["/upload_queue/test-x.jpg"]="jpeg";account="account";assert(remember("image","/upload_queue/test-x.jpg","image/jpeg",false,1));
+ account="other";UploadQueue fixtures;ticks(fixtures);assert(!fixtures.items.count("/upload_queue/test-x.jpg"));
+ account="account";ticks(fixtures);assert(fixtures.items.count("/upload_queue/test-x.jpg"));
+ puts("PASS durable index: pending persistence, fresh-queue recovery, failure retention, completion removal, torn record rejection, changed source rejection, no active-worker discovery, receipt ownership (other account/declined wait; adopted/unowned queue; delivered retires)");
 }
 ''')
  binary=p/'check'

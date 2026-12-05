@@ -212,7 +212,11 @@ static bool safeRemoteId(const char* id){if(!id||!id[0]||strlen(id)>79)return fa
 }
 // Worker-only. Caller owns TLS lifetime and periodic admission. Account-bound
 // cloud namespace cannot overwrite local or legacy files, regardless of slug.
-static bool fetchAndWriteWidget(const core::secrets::BackendConfig& config, WiFiClient& transport,
+// `http` is the caller's one HTTPClient for the whole batch: a fresh client has
+// an empty host, and HTTPClient::begin treats that as a host switch and drops
+// the kept-alive socket, so every request paid a full TLS handshake (~4 s of
+// certificate verification against staging's P-384 chain).
+static bool fetchAndWriteWidget(const core::secrets::BackendConfig& config, HTTPClient& http, WiFiClient& transport,
                                 const char* id, const char* slug, services::custom_apps::Identity* installed=nullptr) {
     namespace apps=services::custom_apps;
     if(!safeRemoteId(id)||!slug||!slug[0]||strlen(slug)>48)return false;
@@ -223,14 +227,22 @@ static bool fetchAndWriteWidget(const core::secrets::BackendConfig& config, WiFi
     if(!apps::accountOrigin(config.url,config.apiKey,identity.origin)||!apps::accountOrigin(id,"app-id",digest))return false;
     memcpy(identity.id,digest,31);identity.id[31]=0;
     const String base(config.url);
-    HTTPClient get;get.setReuse(true);get.setConnectTimeout(4000);
-    get.begin(transport,base+kManifestPath+"/"+id+"/main.lua");get.addHeader("X-Api-Key",config.apiKey);
-    Body source(kMaxScriptBytes);const bool sourceOk=get.GET()==200 && source.receive(get);get.end();
+    http.setReuse(true);http.setConnectTimeout(4000);
+    http.begin(transport,base+kManifestPath+"/"+id+"/main.lua");http.addHeader("X-Api-Key",config.apiKey);
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    const uint32_t t0=millis();Serial.printf("[widget-sync] fetch %s slug=%s\n",id,slug);
+#endif
+    Body source(kMaxScriptBytes);const int sourceCode=http.GET();const bool sourceOk=sourceCode==200 && source.receive(http);http.end();
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    Serial.printf("[widget-sync] main.lua code=%d ok=%u bytes=%u ms=%lu\n",sourceCode,sourceOk,(unsigned)source.size(),(unsigned long)(millis()-t0));
+#endif
     yieldBetweenRequests();if(!sourceOk||pollPausePending())return false;
-    HTTPClient dataGet;dataGet.setReuse(true);dataGet.setConnectTimeout(4000);
-    dataGet.begin(transport,base+kManifestPath+"/"+id+"/data.json");dataGet.addHeader("X-Api-Key",config.apiKey);
-    Body data(kMaxDataBytes);const int code=dataGet.GET();
-    const bool dataOk=code==404 || (code==200&&data.receive(dataGet));dataGet.end();
+    http.begin(transport,base+kManifestPath+"/"+id+"/data.json");http.addHeader("X-Api-Key",config.apiKey);
+    Body data(kMaxDataBytes);const int code=http.GET();
+    const bool dataOk=code==404 || (code==200&&data.receive(http));http.end();
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    Serial.printf("[widget-sync] data.json code=%d ok=%u ms=%lu\n",code,dataOk,(unsigned long)(millis()-t0));
+#endif
     yieldBetweenRequests();if(!dataOk||pollPausePending())return false;
     apps::Package package;
     auto result=apps::pack(identity.id,slug,"cloud",source.data(),source.size(),code==200?data.data():nullptr,code==200?data.size():0,package);
@@ -239,6 +251,9 @@ static bool fetchAndWriteWidget(const core::secrets::BackendConfig& config, WiFi
     // account-bound even if a setter races immediately after this comparison.
     if(core::secrets::backendRequest().revision!=request.revision)return false;
     if(result==apps::Result::Ok)result=apps::install(identity,package.bytes,package.size,pollPausePending);
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    Serial.printf("[widget-sync] install %s result=%s ms=%lu\n",slug,apps::resultName(result),(unsigned long)(millis()-t0));
+#endif
     if(result!=apps::Result::Ok){Serial.printf("[widget-sync] install %s\n",apps::resultName(result));return false;}
     if(installed)*installed=identity;return true;
 }
@@ -246,7 +261,10 @@ static bool fetchAndWriteWidget(const core::secrets::BackendConfig& config, WiFi
 static void pollTask(void*) {
     s_pollTask = xTaskGetCurrentTaskHandle();
     if(widgets::storage::pending())xTaskNotifyGive(s_pollTask);
-    uint32_t lastHash = 0;
+    // Survives poller retirement (upload admission reclaims this task's stack).
+    // A local reset re-downloaded every widget (~9 s each) on each restart,
+    // holding periodic admission ahead of net_poll's heartbeat.
+    static uint32_t lastHash = 0;
     bool loggedAgentWait = false;
     bool retryAdmission = false;
     for (;;) {
@@ -452,6 +470,9 @@ int syncFromBackend(char* errOut, size_t errLen) {
     }
 
     int written = 0;
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    Serial.printf("[widget-sync] manifest widgets=%u\n",(unsigned)doc.as<JsonArray>().size());
+#endif
     for (JsonObject w : doc.as<JsonArray>()) {
         if (xTaskGetCurrentTaskHandle() == s_pollTask && services::muni::isActive()) {
             setErr(errOut, errLen, "deferred for live data");
@@ -464,7 +485,7 @@ int syncFromBackend(char* errOut, size_t errLen) {
         const char* id = w["id"];
         const char* slug = w["slug"];
         if (!id || !slug || !slug[0]) continue;
-        if (fetchAndWriteWidget(config, transport, id, slug)) written++;
+        if (fetchAndWriteWidget(config, http, transport, id, slug)) written++;
         else { setErr(errOut,errLen,"installation failed"); return -1; }
     }
     return written;
@@ -480,7 +501,8 @@ int syncOne(const char* id, const char* slug, char* errOut, size_t errLen, servi
     secure.setHandshakeTimeout(8);
     WiFiClient& transport = strncmp(config.url, "https://", 8) == 0
                                 ? static_cast<WiFiClient&>(secure) : plain;
-    if (!fetchAndWriteWidget(config, transport, id, slug, installed)) { setErr(errOut, errLen, "fetch/write failed"); return -1; }
+    HTTPClient http;
+    if (!fetchAndWriteWidget(config, http, transport, id, slug, installed)) { setErr(errOut, errLen, "fetch/write failed"); return -1; }
     return 0;
 }
 
@@ -552,6 +574,9 @@ bool reclaimPollingStack(uint32_t timeoutMs) {
     // dynamic stack before the caller measures its unchanged memory reserve.
     vTaskDelay(pdMS_TO_TICKS(10));
     return true;
+}
+size_t reclaimablePollingStackBytes() {
+    return pollTaskRunning() ? hal::tasks::spec(hal::tasks::Id::WidgetPoll).stackBytes : 0;
 }
 void restartPollingIfRequested() {
     if(!s_restartRequested || s_pauseRequested)return;

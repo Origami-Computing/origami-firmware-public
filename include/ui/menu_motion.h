@@ -2,7 +2,7 @@
 #include <algorithm>
 namespace ui { namespace menu_list {
 constexpr int pitch=56, rowHeight=50, top=16;
-constexpr unsigned duration=220;
+constexpr unsigned duration=0;  // Highlight and list snap; no stretch or scroll glide.
 inline float ease(float t){t=std::max(0.f,std::min(1.f,t));return t*t*(3-2*t);}
 struct Pose {float top,bottom,scroll;};
 struct Motion {
@@ -13,7 +13,7 @@ struct Motion {
   bool down=to.top>=from.top;
   return {from.top+(to.top-from.top)*(down?trail:lead),from.bottom+(to.bottom-from.bottom)*(down?lead:trail),from.scroll+(to.scroll-from.scroll)*ease(age/360)};
  }
- void move(int selection,int first,unsigned now){from=sample(now);to={float(top+selection*pitch),float(top+selection*pitch+rowHeight),float(first*pitch)};at=now;}
+ void move(int selection,int first,unsigned now){reset(selection,first,now);}
  void reset(int selection,int first,unsigned now){from=to={float(top+selection*pitch),float(top+selection*pitch+rowHeight),float(first*pitch)};at=now;}
 };
 }}

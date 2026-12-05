@@ -1,5 +1,6 @@
 #include "core/secrets.h"
 #include "services/onboarding_progress.h"
+#include "services/phone_link.h"
 #include "services/vibration.h"
 /**
  * @file services.cpp
@@ -748,7 +749,9 @@ bool startBackgroundTasks() {
     // demand (installs), and nothing can be synced before Wi-Fi exists.
     // Phone setup (no network yet, or onboarding unfinished) needs the internal
     // RAM for Wi-Fi beside BLE; the poller starts on first use instead.
-    if (core::secrets::wifiNetworkCount() > 0 && services::onboarding_progress::load().completed)
+    // A visit restart needs that RAM too; closing the visit starts the poller.
+    if (core::secrets::wifiNetworkCount() > 0 && services::onboarding_progress::load().completed &&
+        !services::phone_link::bootedForVisit())
         widgets::sync::startPolling();
     return true;
 }

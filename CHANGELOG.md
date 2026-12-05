@@ -7,6 +7,21 @@ hardware testing. [Release downloads](https://github.com/Origami-Computing/origa
 The published history starts at v1.0.1. Versions v1.0.6 and v1.0.7 were qualification
 builds, not published updates; their changes are included under v1.0.8.
 
+## v1.0.18
+
+Unreleased.
+
+Changes since v1.0.17.
+
+- Sign Kami out of its account from Settings; Wi-Fi setup keeps the existing account, and nothing uploads while signed out.
+- Photos, videos and voice recordings remember the account that captured them and never upload to a different account on their own; after signing in to another account, Home offers once to sync files from the previous one.
+- Uploads wait until the signed-in account is confirmed, and a failed SD read of an upload receipt no longer reassigns a file to the current account.
+- Photos upload on their own after using Camera, without a reboot; when memory is short, uploads wait 2 s up to 60 s instead of restarting background tasks.
+- The sync icon shows blue with a count while uploads progress, red when queued work is blocked, and a grey cloud with a struck-through person when no account is linked.
+- Update Firmware is one list screen: Version and Channel above Check for update and Exit, with Install now on a blue New row when an update is found.
+- Menus snap the highlight to the new row instead of stretching; the Photos action sheet ends with an Exit row.
+- Remove headphone static between sounds, stop video recording overrunning its audio buffer at start, and skip existing names for new photos.
+
 ## v1.0.17
 
 Unreleased.

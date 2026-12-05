@@ -89,7 +89,7 @@ void copyClamped(char* dst, size_t dstCap, const char* src) {
 bool readStringFromNvs(Preferences& p, const char* key, char* dst, size_t dstCap) {
   if (!p.isKey(key)) return false;
   String v = p.getString(key, String());
-  if (v.length() == 0) return false;  // Empty == treat as "use macro fallback".
+  if (v.length() == 0 && strcmp(key, kKeyApi)) return false;
   copyClamped(dst, dstCap, v.c_str());
   return true;
 }
@@ -100,6 +100,10 @@ bool writeStringToNvs(const char* key, const char* value) {
   bool ok;
   if (value && value[0] != '\0') {
     ok = (p.putString(key, value) > 0);
+  } else if (!strcmp(key, kKeyApi)) {
+    // Explicit sign-out must survive reboot even with a compiled auth default.
+    p.putString(key, "");
+    ok = p.isKey(key) && p.getString(key, String("missing")).length() == 0;
   } else {
     // Empty value -> remove the key so the next boot falls back to the macro
     // default. This is what `factoryReset()` relies on.
@@ -482,9 +486,8 @@ bool setBackendUrl(const char* url) {
 
 uint32_t apiKeyRevision() { return g_apiKeyRevision.load(); }
 
-bool setApiKey(const char* key) {
+static bool writeApiKey(const char* key) {
   if (!key) return false;
-  BackendWriteGuard writeGuard;
   bool changed;
   { BackendGuard guard; changed = strcmp(g_apiKey, key) != 0; }
   if (changed && !writeDeviceToken("")) return false;
@@ -497,6 +500,72 @@ bool setApiKey(const char* key) {
     length = (unsigned)strlen(g_apiKey);
   }
   Serial.printf("[secrets] setApiKey: <set, %u chars>\n", length);
+  return true;
+}
+
+bool setApiKey(const char* key) {
+  BackendWriteGuard writeGuard;
+  return writeApiKey(key);
+}
+
+bool linkAccountIfUnlinked(const char* key, const char* token, bool* accepted) {
+  if (accepted) *accepted = false;
+  if (!key || !key[0] || strlen(key) >= sizeof(g_apiKey) ||
+      (token && strlen(token) >= sizeof(g_deviceToken))) return false;
+  BackendWriteGuard writeGuard;
+  bool existing, same, hasToken;
+  { BackendGuard guard; hasToken = g_deviceToken[0]; existing = g_apiKey[0] || hasToken; same = !strcmp(g_apiKey, key); }
+  if (existing) {
+    // Retry a partially persisted phone link only for the same account. Never
+    // replace an existing token with a token supplied alongside Wi-Fi setup.
+    if (same && !hasToken && token && token[0] && !writeDeviceToken(token)) return false;
+    if (accepted) *accepted = same;
+    return true;
+  }
+  if (!writeApiKey(key)) return false;
+  if (token && token[0] && !writeDeviceToken(token)) return false;
+  if (accepted) *accepted = true;
+  return true;
+}
+
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+constexpr char kKeyApiParked[] = "api_parked";
+static bool readParkedKey(char* out, size_t cap) {
+  out[0] = '\0';
+  Preferences p;
+  if (!p.begin(kNs, true)) return false;
+  const bool ok = readStringFromNvs(p, kKeyApiParked, out, cap) && out[0];
+  p.end();
+  return ok;
+}
+bool suspendAccountForDevelopment() {
+  BackendWriteGuard writeGuard;
+  char key[sizeof(g_apiKey)], parked[sizeof(g_apiKey)];
+  { BackendGuard guard; copyClamped(key, sizeof(key), g_apiKey); }
+  if (!key[0] || !writeStringToNvs(kKeyApiParked, key) ||
+      !readParkedKey(parked, sizeof(parked)) || strcmp(parked, key)) return false;
+  // Identical to signOut() from here on.
+  if (!writeApiKey("") || !writeDeviceToken("")) return false;
+  { BackendGuard guard; ++g_backendRevision; }
+  return true;
+}
+bool resumeAccountForDevelopment() {
+  BackendWriteGuard writeGuard;
+  char parked[sizeof(g_apiKey)];
+  bool signedOut;
+  { BackendGuard guard; signedOut = !g_apiKey[0]; }
+  if (!signedOut || !readParkedKey(parked, sizeof(parked))) return false;
+  if (!writeApiKey(parked)) return false;
+  return writeStringToNvs(kKeyApiParked, "");
+}
+#endif
+
+bool signOut() {
+  BackendWriteGuard writeGuard;
+  if (!writeApiKey("")) return false;
+  // Also clears token-only state and invalidates requests with an empty key.
+  if (!writeDeviceToken("")) return false;
+  { BackendGuard guard; ++g_backendRevision; }
   return true;
 }
 

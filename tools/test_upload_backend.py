@@ -41,7 +41,8 @@ unsigned ticks=0, lastFeed=0, maxFeedGap=0;
 namespace core {namespace secrets {
 const char* backendUrl(){return liveUrl;}const char* apiKey(){return liveKey;}
 BackendConfig backendConfig(){BackendConfig c;memcpy(c.url,liveUrl,192);memcpy(c.apiKey,liveKey,192);return c;}
-}namespace watchdog {void feed(){maxFeedGap=std::max(maxFeedGap,ticks-lastFeed);lastFeed=ticks;}}}
+}namespace watchdog {void feed(){maxFeedGap=std::max(maxFeedGap,ticks-lastFeed);lastFeed=ticks;}}
+namespace device {const char* id(){return "kami-test-device";}}}
 bool initialTls=false; int connectCalls=0; int stallCount=0;
 int mutation=0;void change(int where){if(mutation==where){strcpy(liveUrl,initialTls?"http://two.invalid/other":"https://two.invalid/other");strcpy(liveKey,"key-two");}}
 namespace hal {namespace bus {void lockSpi(){}void unlockSpi(){}}}
@@ -101,6 +102,8 @@ int main(){
   if(!oldPath)assert(verified==tls);
   assert(secure==(initialTls!=(oldPath&&point==1)));
   assert(wire.find(std::string("X-Api-Key: ")+(oldPath&&point?"key-two":"key-one")+"\r\n")!=std::string::npos);
+  // The backend counts the upload as this Kami checking in.
+  assert(wire.find("X-Device-Id: kami-test-device\r\n")!=std::string::npos);
   assert(wire.find("POST /base/api/chat HTTP/1.1\r\n")==0);
   assert(wire.find(std::string("name=\"platform\"\r\n\r\n")+(oldPath?"origami":"device")+"\r\n")!=std::string::npos);
   assert((wire.find("timeline_only")!=std::string::npos)==(std::string(type)=="audio"));

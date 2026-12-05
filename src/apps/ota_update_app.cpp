@@ -20,6 +20,10 @@
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
 #include "ui/morning_style.h"
+#include "ui/choice_list.h"
+#include "ui/battery_indicator.h"
+#include "sfx/sfx.h"
+#include "sfx/sfx_lib.h"
 
 namespace apps {
 namespace ota_update {
@@ -46,6 +50,7 @@ static uint32_t s_successMs    = 0;
 static int      s_checkRetries = 0;   // attempts made so far in CHECKING
 static uint32_t s_retryAfterMs = 0;   // millis() timestamp; retry when elapsed
 static bool     s_appActive    = false;
+static bool     s_topFocus     = true;    // list screens: top action vs Exit
 static services::firmware_update::Session s_session;
 static const char* s_resourceError = nullptr;
 
@@ -70,7 +75,14 @@ bool isActive() {
     return s_appActive && (s_state == ST_CHECKING || s_state == ST_DOWNLOADING || s_state == ST_FLASHING);
 }
 
+// Check for update, Checking..., Up to date and Install now share one
+// full-panel choice list (Version, Channel/Status/New, action, Exit).
+static bool isListState(State st) {
+    return st == ST_CONFIRM || st == ST_CHECKING || st == ST_UP_TO_DATE || st == ST_FOUND;
+}
+
 static void setState(State st) {
+    if (st != s_state || !isListState(st)) s_topFocus = true;
     s_state      = st;
     s_needRedraw = true;
     hal::display::markAllDirty();
@@ -125,6 +137,8 @@ void tick() {
     switch (s_state) {
 
         case ST_CHECKING: {
+            // The fetch blocks this task; paint "Checking..." before it starts.
+            if (s_needRedraw) return;
             if (services::firmware_update::noticeBusy()) return;
             if (!reserveNetwork()) { setState(ST_ERROR); return; }
             if (!hal::wifi::connected()) { setState(ST_NO_WIFI); return; }
@@ -211,30 +225,42 @@ void tick() {
 
 void onInput(hal::input::InputEvent ev) {
     using ET = hal::input::EventType;
+    if (isListState(s_state) && ev.type == ET::Scroll && ev.delta != 0) {
+        // Down moves to Exit, up back to the top action; no wrap-around.
+        const bool top = ev.delta < 0;
+        if (top != s_topFocus) {
+            s_topFocus = top;
+            s_needRedraw = true;
+            sfx::play(sfx::kSfxAlarmNavigate);
+        }
+        return;
+    }
     if (ev.type != ET::ButtonA_Tap && ev.type != ET::ButtonC_Tap) return;
 
-    if (ui::nav::isEnterTap(ev) && s_state == ST_CONFIRM) {
-        setState(ST_CHECKING);
-        return;
-    }
-    if (ui::nav::isEnterTap(ev) && s_state == ST_FOUND) {
-        s_flashBegun = false;
-        setState(ST_DOWNLOADING);
-        return;
-    }
-
-    if (ui::nav::isEnterTap(ev) && s_state == ST_ERROR) {
-        s_resourceError = nullptr;
-        s_checkRetries = 0;
-        s_retryAfterMs = 0;
-        setState(ST_CHECKING);
-        return;
-    }
-
-    // LB: cancel / back from any idle state
-    if (ui::nav::isBackTap(ev)) {
+    // Exit and LB both leave the app from any idle screen.
+    const bool exitChoice = ui::nav::isEnterTap(ev) && isListState(s_state) && !s_topFocus;
+    if (ui::nav::isBackTap(ev) || exitChoice) {
         s_session.cancel();
         NavHandler::instance().pop();
+        return;
+    }
+    if (!ui::nav::isEnterTap(ev)) return;
+
+    switch (s_state) {
+        case ST_CONFIRM:
+        case ST_UP_TO_DATE:
+        case ST_ERROR:
+            s_resourceError = nullptr;
+            s_checkRetries = 0;
+            s_retryAfterMs = 0;
+            setState(ST_CHECKING);
+            break;
+        case ST_FOUND:
+            s_flashBegun = false;
+            setState(ST_DOWNLOADING);
+            break;
+        default:
+            break;  // Checking...: wait for the result.
     }
 }
 
@@ -298,6 +324,44 @@ static void addFooter(ui::scene::Scene& scene, const char* text) {
     // Back is consistent across idle screens; no instruction strip.
 }
 
+// Release tag without its channel suffix, e.g. "v0.1.240-staging.180" -> "v0.1.240".
+static void releaseVersion(char* out, size_t size) {
+    const char* suffix = strchr(s_release.tag, '-');
+    const int n = suffix ? int(suffix - s_release.tag) : int(strlen(s_release.tag));
+    snprintf(out, size, "%.*s", n, s_release.tag);
+    ui::choice_list::fitValue(out, size);
+}
+
+static const char* listScenePrefix(State state) {
+    switch (state) {
+        case ST_CHECKING:   return "update.checking";
+        case ST_UP_TO_DATE: return "update.up_to_date";
+        case ST_FOUND:      return "update.available";
+        default:            return "update.confirm";
+    }
+}
+
+// Version, then Channel / Status / New, then the action and Exit. `release`
+// holds the New value and must outlive the rows' use.
+static void listRows(State state, char* release, size_t releaseSize,
+                     ui::choice_list::Row (&rows)[ui::choice_list::kRows]) {
+    using Row = ui::choice_list::Row;
+    rows[0] = Row::info("Version", OTA_FIRMWARE_VERSION);
+    const char* action = "Check for update";
+    if (state == ST_FOUND) {
+        releaseVersion(release, releaseSize);
+        rows[1] = Row::info("New", release, kUiWifiConnected);
+        action = "Install now";
+    } else if (state == ST_UP_TO_DATE) {
+        rows[1] = Row::info("Status", "Up to date", ui::battery::kGreen);
+    } else {
+        rows[1] = Row::info("Channel", services::ota_client::releaseChannelName(s_channel));
+        if (state == ST_CHECKING) action = "Checking...";
+    }
+    rows[2] = Row::choice(action, s_topFocus);
+    rows[3] = Row::choice("Exit", !s_topFocus);
+}
+
 static void buildOtaScene(ui::scene::Scene& scene, State state) {
     scene.clear();
     addContent(scene);
@@ -308,40 +372,15 @@ static void buildOtaScene(ui::scene::Scene& scene, State state) {
 
     switch (state) {
         case ST_CONFIRM:
-            ui::kami_message::message(scene,280,240,"update.confirm",
-                "Check for a firmware update?");
-            ui::kami_message::footer(scene,280,240,"C: Check","A: Back");
-            break;
-
         case ST_CHECKING:
-            addHeader(scene, channelTitle);
-            if (s_checkRetries > 0) {
-                char retry[40];
-                snprintf(retry, sizeof(retry), "Checking... (%d/3)", s_checkRetries);
-                addStatus(scene, "status.checking", retry, kUiFg, 0);
-            } else {
-                addStatus(scene, "status.checking", "Checking updates...", kUiFg, 0);
-            }
-            break;
-
+        case ST_UP_TO_DATE:
         case ST_FOUND: {
-            char message[180];
-            const char* suffix=strchr(s_release.tag,'-');
-            if(suffix)snprintf(message,sizeof(message),"Install update?\n%.*s\n%s",
-                int(suffix-s_release.tag),s_release.tag,suffix+1);
-            else snprintf(message,sizeof(message),"Install update?\n%s",s_release.tag);
-            ui::kami_message::message(scene,280,240,"update.available",message);
-            ui::kami_message::footer(scene,280,240,"C: Yes","A: Back");
-            break;
-        }
-
-        case ST_UP_TO_DATE: {
-            addHeader(scene, channelTitle);
-            char line[48];
-            snprintf(line, sizeof(line), "Up to date");
-            addStatus(scene, "status.up_to_date", line, kUiWifiConnected, 0);
-            addStatus(scene, "status.version", OTA_FIRMWARE_VERSION, kUiFg, 1);
-            addFooter(scene, "LB: Back");
+            // Scene mirror for tooling; the device paints the list in onDraw.
+            scene.clear();
+            char release[sizeof(s_release.tag)];
+            ui::choice_list::Row rows[ui::choice_list::kRows];
+            listRows(state, release, sizeof(release), rows);
+            ui::choice_list::buildScene(scene, listScenePrefix(state), 280, 240, rows);
             break;
         }
 
@@ -404,6 +443,15 @@ void onDraw(TFT_eSprite& canvas) {
     if (!s_needRedraw) return;
     s_needRedraw = false;
 
+    if (isListState(s_state)) {
+        char release[sizeof(s_release.tag)];
+        ui::choice_list::Row rows[ui::choice_list::kRows];
+        listRows(s_state, release, sizeof(release), rows);
+        ui::choice_list::draw(canvas, rows);
+        hal::display::markAllDirty();
+        return;
+    }
+
     ui::scene::Scene& scene = ui::scene::scratchScene();
     buildOtaScene(scene, s_state);
     scene.render(canvas);
@@ -459,8 +507,14 @@ static core::health::RuntimePolicy runtimePolicy() {
     policy.allowPowerSleep = !busy;
     return policy;
 }
+// The list screens use the whole panel, like Settings' Sign out.
+static AppPresentation presentation() {
+    return s_appActive && isListState(s_state)
+        ? AppPresentation{true, true, AppPresentation::StatusBar::Hidden}
+        : AppPresentation{};
+}
 App app = SCENE_APP_CATALOG_LIFECYCLE_POLICIES("Update Firmware", "ota", &kScreenOtaCheck, enter, exitApp,
-                            "src/apps/ota_update_app.cpp", kScreens, nullptr, runtimePolicy);
+                            "src/apps/ota_update_app.cpp", kScreens, presentation, runtimePolicy);
 
 }  // namespace ota_update
 }  // namespace apps

@@ -21,6 +21,7 @@
  * Screen Studio's interactive Photos demo). This file performs its effects.
  * Turn = previous/next; press = open the action sheet; RB = play the video
  * under the cursor (nothing on a photo); LB = close overlay, else leave Photos.
+ * The sheet's last row, Exit, closes the sheet the same way LB does.
  * Upload only adds the item to the upload queue; the queue uploads it as usual
  * (browsing pauses uploads, so transfers continue after leaving Photos).
  */
@@ -235,11 +236,12 @@ static void uploadSelected() {
 // ---------------------------------------------------------------------------
 
 static void drawSheet(TFT_eSprite& canvas, view::Bounds s, bool full) {
-    view::SheetRow rows[3];
+    view::SheetRow rows[4];
     for (int i = 0; i < s_m.sheet.count; ++i) {
         const auto action = s_m.sheet.at(i);
         rows[i] = action == policy::Action::Play   ? view::SheetRow{"Play", view::Icon::Play, false}
                 : action == policy::Action::Upload ? view::SheetRow{"Upload", view::Icon::Upload, false}
+                : action == policy::Action::Exit   ? view::SheetRow{"Exit", view::Icon::Close, false}
                                                    : view::SheetRow{"Delete", view::Icon::Trash, true};
     }
     const view::SheetModel model{current().video ? "Video" : "Photo", s_m.index + 1, s_m.count, !s_offerUpload,

@@ -23,21 +23,42 @@ bool PeriodicWork::hasMemoryReserve() {
     return memory.dramFree >= 24u * 1024u && memory.dramLargest >= 12u * 1024u;
 }
 namespace {
+// A freed 10 KiB task stack (widget_poll's, which upload admission reclaims)
+// reports 10,228 usable bytes: the heap header comes out of the block. A
+// 10,240-byte minimum therefore never accepted the very block reclaim frees,
+// and uploads deferred forever ("retired=1 ... largest=10228->10228").
+constexpr size_t kReclaimedStackBlock = 10u * 1024u - 64u;
+// Upload reserve, from internal-allocation traces of photo and video uploads
+// on an N16R8 (COM20, 2026-12-04): UploadQ runs on the static network stack
+// and TLS/transfer buffers are in PSRAM, so its largest internal allocation is
+// the AES-DMA bounce buffer for PSRAM data, which IDF caps at 1,600 B per
+// chunk regardless of file size; everything else was <=248 B. Peak extra
+// internal RAM held across a window was 1,872 B, freed before the next file.
+// 4 KiB keeps 2.5x that ceiling without tracking whichever block camera/Wi-Fi
+// churn last left (12,276 then 10,228 B); 32 KiB free keeps the foreground and
+// reconnect headroom the generic 24 KiB guard protects, plus the upload's use.
+constexpr size_t kUploadFreeReserve = 32u * 1024u;
+constexpr size_t kUploadLargestBlock = 4u * 1024u;
 bool uploadMemoryReserve() {
     if(PeriodicWork::hasMemoryReserve())return true;
-    // UploadQ already owns a retained internal stack; TLS and its 1 KiB
-    // transfer buffer use PSRAM. After exclusive handoff, accept fragmented
-    // heaps with MORE total reserve (32 KiB) and a 10 KiB block. Camera churn
-    // leaves a stable 12276-byte block, so the generic 12288-byte pre-worker
-    // guard otherwise defers forever despite 39 KiB free. Other HTTP callers
-    // keep the generic guard, including workers that still allocate a stack.
     const auto memory=core::memory::snapshot();
-    return memory.dramFree>=32u*1024u && memory.dramLargest>=10u*1024u;
+    return memory.dramFree>=kUploadFreeReserve && memory.dramLargest>=kUploadLargestBlock;
+}
+// Read-only: could the upload reserve be met after retiring an idle widget
+// poller? Its stack returns as one block of about 10 KiB, larger than the
+// block floor, so only the total is projected. Checked before any handoff so a
+// persistent shortage stops nothing (each stop/restart re-fragments the heap).
+bool uploadReserveReachable() {
+    if(uploadMemoryReserve())return true;
+    const size_t reclaimable=widgets::sync::reclaimablePollingStackBytes();
+    const auto memory=core::memory::snapshot();
+    return reclaimable>=kUploadLargestBlock && memory.dramFree+reclaimable>=kUploadFreeReserve;
 }
 std::atomic<bool> periodicOwned{false}, periodicContended{false};
 ServicePause s_peripheralPause;
 uint32_t s_peripheralHolders = 0; // UI-task retained requests/reservations.
 bool s_peripheralPending=false, s_peripheralWorkersRequested=false;
+uint8_t s_lastPeripheralPause=0xff; // dev diagnostics: last ServicePause::Result
 agent_coordination::TransportPause uploadAgentPause;
 PeriodicWork uploadNetworkWork;
 constexpr unsigned kBusy = 1, kPaused = 2;
@@ -60,13 +81,41 @@ void resumeAudioIfIdle() {
 
 static std::atomic<bool> installWaiting{false};
 void PeriodicWork::prioritizeInstall(bool wanted) { installWaiting.store(wanted); }
+static std::atomic<uintptr_t> s_periodicCaller{0}; // dev diagnostics: who holds the slot
 bool PeriodicWork::tryEnter(bool installWorker, bool network) {
-    return tryEnterImpl(installWorker,network,false);
+    const bool ok=tryEnterImpl(installWorker,network,Reserve::Generic);
+    if(ok)s_periodicCaller.store((uintptr_t)__builtin_return_address(0));
+    return ok;
 }
-bool PeriodicWork::tryEnterImpl(bool installWorker, bool network, bool retainedUpload) {
+bool PeriodicWork::tryEnterRetainedStack() {
+    const bool ok=tryEnterImpl(false,true,Reserve::RetainedStack);
+    if(ok)s_periodicCaller.store((uintptr_t)__builtin_return_address(0));
+    return ok;
+}
+bool PeriodicWork::retainedStackReserve() {
+    if (hasMemoryReserve()) return true;
+    // Like uploadMemoryReserve(): a running net_poll already owns its stack
+    // (the shared static network slot) and its TLS buffers are in PSRAM.
+    // Fragmentation can leave the largest internal block just under 12 KiB
+    // indefinitely (10,228 B with 28 KiB free), which stopped heartbeats,
+    // account and automation polls. Keep the generic total and the same
+    // block floor uploads use, which device TLS has been proven at.
+    const auto memory = core::memory::snapshot();
+    return memory.dramFree >= 24u * 1024u && memory.dramLargest >= kReclaimedStackBlock;
+}
+bool PeriodicWork::hasReserve() const {
+    switch (reserve_) {
+    case Reserve::RetainedStack: return retainedStackReserve();
+    case Reserve::Upload: return uploadMemoryReserve();
+    case Reserve::Generic: break;
+    }
+    return hasMemoryReserve();
+}
+bool PeriodicWork::tryEnterImpl(bool installWorker, bool network, Reserve reserve) {
     if(!installWorker && installWaiting.load())return false;
     if (entered_) return true;
-    const auto reserved = [network,retainedUpload] { return !network || (retainedUpload ? uploadMemoryReserve() : hasMemoryReserve()); };
+    reserve_ = reserve;
+    const auto reserved = [this,network] { return !network || hasReserve(); };
     if (audioPriorityActive() || !reserved() || pauseOwner.load()) return false;
     bool idle = false;
     entered_ = periodicOwned.compare_exchange_strong(idle, true);
@@ -75,16 +124,27 @@ bool PeriodicWork::tryEnterImpl(bool installWorker, bool network, bool retainedU
     if (entered_ && (audioPriorityActive() || !reserved() || pauseOwner.load())) {
         release();return false;
     }
+    // Contention means "someone failed to enter since this owner entered".
+    // A waiter that gets in has been served; a stale flag would make it yield
+    // at its first boundary (net_poll never reached its heartbeat).
     if (!entered_) periodicContended.store(true);
+    else periodicContended.store(false);
     return entered_;
 }
+bool PeriodicWork::waiterPending() { return periodicContended.load(); }
 bool PeriodicWork::shouldYield() { return installWaiting.load() || periodicContended.load() || !hasMemoryReserve(); }
+bool PeriodicWork::shouldYieldRetainedStack() { return installWaiting.load() || periodicContended.load() || !retainedStackReserve(); }
+bool PeriodicWork::takeContention() { return periodicContended.exchange(false); }
 bool PeriodicWork::yieldIfNeeded() {
     if (!entered_) return false;
     const bool contended = periodicContended.exchange(false);
-    if (!installWaiting.load() && !contended && hasMemoryReserve()) return false;
+    if (!installWaiting.load() && !contended && hasReserve()) return false;
     release();
     return true;
+}
+AdmissionState admissionState() {
+    return {periodicOwned.load(),pauseOwner.load(),audioPriorityActive(),installWaiting.load(),
+            PeriodicWork::hasMemoryReserve(),(unsigned)s_peripheralHolders};
 }
 void PeriodicWork::release() {
     if (entered_) { entered_ = false; periodicOwned.store(false); }
@@ -199,30 +259,45 @@ const char* resultName(RadioPause::Result result) {
 }
 
 
-bool acquireUploadNetwork(uint32_t timeoutMs) {
+UploadQueue::NetworkAdmission acquireUploadNetwork(uint32_t timeoutMs) {
+  using Admission = UploadQueue::NetworkAdmission;
   struct Guard { Guard(){uploadAcquiring.store(true);} ~Guard(){uploadAcquiring.store(false);} } guard;
-  if(audioPriorityActive() || installWaiting.load()) return false;
-  if (services::agent_coordination::isSessionActive()) return false;
+  if(audioPriorityActive() || installWaiting.load()) return Admission::Busy;
+  if (services::agent_coordination::isSessionActive()) return Admission::Busy;
+  // A camera/radio pause waits for this svc iteration to end. Each step below
+  // may block for timeoutMs, so give way between steps instead of holding the
+  // iteration for their sum (a phone visit gave up waiting).
+  const auto pauseWaiting=[]{ return (serviceState.load() & kPaused) != 0; };
+  if (pauseWaiting()) return Admission::Busy;
   // Preserve onboarding's bounded registration window under memory pressure.
   // Otherwise reclaim the idle Agent/poller/widget resources before checking
   // TLS headroom: their stacks can be the blocks needed by the upload worker.
   // Upload admission below still enforces its exclusive memory reserve.
   if (!PeriodicWork::hasMemoryReserve() &&
-      services::net_poll::onboardingRegistrationPriority()) return false;
-  if (!uploadAgentPause.acquire(timeoutMs)) return false;
+      services::net_poll::onboardingRegistrationPriority()) return Admission::Busy;
+  if (!uploadReserveReachable()) {
+    const auto memory = core::memory::snapshot();
+    Serial.printf("[queue] Upload reserve unreachable: dramFree=%u dramLargest=%u reclaimable=%u\n",
+                  (unsigned)memory.dramFree, (unsigned)memory.dramLargest,
+                  (unsigned)widgets::sync::reclaimablePollingStackBytes());
+    return Admission::LowMemory;
+  }
+  if (!uploadAgentPause.acquire(timeoutMs)) return Admission::Busy;
+  if (pauseWaiting()) { uploadAgentPause.release(); return Admission::Busy; }
 
-  if (!services::net_poll::stop(timeoutMs)) {
+  if (!services::net_poll::stop(timeoutMs) || pauseWaiting()) {
     services::net_poll::requestStart();
     uploadAgentPause.release();
-    return false;
+    return Admission::Busy;
   }
-  if (!widgets::sync::suspendPolling(timeoutMs)) {
+  if (!widgets::sync::suspendPolling(timeoutMs) || pauseWaiting()) {
+    widgets::sync::resumePolling();
     services::net_poll::requestStart();
     uploadAgentPause.release();
-    return false;
+    return Admission::Busy;
   }
 
-  if(audioPriorityActive()){uploadAgentPause.release();return false;}
+  if(audioPriorityActive()){uploadAgentPause.release();return Admission::Busy;}
   // Pausing widget_poll releases HTTP but retains its 10 KiB internal stack.
   // Camera/Wi-Fi churn can leave the unchanged 24/12 KiB reserve unattainable.
   // Retire that idle owner before evaluating the upload-specific reserve.
@@ -233,26 +308,28 @@ bool acquireUploadNetwork(uint32_t timeoutMs) {
     Serial.printf("[queue] Widget stack handoff: retired=%u free=%u->%u largest=%u->%u\n",
                   (unsigned)reclaimed,(unsigned)before.dramFree,(unsigned)after.dramFree,
                   (unsigned)before.dramLargest,(unsigned)after.dramLargest);
-    if(!reclaimed) {
-      widgets::sync::resumePolling();services::net_poll::requestStart();uploadAgentPause.release();return false;
+    if(!reclaimed || pauseWaiting()) {
+      widgets::sync::resumePolling();services::net_poll::requestStart();uploadAgentPause.release();return Admission::Busy;
     }
   }
   // Settings OTA notices use the same nonblocking HTTP admission before their
   // worker stack is allocated. Stopping periodic workers alone does not exclude
   // an already admitted notice.
-  if (!uploadNetworkWork.tryEnterImpl(false,true,true)) {
+  if (!uploadNetworkWork.tryEnterImpl(false,true,PeriodicWork::Reserve::Upload)) {
     const auto memory = core::memory::snapshot();
     Serial.printf("[queue] Admission deferred: dramFree=%u dramLargest=%u reserve=%u owned=%u paused=%u audio=%u install=%u\n",
                   (unsigned)memory.dramFree, (unsigned)memory.dramLargest,
                   (unsigned)uploadMemoryReserve(), (unsigned)periodicOwned.load(),
                   (unsigned)pauseOwner.load(), (unsigned)audioPriorityActive(), (unsigned)installWaiting.load());
+    const bool memoryShort = !uploadMemoryReserve();
     widgets::sync::resumePolling();
     services::net_poll::requestStart();
     uploadAgentPause.release();
-    return false;
+    return memoryShort ? Admission::LowMemory : Admission::Busy;
   }
+  s_periodicCaller.store(1); // upload worker
   Serial.println("[queue] Exclusive network slot acquired");
-  return true;
+  return Admission::Acquired;
 }
 
 void releaseUploadNetwork() {
@@ -379,7 +456,8 @@ bool peripheralIoReady() {
   if (!s_peripheralHolders) return false;
   if (!s_peripheralPending) return true;
   if (hal::audio::retirementPending()) return false;
-  if (s_peripheralPause.pollAcquire()!=ServicePause::Result::Acquired) return false;
+  s_lastPeripheralPause=(uint8_t)s_peripheralPause.pollAcquire();
+  if (s_lastPeripheralPause!=(uint8_t)ServicePause::Result::Acquired) return false;
   // Keep cancellation asserted across UI ticks instead of timing out and
   // restarting the same transfer while the user is waiting for a preview.
   requestAudioPause();
@@ -390,6 +468,24 @@ bool peripheralIoReady() {
       periodicOwned.load()) return false;
   s_peripheralPending=false;
   return true;
+}
+
+void printPeriodicBlockers() {
+  const auto memory=core::memory::snapshot();
+  Serial.printf("[bg-net] periodic caller=0x%08x owned=%u contended=%u install=%u audio=%u pause_owner=%u svc=0x%x generic=%u retained=%u free=%u largest=%u\n",
+    (unsigned)s_periodicCaller.load(),(unsigned)periodicOwned.load(),(unsigned)periodicContended.load(),(unsigned)installWaiting.load(),
+    (unsigned)audioPriorityActive(),(unsigned)pauseOwner.load(),(unsigned)serviceState.load(),
+    (unsigned)PeriodicWork::hasMemoryReserve(),(unsigned)PeriodicWork::retainedStackReserve(),
+    (unsigned)memory.dramFree,(unsigned)memory.dramLargest);
+}
+
+void printPeripheralBlockers() {
+  auto* queue=uploads::readyQueue();
+  auto* q2=uploads::readyQueue();(void)q2;
+  Serial.printf("[bg-net] blockers pause=%u svc=0x%x holders=%u pending=%u audio=%u upload_acq=%u upload_worker=%u net_poll=%u widgets=%u periodic=%u\n",
+    (unsigned)s_lastPeripheralPause,(unsigned)serviceState.load(),(unsigned)s_peripheralHolders,(unsigned)s_peripheralPending,(unsigned)hal::audio::retirementPending(),
+    (unsigned)uploadAcquiring.load(),(unsigned)(queue&&queue->workerRunning()),(unsigned)services::net_poll::running(),
+    (unsigned)!widgets::sync::pollingPaused(),(unsigned)periodicOwned.load());
 }
 
 void resumeAfterPeripheralIo() {

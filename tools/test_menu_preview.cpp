@@ -1,23 +1,21 @@
 #include "ui/menu_motion.h"
 #include <cassert>
-#include <cmath>
 #include <cstdio>
+// The menu highlight and list scroll snap: every sample, including the one
+// taken in the same millisecond as move(), is already the target pose.
+static void expect(const ui::menu_list::Pose& p,float top,float scroll){
+ assert(p.top==top&&p.bottom==top+ui::menu_list::rowHeight&&p.scroll==scroll);
+}
 int main(){
  using namespace ui::menu_list;
- static_assert(duration==220,"Firmware transition duration");
- Motion defaults;defaults.reset(0,0,0);defaults.move(1,0,0);
- assert(defaults.sample(219).top<72&&defaults.sample(220).top==72);
- for(unsigned speed:{100u,200u,220u,300u,360u,1000u}){
-  Motion baseline,test;baseline.durationMs=360;test.durationMs=speed;
-  baseline.reset(3,0,0);test.reset(3,0,0);
-  baseline.move(4,1,0);test.move(4,1,0);
-  for(unsigned quarter=0;quarter<=4;++quarter){
-   auto a=baseline.sample(quarter*360/4),b=test.sample(quarter*speed/4);
-   assert(std::abs(a.top-b.top)<0.001f&&std::abs(a.bottom-b.bottom)<0.001f&&std::abs(a.scroll-b.scroll)<0.001f);
-  }
-  auto before=test.sample(speed/2);test.move(2,0,speed/2);auto after=test.sample(speed/2);
-  assert(before.top==after.top&&before.bottom==after.bottom&&before.scroll==after.scroll);
-  auto end=test.sample(speed+speed/2);assert(end.top==128&&end.bottom==178&&end.scroll==0);
- }
- puts("PASS duration scaling preserves stretch, scrolling and interrupted-motion continuity");
+ static_assert(duration==0,"Menu highlight snaps; no transition");
+ Motion m;m.reset(0,0,0);expect(m.sample(0),16,0);
+ m.move(1,0,5);expect(m.sample(5),72,0);expect(m.sample(6),72,0);           // down one row
+ m.move(4,1,9);expect(m.sample(9),240,56);                                  // down, list scrolls one row
+ m.move(5,2,10);expect(m.sample(10),296,112);                               // next step 1 ms later
+ m.move(2,2,11);expect(m.sample(11),128,112);                               // up, no scroll
+ m.move(1,1,12);expect(m.sample(12),72,56);                                 // up, list scrolls back
+ m.move(1,1,4000000000u);expect(m.sample(4000000000u),72,56);               // late timestamps
+ assert(m.durationMs==0);                                                   // State::draw stops "moving" on the same frame
+ puts("PASS menu highlight and list scroll snap in one frame");
 }

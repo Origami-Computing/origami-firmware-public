@@ -164,6 +164,30 @@ int main(){
  assert(save("VID_1.avi",admitted())==Save::Saved);
  assert(save("VID_1.avi",active())==Save::Saved);
  assert(load("VID_1.avi",out)==Load::Ready&&!strcmp(out.location,active().location));
+ // Explicit restart replaces the newest slot, never erases both or mutates media.
+ const auto beforeRestart=files;
+ core::secrets::BackendConfig newBackend{};strcpy(newBackend.url,"https://new.invalid");strcpy(newBackend.apiKey,"new-account");
+ assert(restart("VID_1.avi","different.avi",newBackend)==Save::Conflict);
+ assert(restart("VID_1.avi","VID_fixture.avi",newBackend)==Save::Saved);
+ assert(load("VID_1.avi",out)==Load::Ready&&!out.media.bytes&&!out.media.sha256[0]&&!out.session[0]&&!out.location[0]&&!out.endpoint[0]&&!out.generation);
+ assert(binding(newBackend,bound)&&!strcmp(out.backendBinding,bound));
+ size_t restartBytes=0;for(const auto& entry:files)restartBytes=std::max(restartBytes,entry.second.size());
+ for(size_t cut=0;cut<restartBytes;++cut){
+  files=beforeRestart;shortWrite=cut;const auto result=restart("VID_1.avi","VID_fixture.avi",newBackend);shortWrite=SIZE_MAX;
+  assert(load("VID_1.avi",out)==Load::Ready);
+  if(result!=Save::Saved)assert(!strcmp(out.session,active().session)&&!strcmp(out.location,active().location));
+ }
+ files=beforeRestart;failReadback=true;assert(restart("VID_1.avi","VID_fixture.avi",newBackend)==Save::Unavailable);
+ failReadback=failOpen=false;assert(load("VID_1.avi",out)==Load::Ready&&!out.session[0]);
+ files=beforeRestart;
+ // Verified same-account renewal retains session, generation and offset URL.
+ const auto beforeRenewal=files;
+ assert(reauthorize("VID_1.avi",newBackend)==Save::Saved);
+ assert(load("VID_1.avi",out)==Load::Ready&&!strcmp(out.session,active().session)&&!strcmp(out.location,active().location)&&out.media.bytes==active().media.bytes);
+ assert(!strcmp(out.backendBinding,bound));
+ files=beforeRenewal;failWrite=true;assert(reauthorize("VID_1.avi",newBackend)==Save::Unavailable);failWrite=false;
+ assert(load("VID_1.avi",out)==Load::Ready&&!strcmp(out.backendBinding,active().backendBinding));
+ files=beforeRenewal;
  // Never silently bind old media to another backend, file, session or generation.
  auto changed=active();changed.backendBinding[0]='c';assert(save("VID_1.avi",changed)==Save::Conflict);
  changed=active();changed.media.sha256[0]='c';assert(save("VID_1.avi",changed)==Save::Conflict);

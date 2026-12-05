@@ -1,5 +1,6 @@
 #include "services/net_poll.h"
 #include "services/account_info.h"
+#include "services/video_upload_accounts.h"
 #include "services/agent_coordination.h"
 #include "net_poll_lifecycle.h"
 #include "registration_retry.h"
@@ -297,7 +298,7 @@ void drainTelemetry() {
   bool usageAccepted[TELEMETRY_BATCH_MAX] = {};
   int sent = 0;
   int i = 0;
-  while (i < n && !stopRequested() && !background_network::PeriodicWork::shouldYield()) {
+  while (i < n && !stopRequested() && !background_network::PeriodicWork::shouldYieldRetainedStack()) {
     core::watchdog::feed();  // each POST can block seconds; keep the WDT happy between them
     if (batch[i].kind == KIND_LOG || batch[i].kind == KIND_VERBOSE) {
       int j = i;
@@ -396,10 +397,10 @@ void lifecycle::run(void*) {
         // setup keeps BLE beside Wi-Fi, which never meets the general reserve,
         // so an unregistered device with an account key may register without
         // it. Only registration runs under that relaxed admission.
-        const bool registrationOnly = !background_network::PeriodicWork::hasMemoryReserve() &&
+        const bool registrationOnly = !background_network::PeriodicWork::retainedStackReserve() &&
             (onboardingRequestPending() ||
              (!core::secrets::hasDeviceToken() && core::secrets::backendConfig().apiKey[0]));
-        if (!periodic.tryEnter(false, !registrationOnly)) {
+        if (!(registrationOnly ? periodic.tryEnter(false, false) : periodic.tryEnterRetainedStack())) {
           phase("periodic_wait");
           ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
           continue; // No transport acquired; normal stop check and watchdog feed next tick.
@@ -420,6 +421,14 @@ void lifecycle::run(void*) {
         const bool registered = ensureRegistered();
         publishRegistrationPriority(s_registrationRetry.priority(millis()));
         core::watchdog::feed();
+        // Uploads and media discovery wait for the account identity. Ask for it
+        // before optional work, even when registration failed: /api/profile needs
+        // only X-Api-Key. poll() spaces retries (5 s doubling to 60 s) and logs skips.
+        if (!registrationOnly && !services::video_upload_accounts::identityKnown()) {
+          phase("account_identity");
+          services::account_info::poll();
+          core::watchdog::feed();
+        }
         if (!registered && s_registrationRetry.priority(millis())) {
           periodic.release();
           phase("registration_retry_wait");
@@ -516,6 +525,9 @@ void printStatus(Print& out) {
   portEXIT_CRITICAL(&s_healthMux);
   out.printf("[net-status] phase=%s age_ms=%lu running=%u stop=%u\n",current,
              (unsigned long)(millis()-since),running(),stopRequested());
+  const auto slot=background_network::admissionState();
+  out.printf("[net-status] admission owned=%u paused=%u audio=%u install=%u reserve=%u peripheral=%u\n",
+             slot.owned,slot.paused,slot.audio,slot.install,slot.reserve,slot.peripheralHolders);
 }
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT

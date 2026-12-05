@@ -87,6 +87,9 @@ void NavHandler::init(App* root) {
 void NavHandler::push(App* app) {
     if (shuttingDown_) return;
     if (!app || depth_ >= kMaxDepth) return;
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    Serial.printf("[nav] push %s over %s\n", app->name ? app->name : "?", top() && top()->name ? top()->name : "-");
+#endif
     services::vibration::navigationFeedback(services::vibration::Cue::Select);
     usageEnd(top(),"app.cover");
     if (top() && top()->onCover) top()->onCover();

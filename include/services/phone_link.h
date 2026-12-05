@@ -70,6 +70,9 @@ uint32_t visitLeapAt();
 // take once the UI is at its root. UI task.
 Visit pendingBootVisit();
 Visit takeBootVisit();
+// True from a visit restart until that visit closes (boot keeps internal RAM
+// for Wi-Fi beside BLE). Any task.
+bool bootedForVisit();
 // UI task, once at boot: true if Kami restarted so BLE could start first during
 // phone setup (after a voice turn fragmented RAM). Setup resumes on the phone.
 bool takeSetupRestart();

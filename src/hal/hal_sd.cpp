@@ -207,6 +207,25 @@ bool exists(const char* path) {
   return ok;
 }
 
+PathState pathState(const char* path, size_t* bytes) {
+  if (!s_mounted || !path || path[0] != '/') return PathState::Error;
+  char fullPath[sizeof(kMountPath) + 272];
+  if (snprintf(fullPath, sizeof(fullPath), "%s%s", kMountPath, path) >= int(sizeof(fullPath))) return PathState::Error;
+  if (!hal::bus::lockSpi()) return PathState::Error;
+  struct stat info;
+  errno = 0;
+  const int rc = ::stat(fullPath, &info);
+  const int error = errno;
+  hal::bus::unlockSpi();
+  if (rc == 0) {
+    if (!S_ISREG(info.st_mode)) return PathState::Error;
+    if (bytes) *bytes = size_t(info.st_size);
+    return PathState::Present;
+  }
+  // FatFs maps "no file" and "no path" to ENOENT; card and bus faults to EIO etc.
+  return error == ENOENT || error == ENOTDIR ? PathState::Absent : PathState::Error;
+}
+
 bool writeFileParts(const char* path, const FilePart* parts, size_t count) {
   if (!s_mounted || !path || !parts || !count) return false;
   // Validate the entire request before creating/truncating a destination.

@@ -44,6 +44,7 @@
 #include "ui/direct_bands.h"
 #include "apps/voice_recorder_app.h"
 #include "services/uploads.h"
+#include "services/gallery_receipt.h"
 
 #include <Arduino.h>
 #include "app.h"
@@ -122,6 +123,8 @@ static bool enqueueCurrentRecording() {
     return false;
   }
 
+  if (!services::gallery_receipt::recordOwnerAtCapture(s_currentRecordingPath))
+    Serial.printf("[recorder] owner not recorded for %s\n", s_currentRecordingPath);
   const bool queued = services::uploads::queue().enqueue(
       "audio", s_currentRecordingPath, "audio/wav", false);
   Serial.printf("[recorder] %s audio upload: %s\n",

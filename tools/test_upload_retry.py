@@ -13,7 +13,7 @@ def block(text, marker):
     while depth: depth+=(text[b]=='{')-(text[b]=='}'); b+=1
     return text[a:b]
 methods='\n'.join(block(source, marker) for marker in [
-    'static void clearRetryState(', 'bool UploadQueue::processOnePending(',
+    'static bool isGalleryMedia(', 'static void clearRetryState(', 'void UploadQueue::retryAccountWaits(', 'bool UploadQueue::processOnePending(',
     'int UploadQueue::findRunnableIndexUnlocked(', 'int UploadQueue::forcedIndexUnlocked(',
     'bool UploadQueue::applyResetAfterFlightUnlocked(', 'bool UploadQueue::isRetryable(',
     'void UploadQueue::removeItemAtUnlocked(', 'void UploadQueue::rotateItemToBackUnlocked(',
@@ -33,6 +33,9 @@ uint32_t now=100;uint32_t millis(){return now;}
 struct MutexGuard {bool taken=true;MutexGuard(int){}};
 struct {template<class... T>void printf(const char*,T...){}}Serial;
 struct {std::vector<std::string> deleted;void remove(const char* p){deleted.emplace_back(p);}}SD;
+bool linked=true;
+namespace core {namespace secrets {struct BackendConfig {char url[16]="https://x";char apiKey[16]="key";};
+BackendConfig backendConfig(){BackendConfig c;if(!linked)c.apiKey[0]=0;return c;}}}
 '''+block(header,'struct QueueItem {')+';\n'+r'''
 class UploadQueue {public:
 '''+block(header,'    enum class UploadResultKind')+';\n'+block(header,'    struct UploadResult {')+';\n'+r'''
@@ -49,6 +52,7 @@ class UploadQueue {public:
  UploadResult uploadWithGalleryReceipt(QueueItem& item){++requests;assert(!strcmp(m_inFlightId,item.id));if(duringUpload)duringUpload();assert(!strcmp(m_inFlightId,item.id));strcpy(item.lastError,"injected");return result;}
  bool saveManifestUnlocked(){++saves;return true;}
  uint32_t jitteredDelayMs(uint32_t n){return n;}
+ void retryAccountWaits();void notifyWorker(){}
  bool processOnePending();int findRunnableIndexUnlocked(uint32_t)const;int forcedIndexUnlocked()const;
  bool applyResetAfterFlightUnlocked(QueueItem&,bool);bool isRetryable(int);
  void removeItemAtUnlocked(int);void rotateItemToBackUnlocked(int);void deleteFileIfOwnedUnlocked(const QueueItem&);
@@ -56,9 +60,34 @@ class UploadQueue {public:
 };
 '''+methods+r'''
 int main(){
+ // Low-memory admission back-off: 2, 4, 8, 16, 32 s, then a 60 s cap.
+ {using namespace upload_queue_policy;
+  const uint32_t expected[]={2000,4000,8000,16000,32000,60000,60000};
+  for(uint8_t i=0;i<7;++i)assert(lowMemoryAdmissionDelayMs(i)==expected[i]);
+  assert(lowMemoryAdmissionDelayMs(255)==60000);}
+ // Signed out: no attempt starts and the item is left exactly as it was (no
+ // request, attempt, error or status change); it runs once an account is linked.
+ {UploadQueue q;q.add("photo");linked=false;
+  for(int i=0;i<3;++i)assert(!q.processOnePending());
+  assert(q.requests==0&&q.m_count==1&&q.m_items[0].status==QSTATUS_PENDING&&q.m_items[0].attempts==0&&
+         !q.m_items[0].lastError[0]&&!q.m_inFlightId[0]&&q.saves==0);
+  linked=true;q.result={UploadQueue::UploadResultKind::HttpResponse,200,true,0};
+  assert(q.processOnePending()&&q.requests==1&&q.m_count==0);}
+ // Withdrawn (another account's media): leaves the queue, keeps the original,
+ // counts as neither a delivery nor an attempt; the next item still runs.
+ {UploadQueue q;q.add("/photos/A.jpg",true);q.add("/photos/B.jpg");
+  q.result={UploadQueue::UploadResultKind::Withdrawn,0,false,0};
+  assert(q.processOnePending()&&q.m_count==1&&!strcmp(q.m_items[0].id,"/photos/B.jpg"));
+  assert(SD.deleted.empty()&&q.m_confirmedCount==0&&q.m_confirmedPhotos==0);
+  q.result={UploadQueue::UploadResultKind::HttpResponse,200,true,0};
+  assert(q.processOnePending()&&q.m_count==0&&q.m_confirmedCount==1&&q.m_confirmedPhotos==1);}
  {UploadQueue q;q.add("video",true);strcpy(q.m_items[0].type,"video");q.deleteFileIfOwnedUnlocked(q.m_items[0]);assert(SD.deleted.empty());}
  {UploadQueue q;q.add("video");q.duringUpload=[&]{q.removeItemAtUnlocked(0);assert(!strcmp(q.m_inFlightId,"video"));};assert(q.processOnePending()&&!q.m_inFlightId[0]);}
 using Kind=UploadQueue::UploadResultKind;
+ {UploadQueue q;q.add("held");q.add("bad");strcpy(q.m_items[0].type,"video");strcpy(q.m_items[1].type,"video");
+ q.m_items[0].status=q.m_items[1].status=QSTATUS_FAILED;strcpy(q.m_items[0].lastError,"Video kept for previous account");strcpy(q.m_items[1].lastError,"HTTP 413");
+ q.retryAccountWaits();assert(q.m_items[0].status==QSTATUS_PENDING&&!q.m_items[0].lastError[0]);assert(q.m_items[1].status==QSTATUS_FAILED);}
+
  // A rejected video remains inspectable without running again or blocking the
  // next item. Explicit retry uses the existing force/reset pending transition.
  {UploadQueue q;q.add("video");strcpy(q.m_items[0].type,"video");q.add("photo");

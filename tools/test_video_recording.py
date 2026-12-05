@@ -33,16 +33,27 @@ bool replaceFile(const char*,const char*);bool removeFile(const char*);
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
+#include <thread>
 namespace services { namespace uploads {
+inline unsigned reserveDelayMs=0;  // slow name reservation (manifest save on a busy card)
 struct Queue {
  uint32_t generatePath(const char* prefix,const char* ext,char* path,size_t size) {
   static uint32_t next=1;
+  std::this_thread::sleep_for(std::chrono::milliseconds(reserveDelayMs));
   std::snprintf(path,size,"/upload_queue/%s_%05u%s",prefix,next,ext);
   return next++;
  }
 };
 inline Queue* readyQueue(){static Queue queue;return &queue;}
 inline bool ensureInit(){return true;}
+}}
+''')
+    # Owner-at-capture is covered by test_gallery_receipt.py; here it only has to succeed.
+    write('services/gallery_receipt.h',r'''#pragma once
+namespace services { namespace gallery_receipt {
+inline int ownerRecords=0;
+inline bool recordOwnerAtCapture(const char*){++ownerRecords;return true;}
 }}
 ''')
     write('services/agent_coordination.h',r'''#pragma once

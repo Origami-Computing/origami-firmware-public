@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse,subprocess,tempfile
 parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--account-policy',action='store_true')
 parser.add_argument('--concurrency',action='store_true')
 parser.add_argument('--negative-control',action='store_true')
 parser.add_argument('--response-race',action='store_true')
@@ -278,6 +279,50 @@ int main(){using namespace core::secrets;init();assert(setDevMode(true));
   assert(!current.token[0]&&!store.count("dev_token"));
  }
  puts("PASS both persistence overlap orders: response before setter and setter before response");
+}
+''')
+    if args.account_policy:
+        write('main.cpp',r'''#include "core/secrets.h"
+#include "Preferences.h"
+#include <cassert>
+#include <cstring>
+#include <thread>
+Log Serial;std::map<std::string,std::string> store;std::string failKey;
+int main(){using namespace core::secrets;init();
+ assert(addWifiNetwork("retained-network","fixture-password"));
+ assert(setApiKey("account-A") && setDeviceToken("token-A"));
+ const auto original=backendRequest();bool accepted=true;
+ assert(linkAccountIfUnlinked("account-B","token-B",&accepted)&&!accepted);
+ auto current=backendRequest();assert(current.revision==original.revision);
+ assert(!strcmp(current.backend.apiKey,"account-A")&&!strcmp(current.token,"token-A"));
+ assert(linkAccountIfUnlinked("account-A","replacement-token",&accepted)&&accepted);
+ assert(!strcmp(backendRequest().token,"token-A"));
+ failKey="dev_token";assert(!signOut());assert(!strcmp(backendConfig().apiKey,"account-A"));
+ failKey="api_key";assert(!signOut());assert(!strcmp(backendConfig().apiKey,"account-A"));
+ failKey.clear();assert(signOut());assert(!hasDeviceToken()&&!backendConfig().apiKey[0]);
+ assert(!setDeviceTokenFor(original,"late-token"));
+ assert(wifiNetworkCount()==1&&!strcmp(wifiSSID(),"retained-network"));
+ init();assert(!backendConfig().apiKey[0]&&!hasDeviceToken()); // no macro fallback
+ assert(linkAccountIfUnlinked("account-B","token-B",&accepted)&&accepted);
+ assert(!strcmp(backendConfig().apiKey,"account-B")&&!strcmp(backendRequest().token,"token-B"));
+ init();assert(!strcmp(backendConfig().apiKey,"account-B"));
+ assert(signOut());assert(setDeviceToken("token-only"));
+ assert(linkAccountIfUnlinked("account-C",nullptr,&accepted)&&!accepted);
+ assert(!strcmp(backendRequest().token,"token-only"));assert(signOut());
+ assert(!linkAccountIfUnlinked(nullptr)&&!linkAccountIfUnlinked(""));
+ failKey="dev_token";store["dev_token"]="old";
+ assert(!linkAccountIfUnlinked("account-A","token-A"));failKey.clear();store.erase("dev_token");
+ assert(linkAccountIfUnlinked("account-A"));
+ failKey="dev_token";assert(!linkAccountIfUnlinked("account-A","token-A"));failKey.clear();
+ assert(linkAccountIfUnlinked("account-A","token-A"));assert(!strcmp(backendRequest().token,"token-A"));
+ for(int i=0;i<100;++i){
+  assert(signOut());
+  std::thread a([]{assert(linkAccountIfUnlinked("account-A","token-A"));});
+  std::thread b([]{assert(linkAccountIfUnlinked("account-B","token-B"));});a.join();b.join();
+  auto r=backendRequest();assert((!strcmp(r.backend.apiKey,"account-A")&&!strcmp(r.token,"token-A")) ||
+   (!strcmp(r.backend.apiKey,"account-B")&&!strcmp(r.token,"token-B")));
+ }
+ puts("PASS account preservation, sign-out/reboot, failures, stale responses and 100 concurrent claims");
 }
 ''')
     secrets_source=ROOT/'src/core/secrets.cpp'

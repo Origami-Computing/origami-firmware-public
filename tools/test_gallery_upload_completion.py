@@ -1,4 +1,6 @@
-"""Fault the real gallery completion boundary: no success without durable identity."""
+"""Fault the real gallery completion boundary: the worker re-reads the media
+receipt right before sending (docs/architecture/media-sync-ownership.md) and
+never reports success without a durable receipt."""
 from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
@@ -12,41 +14,88 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 size_t strlcpy(char* d,const char* s,size_t n){snprintf(d,n,"%s",s);return strlen(s);}
-bool identity=true,metadata=true,persist=true,changeAccount=false,retire=true;uint32_t revision=1;
-size_t fileBytes=123;unsigned requests=0,receipts=0;int response=200;
-struct QueueItem {char type[8]="image",filePath[64]="/photos/test.jpg",lastError[96]{};bool deleteAfterUpload=false;};
+bool metadata=true,persist=true,changeAccount=false,retire=true,claimOk=true;uint32_t revision=1;
+size_t fileBytes=123;unsigned requests=0,receipts=0,forgets=0,claims=0;int response=200;
+struct QueueItem {char id[32]="IMG_00001.jpg",type[8]="image",filePath[64]="/photos/test.jpg",lastError[96]{};bool deleteAfterUpload=false;};
 class UploadQueue {public:
- enum class UploadResultKind{HttpResponse,GlobalDeferral};
+ enum class UploadResultKind{HttpResponse,GlobalDeferral,Withdrawn};
  struct UploadResult{UploadResultKind kind;int httpCode;bool requestStarted;uint32_t delay;};
  UploadResult uploadWithGalleryReceipt(QueueItem&);
  UploadResult doUpload(QueueItem&){++requests;if(changeAccount)++revision;return {UploadResultKind::HttpResponse,response,true,0};}
  UploadResult doVideoUpload(QueueItem& i){return doUpload(i);}
 };
-namespace core {namespace secrets {struct Request{uint32_t revision;};Request backendRequest(){return {::revision};}int backendConfig(){return 1;}}}
+namespace core {namespace secrets {struct Request{uint32_t revision;};Request backendRequest(){return {::revision};}}}
 namespace hal {namespace sd {bool fileInfo(const char*,size_t& bytes,uint32_t& modified){bytes=fileBytes;modified=42;return metadata;}}}
 namespace services {
-namespace media_upload_index {bool forget(const char*){return retire;}}
+namespace media_upload_index {bool forget(const char*){++forgets;return retire;}}
 namespace media_upload {struct Progress{void set(int,int){}};Progress& current(){static Progress p;return p;}}
-namespace video_upload {bool binding(int,char (&s)[65]){strcpy(s,"account");return identity;}}
-namespace gallery_receipt {bool remember(const char*,const char* account,size_t bytes,uint32_t modified){++receipts;assert(!strcmp(account,"account")&&bytes==123&&modified==42);return persist;}}
-}
+namespace video_upload {struct Resume{char backendBinding[65]{};};enum class Load{Ready,Missing};bool haveResume=false;
+ Load load(const char*,Resume& r){if(!haveResume)return Load::Missing;strcpy(r.backendBinding,"old");return Load::Ready;}}
+namespace gallery_receipt {
+enum class Ownership{Unavailable,SentHere,Unowned,Mine,Declined,Foreign};
+Ownership owner=Ownership::Mine;
+bool tracked(const char* p){return !strncmp(p,"/photos/",8)||!strncmp(p,"/videos/",8)||!strncmp(p,"/recordings/",12);}
+Ownership classify(const char*,bool upgrade){assert(upgrade);return owner;}
+bool claim(const char*){assert(!"the worker never overrides an owner");return false;}
+bool claimUnowned(const char*){++claims;return claimOk;}
+Ownership legacy=Ownership::Foreign;int legacies=0;
+Ownership adoptLegacyRequest(const char*,const char* b){++legacies;assert(!strcmp(b,"old"));return legacy;}
+bool remember(const char*,uint32_t bytes,uint32_t modified){++receipts;assert(bytes==123&&modified==42);return persist;}
+}}
+struct Log {template<class...T>void printf(const char*,T...){}} Serial;
+static bool receiptBacked(const char* path){return services::gallery_receipt::tracked(path);}
 ''' + body + r'''
 int main(){
+ using Own=services::gallery_receipt::Ownership;using Kind=UploadQueue::UploadResultKind;
+ auto& owner=services::gallery_receipt::owner;
  UploadQueue queue;QueueItem item;
- auto deferred=[&](){auto r=queue.uploadWithGalleryReceipt(item);assert(r.kind==UploadQueue::UploadResultKind::GlobalDeferral&&!r.requestStarted&&r.delay==5000);};
+ auto deferred=[&](){auto r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::GlobalDeferral&&!r.requestStarted&&r.delay==5000);};
+ // Unidentifiable original or no account: defer, never send.
  metadata=false;deferred();assert(!requests&&!receipts);metadata=true;
- identity=false;deferred();assert(!requests&&!receipts);identity=true;
  fileBytes=0;deferred();assert(!requests&&!receipts);fileBytes=123;
+ owner=Own::Unavailable;deferred();assert(!requests);owner=Own::Mine;
+ // Receipt write failure or account change during the request: no success.
  persist=false;deferred();assert(requests==1&&receipts==1);persist=true;
  changeAccount=true;deferred();assert(requests==2&&receipts==1);changeAccount=false;
- auto r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==200&&r.kind==UploadQueue::UploadResultKind::HttpResponse&&receipts==2);
- response=503;r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==503&&receipts==2);
- response=200;strcpy(item.type,"video");r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==200&&receipts==3);
- item.deleteAfterUpload=true;metadata=false;r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==200&&receipts==3);
- retire=false;deferred(); // Server success cannot hide a failed index retirement.
+ auto r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==200&&r.kind==Kind::HttpResponse&&receipts==2);
+ response=503;r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==503&&receipts==2);response=200;
+ retire=false;deferred();retire=true; // Server success cannot hide a failed index retirement.
+ unsigned before=requests,f=forgets;
+ // Already delivered to this account: retired without a request; the index forgets it.
+ owner=Own::SentHere;r=queue.uploadWithGalleryReceipt(item);
+ assert(r.kind==Kind::HttpResponse&&r.httpCode==200&&!r.requestStarted&&requests==before&&forgets==f+1);
+ retire=false;deferred();assert(requests==before);retire=true;
+ // Another account's media (not adopted) and declined media: withdrawn, never sent.
+ for(Own o:{Own::Foreign,Own::Declined}){owner=o;f=forgets;r=queue.uploadWithGalleryReceipt(item);
+   assert(r.kind==Kind::Withdrawn&&!r.requestStarted&&requests==before&&forgets==f+1&&!strcmp(item.lastError,"Owned by another account"));
+   retire=false;deferred();assert(requests==before);retire=true;}
+ // Unowned: claimed for this account first, then sent; a failed claim sends nothing.
+ owner=Own::Unowned;claimOk=false;deferred();assert(requests==before&&claims==1);claimOk=true;
+ r=queue.uploadWithGalleryReceipt(item);assert(claims==2&&requests==before+1&&r.httpCode==200);
+ // Videos are never short-circuited: admission returns any existing receipt first.
+ owner=Own::SentHere;strcpy(item.type,"video");strcpy(item.filePath,"/videos/VID.avi");
+ r=queue.uploadWithGalleryReceipt(item);assert(requests==before+2);
+ owner=Own::Foreign;r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::Withdrawn&&requests==before+2);
+ // An unowned video queued by older firmware: its resume record names the account.
+ using services::gallery_receipt::legacy;using services::gallery_receipt::legacies;
+ owner=Own::Unowned;services::video_upload::haveResume=true;legacy=Own::Foreign;
+ r=queue.uploadWithGalleryReceipt(item);assert(legacies==1&&r.kind==Kind::Withdrawn&&requests==before+2);
+ legacy=Own::Declined;r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::Withdrawn&&requests==before+2);
+ legacy=Own::Mine;r=queue.uploadWithGalleryReceipt(item);assert(requests==before+3&&r.httpCode==200);
+ services::video_upload::haveResume=false;r=queue.uploadWithGalleryReceipt(item);assert(legacies==3&&requests==before+4); // no record: first account claims
+ before+=2;
+ // Voice recordings follow the same receipt path.
+ owner=Own::Mine;strcpy(item.type,"audio");strcpy(item.filePath,"/recordings/REC_1.wav");
+ unsigned rc=receipts;r=queue.uploadWithGalleryReceipt(item);assert(requests==before+3&&receipts==rc+1);
+ // Queue-owned temporaries and fixtures have no receipt: sent directly.
+ owner=Own::Foreign;item.deleteAfterUpload=true;r=queue.uploadWithGalleryReceipt(item);assert(requests==before+4&&receipts==rc+1);
+ item.deleteAfterUpload=false;strcpy(item.filePath,"/upload_queue/test-a.jpg");
+ r=queue.uploadWithGalleryReceipt(item);assert(requests==before+5&&receipts==rc+1);
 }
 ''')
     subprocess.run(['c++','-std=c++17','-UNDEBUG',str(cpp),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')],check=True)
-print('PASS gallery completion: metadata failure, empty original, account change, receipt failure and successful photo/video delivery')
+print('PASS gallery completion: unidentifiable/failed receipt never succeeds, delivered photo retired without a request, '
+      'other account\'s or declined media withdrawn, unowned claimed first, videos not short-circuited, recordings and fixtures')

@@ -175,6 +175,11 @@ template <class C> void iconTrash(C& c, Bounds s, float cx, float cy, uint16_t i
     line(c, s, cx - 1.5f, cy - 1, cx - 1.5f, cy + 5, 1.6f, ink);
     line(c, s, cx + 1.5f, cy - 1, cx + 1.5f, cy + 5, 1.6f, ink);
 }
+// Exit row of the action sheet: a plain cross, same weight as the other glyphs.
+template <class C> void iconClose(C& c, Bounds s, float cx, float cy, uint16_t ink) {
+    line(c, s, cx - 6, cy - 6, cx + 6, cy + 6, 2.2f, ink);
+    line(c, s, cx + 6, cy - 6, cx - 6, cy + 6, 2.2f, ink);
+}
 template <class C> void iconCheck(C& c, Bounds s, float cx, float cy, float size, uint16_t ink, float t = 2.2f) {
     line(c, s, cx - size * 0.5f, cy, cx - size * 0.15f, cy + size * 0.35f, t, ink);
     line(c, s, cx - size * 0.15f, cy + size * 0.35f, cx + size * 0.5f, cy - size * 0.35f, t, ink);
@@ -366,7 +371,7 @@ inline int videoCardAlpha(bool playing, uint32_t msSincePlay) {
 
 // --- Action sheet -----------------------------------------------------------
 
-enum class Icon : uint8_t { Play, Upload, Trash };
+enum class Icon : uint8_t { Play, Upload, Trash, Close };
 struct SheetRow { const char* label; Icon icon; bool danger; };
 struct SheetModel {
     const char* kind;        // "Photo" / "Video"
@@ -393,6 +398,7 @@ template <class C> void sheetRows(C& c, Bounds s, const SheetModel& m) {
         const float cy = y + kSheetRowH / 2.f;
         if (row.icon == Icon::Play) iconPlay(c, s, 35, cy, 15, ink);
         else if (row.icon == Icon::Upload) iconUpload(c, s, 34, cy, ink);
+        else if (row.icon == Icon::Close) iconClose(c, s, 34, cy, ink);
         else iconTrash(c, s, 34, cy, ink);
         textMiddle(c, s, row.label, 56, y, kSheetRowH, 18, ink);
     }

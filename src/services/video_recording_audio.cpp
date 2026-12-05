@@ -26,11 +26,17 @@ bool VideoRecording::prepareAudio() {
     micSettings_=core::audio::mic_tuning::settings();
     ownsMic_=true; // Unwind partial driver initialization too.
     if (!hal::audio::initMic(true)) {error_="Microphone unavailable";return false;}
-    micRunning_=true;
-    if (!hal::tasks::spawn(hal::tasks::Id::VideoMic,runMic,this)) {
-        micRunning_=false;error_="Microphone worker unavailable";return false;
-    }
+    // The reader starts in writeAudio once the file is open (startMicReader).
     return true;
+}
+bool VideoRecording::startMicReader() {
+    // Started only after the output file is open: naming the clip can take seconds
+    // (a counter behind the card's files retries, each retry saving the manifest),
+    // and a reader started earlier filled the 1 s ring and lost the clip to
+    // "Audio buffer overrun" (found 2026-12-03, smoke v0.1.235).
+    micRunning_=true;
+    if (hal::tasks::spawn(hal::tasks::Id::VideoMic,runMic,this)) return true;
+    micRunning_=false;error_="Microphone worker unavailable";return false;
 }
 void VideoRecording::releaseAudio() {
     stopping_=true;
@@ -82,6 +88,7 @@ void VideoRecording::writeAudio() {
     hal::sd::StreamWriter file;
     char temporary[56]{};
     bool ok = prepareOutput(temporary,sizeof(temporary)) && hal::sd::openWriter(temporary,&file);
+    if (ok && !startMicReader()) ok = false;
     uint8_t header[core::avi::kAudioHeaderBytes];
     core::avi::audioHeader(header,width_,height_,0,0,0,0,0,0);
     if (ok) ok=hal::sd::writeStream(&file,header,sizeof(header));
@@ -189,7 +196,7 @@ void VideoRecording::writeAudio() {
     if (ok) ok=hal::sd::replaceFile(temporary,path_);
     if (!ok) {
         if (!entries && temporary[0]) hal::sd::removeFile(temporary);
-        error_=micFailure_.load()==MicFailure::Overrun?"Audio buffer overrun":
+        if (!error_[0]) error_=micFailure_.load()==MicFailure::Overrun?"Audio buffer overrun":
             micFailure_.load()==MicFailure::Read?"Microphone read failed":!count?"No video frames captured":"Video SD write failed";
     }
     state_.store(ok?State::Saved:State::Failed); // Both workers have stopped using shared storage.

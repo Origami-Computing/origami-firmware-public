@@ -29,6 +29,7 @@
 #include <TB_TFT_eSPI.h>
 #include <WiFi.h>
 #include <string.h>
+#include <esp_heap_caps.h>
 
 namespace ui {
 
@@ -125,18 +126,72 @@ static void drawSyncProgress(TFT_eSPI& tft, int cx, int cy, uint8_t filled, bool
   if (filled) tft.fillRect(cx - 10, cy + 13, filled, 3, blocked ? kFillBlocked : kFill);
 }
 
-// A cloud with one directional arrow and a blue count badge. The cloud stays
-// still; sequential dots travel toward the transfer arrowhead.
+// Counts of 1000 or more read "1k+"; a four-character "999+" would run into
+// the clock's opaque cell box, which starts at x=109 for every time format.
+static constexpr uint16_t kSyncCountCap = 1000;
+
+// Count capsule: 15 px tall, its left cap where the one-digit circle sits.
+// Wider labels grow it rightward ("999" ends at x=106, "1k+" at x=99). Glyph
+// bounds of the 12 px digits equal their ink, so the label is centred on its
+// ink with 5 px either side rather than on its advance box.
+static void drawSyncCountCapsule(TFT_eSPI& tft, int left, int cy, uint16_t count, uint16_t color) {
+  char label[6];
+  if (count >= kSyncCountCap) strcpy(label, "1k+");
+  else snprintf(label, sizeof(label), "%u", static_cast<unsigned>(count));
+  constexpr int kPx = 12, kRadius = 7, kPad = 5, kHeight = 2 * kRadius + 1;
+  unsigned advance = 0;
+  int inkLeft = 0, inkRight = 0;
+  for (const char* p = label; *p; ++p) {
+    const auto& g = ui::proportional::glyph(*p, kPx);
+    const int x = int((advance + 32) / 64) + g.x;
+    if (p == label) inkLeft = x;
+    inkRight = x + g.w;
+    advance += g.advance;
+  }
+  const int inkWidth = inkRight - inkLeft;
+  const int width = inkWidth + 2 * kPad > kHeight ? inkWidth + 2 * kPad : kHeight;
+  tft.fillCircle(left + kRadius, cy, kRadius, color);
+  tft.fillCircle(left + width - 1 - kRadius, cy, kRadius, color);
+  tft.fillRect(left + kRadius, cy - kRadius, width - 2 * kRadius, kHeight, color);
+  const int inkHeight = ui::proportional::height(label, kPx);
+  ui::proportional::text(tft, label, left + (width - inkWidth) / 2 - inkLeft,
+                         cy - kRadius + (kHeight - inkHeight) / 2, kPx, 0xFFFF, color);
+}
+
+// Sync directions: 0 hidden, 1 upload, 2 download, 3 blocked, 4 no account.
+static constexpr uint8_t kSyncBlocked = 3, kSyncNoAccount = 4;
+
+// No-account badge (design G4): grey person, 2 px red strike in a white channel.
+static void drawNoAccountBadge(TFT_eSPI& tft, int bx, int by) {
+  static const uint8_t kPerson[8] = {0x38, 0x7C, 0x7C, 0x38, 0x00, 0x7C, 0xFE, 0xFE};
+  tft.fillCircle(bx, by, 7, 0x7BEF);
+  for (int y = 0; y < 8; ++y)
+    for (int x = 0; x < 7; ++x)
+      if (kPerson[y] & (0x80 >> x)) tft.drawPixel(bx - 3 + x, by - 4 + y, 0xFFFF);
+  auto diagonal = [&](int offset, uint16_t color) {
+    tft.drawLine(bx - 5, by - 5 + offset, bx + 5, by + 5 + offset, color);
+  };
+  diagonal(-1, 0xFFFF);
+  diagonal(2, 0xFFFF);
+  diagonal(0, 0xE986);
+  diagonal(1, 0xE986);
+}
+
+// A cloud with one directional arrow and a blue count capsule. The cloud stays
+// still; sequential dots travel toward the transfer arrowhead. Signed out, a grey
+// closed cloud carries the no-account badge instead, with no count.
 static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
-                          uint8_t direction, uint8_t count, uint16_t ink,
+                          uint8_t direction, uint16_t count, uint16_t ink,
                           uint8_t progress = kSyncProgressNone) {
-  if (!count) return;
+  const bool noAccount = direction == kSyncNoAccount;
+  if (!count && !noAccount) return;
   auto boldLine = [&](int x0,int y0,int x1,int y1,uint16_t color) {
     for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx)
       tft.drawLine(x0+dx,y0+dy,x1+dx,y1+dy,color);
   };
-  const bool blocked = direction == 3;
+  const bool blocked = direction == kSyncBlocked;
   const uint16_t badgeColor = blocked ? 0xF800 : 0x1B5F;
+  if (noAccount) ink = 0x8410;
   // Wi-Fi-width cloud with an open base for the transfer arrow.
   boldLine(cx-3,cy+3,cx-8,cy+3,ink);
   boldLine(cx-8,cy+3,cx-10,cy+1,ink);
@@ -150,9 +205,13 @@ static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
   boldLine(cx+5,cy-6,cx+7,cy-5,ink);
   boldLine(cx+7,cy-5,cx+10,cy-2,ink);
   boldLine(cx+10,cy-2,cx+10,cy+0,ink);
-  if (blocked) {
+  if (blocked || noAccount) {
     boldLine(cx-3,cy+3,cx+10,cy+3,ink);
     boldLine(cx+10,cy+0,cx+10,cy+3,ink);
+  }
+  if (noAccount) {
+    drawNoAccountBadge(tft, cx + 13, cy + 5);
+    return;
   }
   // Dots, then shaft, then arrowhead; hold the completed arrow.
   const int phase = frame % 16;
@@ -172,18 +231,8 @@ static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
       boldLine(ax,tip,ax+3,wing,ink);
     }
   }
-  // Meter first: a two- or three-digit badge overlaps its top row and wins.
   drawSyncProgress(tft, cx, cy, progress, blocked);
-  const int radius = count > 99 ? 9 : count > 9 ? 8 : 7;
-  tft.fillCircle(cx+13,cy+5,radius,badgeColor);
-  char label[4];
-  if (count > 99) strcpy(label, "99+");
-  else snprintf(label, sizeof(label), "%u", static_cast<unsigned>(count));
-  tft.setTextFont(1); tft.setTextSize(1);
-  tft.setTextColor(0xFFFF);
-  tft.setTextDatum(MC_DATUM);
-  ui::proportional::centered(tft,label,cy+5-ui::proportional::height(label,12)/2,
-                             12,0xFFFF,badgeColor,cx+13);
+  drawSyncCountCapsule(tft, cx + 6, cy + 5, count, badgeColor);
 }
 
 
@@ -218,7 +267,7 @@ static void paintClockCentered(TFT_eSPI& tft, int w, int barH, const char* clock
 // readable over any background). Shared by paint() and paintContentOverlay().
 static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t percent, bool estimated, bool ext, bool charging,
                           const char* clockBuf, int8_t wifiTierPaint, bool wifiConn,
-                          bool bleConn, bool redAlertBar, uint8_t syncCount,
+                          bool bleConn, bool redAlertBar, uint16_t syncCount,
                           uint8_t syncDirection, uint8_t syncFrame, uint8_t syncProgress,
                           uint16_t barBg, bool transparentClock = false, uint8_t parts = AllParts) {
   const uint16_t ink=statusBarInk(barBg);
@@ -289,16 +338,40 @@ static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t 
   tft.setTextSize(1);
 }
 
-struct SyncIndicatorState { uint8_t count = 0, direction = 0, frame = 0, progress = kSyncProgressNone; };
+struct SyncIndicatorState { uint16_t count = 0; uint8_t direction = 0, frame = 0, progress = kSyncProgressNone; };
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 namespace {
-struct SyncFixture { uint8_t count = 0; uint32_t sent = 0, total = 0, started = 0; bool blocked = false; } s_syncFixture;
+struct SyncFixture { uint16_t count = 0; uint32_t sent = 0, total = 0, started = 0; bool blocked = false; } s_syncFixture;
 }
-void SystemStatusBar::setSyncFixture(uint8_t count, uint32_t sent, uint32_t total, bool blocked) {
+void SystemStatusBar::setSyncFixture(uint16_t count, uint32_t sent, uint32_t total, bool blocked) {
   s_syncFixture.count = count; s_syncFixture.sent = sent; s_syncFixture.total = total;
   s_syncFixture.started = millis(); s_syncFixture.blocked = blocked;
 }
+
+namespace {
+// Bench proof only: one copy of the strip exactly as composed for the panel.
+uint16_t* s_capture = nullptr;
+volatile bool s_captureWanted = false, s_captureReady = false;
+void captureStrip(TFT_eSprite& surface) {
+  if (!s_captureWanted || !s_capture) return;
+  for (int y = 0; y < kSystemStatusBarH; ++y)
+    for (int x = 0; x < 280; ++x) s_capture[y * 280 + x] = surface.readPixel(x, y);
+  s_captureWanted = false;
+  s_captureReady = true;
+}
+void captureIfCanvas(TFT_eSPI& target) {
+  if (&target == static_cast<TFT_eSPI*>(&hal::display::canvas())) captureStrip(hal::display::canvas());
+}
+}
+void SystemStatusBar::requestCapture() {
+  if (!s_capture)
+    s_capture = static_cast<uint16_t*>(heap_caps_malloc(280 * kSystemStatusBarH * sizeof(uint16_t),
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  s_captureReady = false;
+  s_captureWanted = s_capture != nullptr;
+}
+const uint16_t* SystemStatusBar::capturedStrip() { return s_captureReady ? s_capture : nullptr; }
 #endif
 
 // Quantised to meter pixels so a slow upload repaints once per visible step.
@@ -308,6 +381,63 @@ static uint8_t syncProgressPixels(const UploadQueue* queue) {
   if (!progress.valid || !progress.total) return kSyncProgressNone;
   return static_cast<uint8_t>(uint64_t(progress.sent) * kSyncProgressWidth / progress.total);
 }
+
+// The whole appearance rule, from one observation of its inputs. Pure, so the
+// live path and the bench rule fixture paint through identical decisions.
+static SyncIndicatorState syncStateFrom(bool accountLinked, bool wifiConnected,
+                                        const services::device_fs::SyncStatus& fileSync,
+                                        const UploadQueue::Counts& uploads, uint32_t photoPending,
+                                        uint8_t progress, uint32_t now) {
+  SyncIndicatorState state;
+  // Signed out there is nothing to sync to: no count, arrow or meter, whatever is
+  // on the card or still queued (paused) from before sign-out.
+  if (!accountLinked) {
+    state.direction = kSyncNoAccount;
+    return state;
+  }
+  const uint32_t total = fileSync.remaining + uploads.total - uploads.photos + photoPending;
+  state.count = total > kSyncCountCap ? kSyncCountCap : static_cast<uint16_t>(total);
+  if (!state.count) return state;
+  state.progress = progress;
+  // Red means the sync cannot advance, not that something once went wrong.
+  // A failed or retrying item stays queued while later items upload, so the
+  // badge stays blue until every remaining item is offline, failed or retrying.
+  const bool fileSyncCanAdvance = fileSync.ok && fileSync.remaining;
+  // An upload in flight is progress, even a retry of an item that failed before
+  // (it stays counted as stalled until it succeeds).
+  const bool queueCanAdvance = uploads.active > 0 || uploads.pending > uploads.stalled;
+  // Backlog photos not yet admitted can only enter while a queue slot is free.
+  const bool backlogCanAdvance = photoPending > static_cast<uint32_t>(uploads.photos) &&
+                                 uploads.total < UPLOAD_QUEUE_MAX_ITEMS;
+  if (!wifiConnected || !(fileSyncCanAdvance || queueCanAdvance || backlogCanAdvance)) {
+    state.direction = kSyncBlocked; // Closed cloud, red badge, no arrow.
+    return state;
+  }
+  state.frame = 15; // Queued work holds the complete arrow.
+  const auto fileDirection = fileSync.ok && fileSync.remaining ? fileSync.direction : services::device_fs::SyncStatus::Direction::None;
+  state.direction = fileDirection == services::device_fs::SyncStatus::Direction::Upload ? 1
+      : fileDirection == services::device_fs::SyncStatus::Direction::Download ? 2
+      : uploads.active || uploads.pending || photoPending ? 1 : 0;
+  if ((fileSync.active && fileDirection != services::device_fs::SyncStatus::Direction::None) || uploads.active)
+    state.frame = static_cast<uint8_t>((now / 100u) % 32u);
+  return state;
+}
+
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+namespace {
+// Bench rule fixture: substitutes the observed inputs, never the decision.
+struct SyncRuleFixture { bool on = false, linked = true, wifi = true; UploadQueue::Counts counts{}; uint8_t progress = kSyncProgressNone; uint32_t started = 0; } s_syncRule;
+}
+void SystemStatusBar::setSyncRuleFixture(bool on, bool linked, bool wifi, int pending, int active,
+                                         int stalled, int failed, uint8_t progress) {
+  s_syncRule = SyncRuleFixture{};
+  s_syncRule.on = on; s_syncRule.linked = linked; s_syncRule.wifi = wifi;
+  s_syncRule.progress = progress; s_syncRule.started = millis();
+  s_syncRule.counts.pending = pending; s_syncRule.counts.active = active;
+  s_syncRule.counts.stalled = stalled; s_syncRule.counts.failed = failed;
+  s_syncRule.counts.total = pending + active + failed;
+}
+#endif
 
 static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -321,29 +451,21 @@ static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
       fixture.progress = static_cast<uint8_t>(uint64_t(s_syncFixture.sent) * kSyncProgressWidth / s_syncFixture.total);
     return fixture;
   }
+  if (s_syncRule.on && uint32_t(now - s_syncRule.started) >= 120000u) s_syncRule.on = false;
+  if (s_syncRule.on) {
+    services::device_fs::SyncStatus idle{};
+    idle.ok = true;
+    return syncStateFrom(s_syncRule.linked, s_syncRule.wifi, idle, s_syncRule.counts, 0,
+                         s_syncRule.progress, now);
+  }
 #endif
   services::device_fs::SyncStatus fileSync;
   services::device_fs::getSyncStatus(fileSync);
   const auto* uploadQueue = services::uploads::readyQueue();
   const auto uploads = uploadQueue ? uploadQueue->counts() : UploadQueue::Counts{};
-  const uint32_t photoPending = services::photo_upload_backlog::pending(uploads);
-  const uint32_t total = fileSync.remaining + uploads.total - uploads.photos + photoPending;
-  SyncIndicatorState state;
-  state.count = total > 100 ? 100 : static_cast<uint8_t>(total);
-  if (!state.count) return state;
-  state.progress = syncProgressPixels(uploadQueue);
-  if (!wifiConnected || (!fileSync.ok && fileSync.remaining) || uploads.failed || uploads.retrying) {
-    state.direction = 3; // Closed cloud, red badge, no arrow.
-    return state;
-  }
-  state.frame = 15; // Queued work holds the complete arrow.
-  const auto fileDirection = fileSync.ok && fileSync.remaining ? fileSync.direction : services::device_fs::SyncStatus::Direction::None;
-  state.direction = fileDirection == services::device_fs::SyncStatus::Direction::Upload ? 1
-      : fileDirection == services::device_fs::SyncStatus::Direction::Download ? 2
-      : uploads.active || uploads.pending || photoPending ? 1 : 0;
-  if ((fileSync.active && fileDirection != services::device_fs::SyncStatus::Direction::None) || uploads.active)
-    state.frame = static_cast<uint8_t>((now / 100u) % 32u);
-  return state;
+  return syncStateFrom(services::uploads::accountLinked(), wifiConnected, fileSync, uploads,
+                       services::photo_upload_backlog::pending(uploads),
+                       syncProgressPixels(uploadQueue), now);
 }
 
 bool SystemStatusBar::paint(TFT_eSPI& tft) {
@@ -477,6 +599,9 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   shown_sync_progress_ = sync.progress;
   strncpy(shown_clock_, clockBuf, sizeof(shown_clock_));
   shown_clock_[sizeof(shown_clock_) - 1] = '\0';
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+  captureIfCanvas(tft);
+#endif
   return true;
 }
 
@@ -487,6 +612,9 @@ void SystemStatusBar::paintDirect() {
     if (!strip.createSprite(280,kSystemStatusBarH)) return;
   }
   if (!paint(strip)) return;
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+  captureStrip(strip);
+#endif
   // Never expose the background clear or individual glyph writes on the panel.
   hal::display::beginDirectDraw();
   // Cropped transfers preserve the clock in direct mode too. Each region is
@@ -542,6 +670,9 @@ void SystemStatusBar::paintGlyphOverlay(TFT_eSPI& tft, uint16_t bg) {
   shown_sync_progress_ = sync.progress;
   strncpy(shown_clock_, clockBuf, sizeof(shown_clock_));
   shown_clock_[sizeof(shown_clock_) - 1] = '\0';
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+  captureIfCanvas(tft);
+#endif
 }
 
 }  // namespace ui

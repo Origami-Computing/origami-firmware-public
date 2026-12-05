@@ -1265,7 +1265,7 @@ static bool serviceQrSession() {
       // Never replace known-good credentials until this exact target has an IP.
       const bool saved = core::secrets::addWifiNetwork(s_qrCredentials.ssid, s_qrCredentials.pass);
       bool keySaved = true;
-      if (saved && s_qrCredentials.hasApiKey) keySaved = core::secrets::setApiKey(s_qrCredentials.apiKey);
+      if (saved && s_qrCredentials.hasApiKey && s_qrCredentials.apiKey[0]) keySaved = core::secrets::linkAccountIfUnlinked(s_qrCredentials.apiKey);
       if (saved) (void)core::secrets::setLastConnectedWifi(s_qrCredentials.ssid);
       reloadCredentialsFromSecrets();
       s_wasStaConnected = true;
@@ -1303,6 +1303,18 @@ static void wifiManagerTask(void*) {
                   idle ? "held" : "unavailable");
   } else if (setMode(WIFI_MODE_STA)) {
     setRadioState(RadioState::RestoringWifi, "boot join");
+    // Boot claimed BLE's controller block (a phone visit restarted Kami, or
+    // onboarding is unfinished): the phone needs BLE beside Wi-Fi. Same order
+    // as first-time setup: the idle STA driver is allocated above while the
+    // block is held, BLE takes it now, and only then does the join start, so
+    // BLE is never raised mid-connect (coex assert).
+    if (hal::ble::controllerReserved()) {
+      logInternalHeap("boot idle driver up");
+      if (hal::ble::init(BLE_DEVICE_NAME)) {
+        applyModemSleepPolicy();
+        logInternalHeap("boot BLE before join");
+      }
+    }
     connectNow();
     if (lastOk && lastOk[0])
       Serial.printf("[wifi-task] STA: %d net(s), prefer \"%s\"\n", n, lastOk);

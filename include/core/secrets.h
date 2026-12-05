@@ -27,10 +27,11 @@ namespace secrets {
 
 /** Read every field from NVS, falling back to the WIFI_SSID / WIFI_PASS /
  *  BACKEND_URL / AUTH_TOKEN macros from `core/menu_config.h` when a key is
- *  empty or missing. Call before consumers start, including on reinitialization. */
+ *  empty or missing, except an explicitly stored empty API key remains signed out.
+ * Call before consumers start, including on reinitialization. */
 void init();
 
-/** Convenience: clear every field (sets each NVS key to empty). The next
+/** Convenience: remove every stored field. The next
  *  boot will fall back to the compile-time macros. Returns false on NVS error. */
 bool factoryReset();
 
@@ -117,6 +118,22 @@ uint32_t apiKeyRevision();
 
 /** Persist a new API key. Returns false on NVS error. */
 bool setApiKey(const char* key);
+
+// Provisioning never replaces an existing account (including token-only state).
+// Serialized with backend setters. A different existing account is preserved;
+// optional accepted reports false in that case. Same-key retries preserve tokens.
+bool linkAccountIfUnlinked(const char* key, const char* token = nullptr, bool* accepted = nullptr);
+// Persist explicit signed-out state, invalidate stale registration responses and
+// clear both credentials. Caller must stop authenticated network work first.
+bool signOut();
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+// Bench only. Suspend parks the API key in NVS (never printed) and then signs
+// out exactly as signOut() does; resume restores that same key into a
+// signed-out device (never over another account) and drops the parked copy.
+// Lets sign-out/sign-in be exercised live without anyone handling the key.
+bool suspendAccountForDevelopment();
+bool resumeAccountForDevelopment();
+#endif
 
 // ---- Per-device telemetry token --------------------------------------------
 

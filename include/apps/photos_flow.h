@@ -46,7 +46,7 @@ struct Model {
 
 inline Command openSheet(Model& m, Item item) {
     m.sheet = policy::sheetFor(item.video);  // item.uploaded only labels the header
-    m.row = 0;                 // Play / Upload first; Delete is never the default
+    m.row = 0;                 // Play / Upload first; Delete and Exit are never the default
     m.mode = Mode::Sheet;
     return Command::OpenSheet;
 }
@@ -85,6 +85,11 @@ inline Command apply(Model& m, Input in, int delta, Item current, bool ready) {
                     case policy::Action::Delete:
                         m.mode = Mode::Confirm;
                         m.confirmDelete = false;  // Cancel is the default
+                        return Command::RedrawImage;
+                    // Close the sheet and stay in the gallery, exactly like LB.
+                    // Not Command::Exit: that leaves Photos.
+                    case policy::Action::Exit:
+                        m.mode = Mode::Browse;
                         return Command::RedrawImage;
                 }
             }

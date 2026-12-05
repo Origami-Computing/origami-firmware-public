@@ -1,5 +1,6 @@
 #pragma once
 #include "services/agent_coordination.h"
+#include "upload_queue.h"
 #include <stdint.h>
 
 namespace services { namespace background_network {
@@ -8,7 +9,7 @@ namespace services { namespace background_network {
 // Nonblocking admission:
 // busy or low-internal-memory callers defer instead of competing with foreground
 // TLS/DMA. Generic admission requires 24 KiB free / 12 KiB contiguous. Exclusive
-// retained-stack UploadQ also permits 32 KiB free / 10 KiB contiguous after handoff.
+// retained-stack UploadQ also permits 32 KiB free / 4 KiB contiguous after handoff.
 // Release before idle/pause acknowledgment. Notice admission precedes worker
 // allocation, with ownership transferred via its atomic state. Not an Agent lock.
 class PeriodicWork {
@@ -21,20 +22,38 @@ public:
     // and audio priority but skips the network memory reserve, which phone
     // setup's BLE + Wi-Fi coexistence can never meet.
     bool tryEnter(bool installWorker=false, bool network=true);
+    // Network work by a task whose stack is already allocated (net_poll). TLS
+    // uses PSRAM, so it needs total internal headroom more than one large
+    // block: see retainedStackReserve(). Yields use the same rule.
+    bool tryEnterRetainedStack();
+    static bool retainedStackReserve();
+    static bool shouldYieldRetainedStack();
+    // Another worker failed to enter and is waiting. Deferrable local work
+    // (upload discovery) skips its turn instead of re-entering ahead of it.
+    static bool waiterPending();
     static void prioritizeInstall(bool wanted);
     // At a completed HTTP boundary, yield to a waiting peer or memory pressure.
     // Caller must delay before retrying; never call with live HTTP/SD resources.
     bool yieldIfNeeded();
     static bool shouldYield();
+    // True once if a peer failed admission since the last call (it is waiting).
+    static bool takeContention();
     // Memory-only boundary for a reusable HTTP batch: yielding to contention
     // before each file would repeatedly abandon the same manifest's prefix.
     static bool hasMemoryReserve();
     void release();
 private:
-    friend bool acquireUploadNetwork(uint32_t timeoutMs);
-    bool tryEnterImpl(bool installWorker, bool network, bool retainedUpload);
+    friend UploadQueue::NetworkAdmission acquireUploadNetwork(uint32_t timeoutMs);
+    enum class Reserve : uint8_t { Generic, RetainedStack, Upload };
+    bool tryEnterImpl(bool installWorker, bool network, Reserve reserve);
+    bool hasReserve() const;
     bool entered_ = false;
+    Reserve reserve_ = Reserve::Generic;
 };
+
+// Diagnostic snapshot of what PeriodicWork admission checks.
+struct AdmissionState { bool owned, paused, audio, install, reserve; unsigned peripheralHolders; };
+AdmissionState admissionState();
 
 // UploadQueue callbacks: admission runs on svc_task; release runs on uploadq.
 // Own Agent/poller/widget handoff and defer poller restart until uploadq exits.
@@ -42,7 +61,11 @@ private:
 // onboarding registration retains its bounded priority window.
 // Under pressure, retire paused widget_poll to reclaim its internal stack;
 // restart it from the service tick after UploadQ releases network ownership.
-bool acquireUploadNetwork(uint32_t timeoutMs);
+// Returns LowMemory without stopping or pausing anything when the upload
+// reserve is unreachable even after that reclaim (a read-only estimate), and
+// LowMemory after rolling back if the handoff still falls short. Busy covers
+// owners, pauses and priority windows. Blocks up to timeoutMs per handoff step.
+UploadQueue::NetworkAdmission acquireUploadNetwork(uint32_t timeoutMs);
 void releaseUploadNetwork();
 // svc_task, immediately after uploads::tick(), under the same ServiceWork guard.
 void tick();
@@ -98,6 +121,10 @@ bool suspendForPeripheralIo(uint32_t timeoutMs = 5000);
 // when canceled before readiness. No SD/radio use is admitted before ready.
 void requestPeripheralIo();
 bool peripheralIoReady();
+// Dev diagnostics: why peripheralIoReady() is still false.
+void printPeripheralBlockers();
+// Dev diagnostics: why PeriodicWork admission is refused.
+void printPeriodicBlockers();
 void resumeAfterPeripheralIo();
 
 

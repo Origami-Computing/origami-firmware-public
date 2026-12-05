@@ -10,8 +10,9 @@ with tempfile.TemporaryDirectory() as temp:
 #include <cstring>
 bool synced=false;const char* backend="https://api.kami.so";
 namespace core {namespace time {bool isSynced(){return synced;}} namespace secrets {struct Config {const char* url;};Config backendConfig(){return {backend};}}}
+bool known=true;namespace services {namespace video_upload_accounts {bool identityKnown(){return known;}}}
 constexpr int WL_CONNECTED=1;struct Wifi {int state=1;int status(){return state;}} WiFi;
-struct UploadQueue {bool m_initialized=true,m_uploadPaused=false,running=false,runnable=true;int started=0,notified=0;bool workerRunning(){return running;}bool hasRunnableItem(){return runnable;}void startWorker(){++started;}void notifyWorker(){++notified;}void tick();};
+struct UploadQueue {bool m_initialized=true,m_uploadPaused=false,running=false,runnable=true,gallery=false;int started=0,notified=0;bool nextRunnableIsGalleryMedia(){return gallery;}bool workerRunning(){return running;}bool hasRunnableItem(){return runnable;}void startWorker(){++started;}void notifyWorker(){++notified;}void tick();};
 ''' + s[start:end] + r'''
 int main(){
  UploadQueue q;q.tick();assert(!q.started);synced=true;q.tick();assert(q.started==1);
@@ -20,6 +21,10 @@ int main(){
  q.m_uploadPaused=true;q.tick();assert(q.notified==1);q.running=false;synced=true;q.tick();assert(q.started==2);
  q.m_uploadPaused=false;WiFi.state=0;q.tick();assert(q.started==2);WiFi.state=1;
  q.runnable=false;q.tick();assert(q.started==2);q.runnable=true;q.m_initialized=false;q.tick();assert(q.started==2);
+ // Gallery media waits for the account identity; receipt-less fixtures do not.
+ q.m_initialized=true;q.gallery=true;known=false;q.tick();assert(q.started==2);
+ known=true;q.tick();assert(q.started==3);
+ q.gallery=false;known=false;q.tick();assert(q.started==4);
 }
 ''')
  subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined',str(p/'test.cpp'),'-o',str(p/'test')],check=True)

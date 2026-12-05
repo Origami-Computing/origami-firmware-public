@@ -41,6 +41,8 @@ void setReserveWhileStopped(bool reserve);
 // Claims the controller block now (boot, before other internal allocations);
 // the next init() uses it. No-op while started. Any task.
 void reserveControllerBlock();
+// True while that reservation is held (BLE stopped, block claimed). Any task.
+bool controllerReserved();
 
 bool started();
 bool clientConnected();

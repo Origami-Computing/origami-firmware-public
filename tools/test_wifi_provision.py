@@ -16,7 +16,7 @@ inline char stored[33]="selected",last[33]="";
 inline bool addWifiNetwork(const char* s,const char*){++saves;if(saveOk)strcpy(stored,s);return saveOk;}
 inline bool promoteWifiNetworkToFront(const char*){strcpy(stored,"reordered");return true;}
 inline bool setLastConnectedWifi(const char* s){strcpy(last,s);return true;}
-inline bool setApiKey(const char*){return true;}
+inline bool linkAccountIfUnlinked(const char*){return true;}
 inline int networks=1;
 inline bool removeWifiNetwork(int){++removes;if(removeOk&&networks>0)--networks;return removeOk;}
 inline int wifiNetworkCount(){return networks;}

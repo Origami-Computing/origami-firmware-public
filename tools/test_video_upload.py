@@ -12,6 +12,7 @@ void* heap_caps_malloc(size_t,int);void heap_caps_free(void*);
 ''')
  (p/'main.cpp').write_text(r'''
 #include "services/video_upload.h"
+#include "services/video_upload_accounts.h"
 #include "services/video_upload_transfer.h"
 #include <cassert>
 #include <cstring>
@@ -21,7 +22,15 @@ void* heap_caps_malloc(size_t,int);void heap_caps_free(void*);
 using namespace services::video_upload;
 using core::video_upload::State;
 Resume persisted;core::secrets::BackendRequest config;
-bool stopped=false,noMemory=false,saveOk=true,changeDuringRequest=false,createUrl=false,cancelAfterCreate=false;
+bool stopped=false,noMemory=false,saveOk=true,changeDuringRequest=false,changeDuringTransfer=false,createUrl=false,cancelAfterCreate=false;
+namespace accounts=services::video_upload_accounts;
+accounts::Access accessResult=accounts::Access::SameAccount,reviewResult=accounts::Access::Review;
+bool legacySave=true,changeDuringRestart=false;int reviews=0,restarts=0,renewals=0,legacySaves=0;
+namespace services {namespace video_upload_accounts {
+ Access access(const core::secrets::BackendRequest&,const char*){return accessResult;}
+ Access requestReview(const core::secrets::BackendRequest&){++reviews;return reviewResult;}
+ bool rememberVerifiedLegacy(const core::secrets::BackendRequest&,const char*){++legacySaves;return legacySave;}
+}}
 Load loaded=Load::Ready;Identify identified=Identify::Ready;
 TransferResult transferred{Transfer::Progress,204};int allocations=0,saves=0,hashes=0,transfers=0,tokenClears=0;
 struct Reply {BackendOperation op;BackendOutcome outcome;unsigned code;State state;unsigned generation;};
@@ -36,6 +45,14 @@ namespace services {namespace video_upload {
 bool binding(const core::secrets::BackendConfig& backend,char (&out)[65]){if(!backend.apiKey[0])return false;memset(out,!strcmp(backend.apiKey,"account")?'b':'c',64);out[64]=0;return true;}
 Load load(const char*,Resume& out){out=persisted;return loaded;}
 Save save(const char*,const Resume& r){++saves;if(!saveOk)return Save::Unavailable;persisted=r;return Save::Saved;}
+Save restart(const char*,const char* name,const core::secrets::BackendConfig& backend){
+ ++restarts;if(!saveOk)return Save::Unavailable;Resume fresh;strcpy(fresh.media.name,name);
+ binding(backend,fresh.backendBinding);persisted=fresh;if(changeDuringRestart)++config.revision;return Save::Saved;
+}
+Save reauthorize(const char*,const core::secrets::BackendConfig& backend){
+ ++renewals;if(!saveOk)return Save::Unavailable;binding(backend,persisted.backendBinding);
+ if(changeDuringRestart)++config.revision;return Save::Saved;
+}
 Identify identify(const char*,Resume& r,bool (*check)(void*),void* context){++hashes;if(!check(context))return Identify::Cancelled;if(identified==Identify::Ready){r.media.bytes=100;memset(r.media.sha256,'a',64);}return identified;}
 BackendResult request(BackendOperation op,const core::secrets::BackendRequest&,const Resume& r,core::video_upload::Response& out,bool (*check)(void*),void* context){
  assert(check(context));assert(at<replies.size());const auto expected=replies[at++];assert(op==expected.op);
@@ -46,7 +63,7 @@ BackendResult request(BackendOperation op,const core::secrets::BackendRequest&,c
  return {expected.outcome,expected.code};
 }
 TransferResult transfer(const char*,const char*,Resume& r,const core::video_upload::Response& admission,bool (*check)(void*),void* context,void (*progress)(void*,uint32_t,uint32_t)){
- assert(check(context)&&admission.hasUpload&&r.session[0]&&r.media.bytes);if(progress)progress(context,40,r.media.bytes);assert(!strcmp(persisted.endpoint,r.endpoint));++transfers;if(createUrl&&!r.location[0]){strcpy(r.location,"https://storage.invalid/storage/v1/upload/resumable/sign/new");persisted=r;if(cancelAfterCreate)stopped=true;return {Transfer::Progress,201};}return transferred;
+ assert(check(context)&&admission.hasUpload&&r.session[0]&&r.media.bytes);if(progress)progress(context,40,r.media.bytes);assert(!strcmp(persisted.endpoint,r.endpoint));++transfers;if(changeDuringTransfer){++config.revision;if(!check(context))return {Transfer::Cancelled,0};}if(createUrl&&!r.location[0]){strcpy(r.location,"https://storage.invalid/storage/v1/upload/resumable/sign/new");persisted=r;if(cancelAfterCreate)stopped=true;return {Transfer::Progress,201};}return transferred;
 }
 }}
 bool checkpoint(void*){return !stopped;}
@@ -54,7 +71,9 @@ void reset(bool session=true){
  assert(!allocations);persisted={};config={};strcpy(config.backend.url,"https://backend.invalid");strcpy(config.backend.apiKey,"account");strcpy(config.token,"bearer");config.revision=7;
  strcpy(persisted.media.name,"VID_test.avi");persisted.media.bytes=100;memset(persisted.media.sha256,'a',64);memset(persisted.backendBinding,'b',64);
  if(session){strcpy(persisted.session,"11111111-1111-4111-8111-111111111111");strcpy(persisted.endpoint,"https://storage.invalid/storage/v1/upload/resumable/sign");strcpy(persisted.location,"https://storage.invalid/storage/v1/upload/resumable/sign/old");}
- stopped=noMemory=changeDuringRequest=createUrl=cancelAfterCreate=false;saveOk=true;loaded=Load::Ready;identified=Identify::Ready;
+ stopped=noMemory=changeDuringRequest=changeDuringTransfer=createUrl=cancelAfterCreate=false;saveOk=true;loaded=Load::Ready;identified=Identify::Ready;
+ accessResult=accounts::Access::SameAccount;reviewResult=accounts::Access::Review;
+ legacySave=true;changeDuringRestart=false;reviews=restarts=renewals=legacySaves=0;
  transferred={Transfer::Progress,204};at=0;saves=hashes=transfers=tokenClears=0;replies.clear();
 }
 void reply(BackendOperation op,State state=State::Pending,unsigned generation=0,BackendOutcome outcome=BackendOutcome::Reply,unsigned code=200){replies.push_back({op,outcome,code,state,generation});}
@@ -69,6 +88,7 @@ int main(){
  reset(false);reply(BackendOperation::Admit);changeDuringRequest=true;assert(run().step==Step::Cancelled&&!transfers&&!saves);
  reset(false);reply(BackendOperation::Admit,State::Verifying);assert(run().step==Step::Progress&&!transfers);
  reset(false);reply(BackendOperation::Admit,State::Complete);assert(run().step==Step::Complete&&!transfers);
+ reset();reply(BackendOperation::Status);reply(BackendOperation::Admit);changeDuringTransfer=true;assert(run().step==Step::Cancelled&&transfers==1);
  reset();reply(BackendOperation::Status,State::Verifying);assert(run().step==Step::Progress&&!transfers&&!saves);
  reset();reply(BackendOperation::Status,State::Complete);assert(run().step==Step::Complete&&!transfers);
  reset();reply(BackendOperation::Status);reply(BackendOperation::Admit);assert(run().step==Step::Progress&&transfers==1&&!hashes);
@@ -96,7 +116,31 @@ int main(){
   auto r=run();assert(r.step==Step::Retry&&r.httpStatus==code&&strcmp(r.reason,"Video storage retry"));
  }
  reset();reply(BackendOperation::Status);changeDuringRequest=true;assert(run().step==Step::Cancelled&&!transfers&&!saves);
- reset();strcpy(config.backend.apiKey,"other-account");assert(run().step==Step::Rejected);
+ reset();strcpy(config.backend.apiKey,"replacement-key");assert(run().step==Step::Progress&&renewals==1&&!restarts&&!reviews&&!transfers&&persisted.session[0]&&persisted.location[0]);
+ reply(BackendOperation::Status,State::Complete);assert(run().step==Step::Complete&&!hashes);
+ reset();strcpy(config.backend.apiKey,"replacement-key");saveOk=false;assert(run().step==Step::Deferred&&persisted.session[0]&&!transfers);
+ reset();strcpy(config.backend.apiKey,"replacement-key");changeDuringRestart=true;assert(run().step==Step::Cancelled&&!transfers);
+ reset();accessResult=accounts::Access::Unavailable;reply(BackendOperation::Status,State::Complete);assert(run().step==Step::Complete&&!transfers&&!restarts);
+ reset();accessResult=accounts::Access::Unavailable;strcpy(config.backend.apiKey,"changed-without-profile");assert(run().step==Step::Deferred&&!transfers&&!restarts&&!reviews);
+ // The media receipt already decided ownership before this runs (another account's
+ // videos are withdrawn by the queue). A different person's credentials here mean
+ // this account owns or adopted the video: a fresh session, never the old review.
+ for(auto a:{accounts::Access::Review,accounts::Access::Keep}){
+  reset();strcpy(config.backend.apiKey,"different-account");accessResult=reviewResult=a;
+  assert(run().step==Step::Progress&&restarts==1&&!reviews&&!transfers);}
+ reset();strcpy(config.backend.apiKey,"different-account");accessResult=accounts::Access::Send;assert(run().step==Step::Progress&&restarts==1&&!reviews);
+ reset();strcpy(config.backend.apiKey,"legacy-replacement");accessResult=accounts::Access::UnknownAccount;reply(BackendOperation::Status);
+ assert(run().step==Step::Progress&&legacySaves==1&&renewals==1&&!restarts&&!reviews);
+ reset();strcpy(config.backend.apiKey,"legacy-replacement");accessResult=accounts::Access::UnknownAccount;reply(BackendOperation::Status,State::Complete);
+ assert(run().step==Step::Complete&&legacySaves==1&&!restarts&&!reviews);
+ reset();strcpy(config.backend.apiKey,"legacy-replacement");accessResult=accounts::Access::UnknownAccount;reply(BackendOperation::Status);legacySave=false;
+ assert(run().step==Step::Deferred&&!restarts&&!transfers);
+ reset();strcpy(config.backend.apiKey,"legacy-other");accessResult=accounts::Access::UnknownAccount;reply(BackendOperation::Status,State::Pending,0,BackendOutcome::HttpError,404);
+ assert(run().step==Step::Progress&&restarts==1&&!reviews&&!legacySaves); // unproven legacy owner: fresh session for this account
+ reset();strcpy(config.backend.apiKey,"legacy-other");accessResult=accounts::Access::UnknownAccount;reply(BackendOperation::Status,State::Pending,0,BackendOutcome::HttpError,503);
+ assert(run().step==Step::Retry&&!reviews&&!legacySaves&&!restarts);
+ reset(false);strcpy(config.backend.apiKey,"legacy-other");accessResult=accounts::Access::UnknownAccount;reviewResult=accounts::Access::Send;
+ assert(run().step==Step::Progress&&restarts==1&&!legacySaves);
  reset();config.token[0]=0;assert(run().step==Step::Deferred);
  for(auto state:{Load::Missing,Load::Corrupt,Load::InvalidId}){reset();loaded=state;assert(run().step==Step::Rejected);}
  reset();loaded=Load::Unavailable;assert(run().step==Step::Deferred);

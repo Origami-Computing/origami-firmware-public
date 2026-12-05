@@ -1,5 +1,6 @@
 #include "services/video_upload.h"
 #include "services/video_upload_transfer.h"
+#include "services/video_upload_accounts.h"
 #include <esp_heap_caps.h>
 #include <new>
 
@@ -20,7 +21,7 @@ struct Work {
         // next turn obtains a new coherent snapshot and rechecks account binding.
         return core::secrets::backendRequest().revision==backend.revision;
     }
-    static bool check(void* value){auto& w=*static_cast<Work*>(value);return w.checkpoint(w.context);}
+    static bool check(void* value){auto& w=*static_cast<Work*>(value);return w.ready();}
     BackendResult call(BackendOperation op){
         if(!ready())return {BackendOutcome::Cancelled,0};
         const auto result=request(op,backend,record,response,check,this);
@@ -77,7 +78,43 @@ Result advance(const char* id,const char* path,bool (*checkpoint)(void*),void* c
     if(loaded!=Load::Ready)return deferred("Video storage unavailable");
     char fingerprint[65];
     if(!binding(w.backend.backend,fingerprint))return {Step::Deferred,0,60000,"Backend account required"};
-    if(strcmp(fingerprint,w.record.backendBinding))return rejected("Video account changed; requeue required");
+    namespace accounts=video_upload_accounts;
+    auto access=accounts::access(w.backend,w.record.backendBinding);
+    // Unchanged credentials already identify the explicitly queued destination.
+    // Profile identity is needed to authorize a changed binding, not ordinary
+    // uploads or explicit Send file now on older backends without profile.id.
+    if(strcmp(fingerprint,w.record.backendBinding)) {
+        if(access==accounts::Access::Unavailable)return {Step::Deferred,0,15000,"Checking video account"};
+        if(!w.backend.token[0])return {Step::Deferred,0,60000,"Device registration required"};
+        if(access==accounts::Access::UnknownAccount && w.record.session[0]) {
+            // Legacy v1 records have no verified owner mapping. A successful
+            // Status reply proves this exact session/media belongs to the
+            // current authenticated account/device. Never infer ownership from
+            // a 404, an email/name, or a credential string.
+            char oldBinding[65];strcpy(oldBinding,w.record.backendBinding);
+            strcpy(w.record.backendBinding,fingerprint);
+            const auto proof=w.call(BackendOperation::Status);
+            if(proof.outcome==BackendOutcome::Reply) {
+                if(!accounts::rememberVerifiedLegacy(w.backend,oldBinding))return deferred("Video account identity not saved");
+                access=accounts::Access::SameAccount;
+                if(w.response.state==State::Complete||w.response.state==State::Verifying)return finishReply(w);
+            } else if(!(proof.outcome==BackendOutcome::HttpError && (proof.httpStatus==403||proof.httpStatus==404))) {
+                return backendFailure(w,proof);
+            }
+        }
+        if(access==accounts::Access::Unavailable)return {Step::Deferred,0,15000,"Checking video account"};
+        // Ownership is settled by the media receipt before this runs: the queue
+        // withdraws videos owned by another account and not adopted here. A
+        // different credential binding for another person therefore means this
+        // account owns or adopted the video: start a fresh session for it.
+        if(access!=accounts::Access::SameAccount)access=accounts::Access::Send;
+        if(!w.ready())return cancelled();
+        const auto saved=access==accounts::Access::SameAccount
+            ? reauthorize(id,w.backend.backend)
+            : restart(id,w.record.media.name,w.backend.backend);
+        if(saved!=Save::Saved)return deferred("Video account request not saved");
+        return w.ready()?progress():cancelled();
+    }
     if(!w.record.media.bytes){
         const Identify identified=identify(path,w.record,Work::check,&w);
         if(identified==Identify::Cancelled)return cancelled();

@@ -25,6 +25,15 @@ constexpr uint32_t turnCooldownMs(uint8_t completedTurns) {
                                : 6u * 60u * 60u * 1000u;
 }
 
+// Worker start after admission found internal RAM short (not a busy slot).
+// Waiting rarely defragments the heap, so space retries out: 2, 4, 8, 16, 32,
+// then 60 s. priorDeferrals counts consecutive low-memory deferrals; the
+// caller resets it after any admission.
+static constexpr uint8_t kLowMemoryDeferralSteps = 5;
+constexpr uint32_t lowMemoryAdmissionDelayMs(uint8_t priorDeferrals) {
+    return priorDeferrals >= kLowMemoryDeferralSteps ? 60000u : (2000u << priorDeferrals);
+}
+
 constexpr bool turnExhausted(uint8_t attemptsThisTurn) {
     return attemptsThisTurn >= kAttemptsPerTurn;
 }

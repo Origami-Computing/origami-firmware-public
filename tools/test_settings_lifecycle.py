@@ -37,12 +37,14 @@ Sub s_sub=SUB_MAIN,s_resumeSub=SUB_MAIN;
 bool updateAvailable=false,s_updateNotice=false;
 bool s_valueEditing=false,s_preserveMainSelection=false,s_needRedraw=false;
 int s_sel=0,attempts=0,refreshes=0,viewEntries=0;bool initOk=true;
+bool linked=true;int mainRowCount(){return linked?18:17;}  // Sign out (last row) only while linked
 namespace services {namespace firmware_update {bool settingsUpdateAvailable(){return updateAvailable;}}}
 namespace services {namespace uploads {bool ensureInit(){++attempts;return initOk;}}}
 namespace services {namespace screen_brightness {void discard(){}}}
 namespace hal {namespace display {void markAllDirty(){}}}
 namespace ui {namespace listening_style {void exitPreview(){}} namespace focused_label {void reset(){}}}
 AppPresentation presentationPolicy(){return {};}
+AppPresentation presentation(){return {};}
 namespace ui {namespace home_eyes {void setTapHeartsEnabled(bool enabled){assert(!enabled);}}}
 void updateRecipeLabel(){}
 void updateHapticsLabel(){}
@@ -95,6 +97,11 @@ if modern and 's_updateNotice' in function(source,entry):code+='''
  updateAvailable=true;s_preserveMainSelection=false;kScreenSettingsMain.onEnter();assert(s_updateNotice&&s_sel==-1&&attempts==n);
  updateAvailable=false;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(!s_updateNotice&&s_sel==0&&attempts==n);
 '''
+if 'mainRowCount' in function(source,entry):code+=r"""
+ // Signed out from the last row: the hidden Sign out row is never left selected.
+ linked=false;s_sel=17;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(s_sel==16);
+ linked=true;s_sel=17;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(s_sel==17);
+"""
 code+='puts("PASS Settings activation/uncover/Main return initialization, four category redirects, brightness resume/overlay retention and failed-init retry");}\n'
 with tempfile.TemporaryDirectory() as directory:
  p=Path(directory);(p/'test.cpp').write_text(code)

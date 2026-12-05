@@ -53,8 +53,57 @@ static uint32_t s_headsetCandidateMs = 0;
 static constexpr uint32_t kHeadsetPollMs = 50;
 static constexpr uint32_t kHeadsetDebounceMs = 100;
 
+// Headphone amp state, as last written: "muted" means the HPL/HPR drivers are
+// muted (page 1 regs 40/41 bit 2) AND powered down (page 1 reg 31 bits 7/6),
+// the codec's reset default. The amp is only on while the route includes
+// headphones and I2S TX is running. Listening tests on rev-4 (2026-12-03) showed
+// a powered-but-muted HP driver is itself audible as static in headphones; only
+// powering it down removes it. Power-up/down use the codec's pop-removal timing
+// programmed in configureForPlayback().
+static bool s_hpMuted = true;
+// The resolved output route includes headphones (set by enableHeadphonePath).
+static bool s_hpRouteWanted = false;
+// True while a jack insertion/removal is being debounced; keeps the HP amp off
+// so contact chatter during playback isn't amplified.
+static bool s_jackSettling = false;
+static uint32_t s_hpUnmutes = 0;
+static uint32_t s_hpMutes = 0;
+
 static void outputRouteApplyFromNvs();  // defined below, called from configureForPlayback()
 static void applyOutputRoute();
+
+static bool hpShouldMute() {
+  return !s_hpRouteWanted || !s_txInstalled || s_jackSettling;
+}
+
+// Raw amp write, no state guards. Mute before power-down; power-up before unmute.
+static bool writeHeadphoneAmp(bool off) {
+  if (off) {
+    return s_codec.configureHPL_PGA(0, false) && s_codec.configureHPR_PGA(0, false) &&
+           s_codec.configureHeadphoneDriver(false, false, TLV320_HP_COMMON_1_35V, false);
+  }
+  return s_codec.configureHeadphoneDriver(true, true, TLV320_HP_COMMON_1_35V, false) &&
+         s_codec.configureHPL_PGA(0, true) && s_codec.configureHPR_PGA(0, true);
+}
+
+static void writeHeadphoneMute(bool mute) {
+  if (!s_codecInitialized || s_codecMode != CodecMode::Playback) return;
+  mute = mute || !s_hpRouteWanted;
+  if (mute == s_hpMuted) return;
+  // On a failed write leave s_hpMuted unchanged so the next sync retries.
+  if (writeHeadphoneAmp(mute)) {
+    s_hpMuted = mute;
+    ++(mute ? s_hpMutes : s_hpUnmutes);
+  }
+}
+
+static void syncHeadphoneMute() { writeHeadphoneMute(hpShouldMute()); }
+
+static void setJackSettling(bool settling) {
+  if (settling == s_jackSettling) return;
+  s_jackSettling = settling;
+  syncHeadphoneMute();
+}
 
 static SemaphoreHandle_t s_i2sMutex = nullptr;
 static void ensureI2sMutex() {
@@ -83,6 +132,9 @@ void hardwareReset() {
   s_headsetDetectionReady = false;
   s_headphonesPresent = false;
   s_headsetCandidate = 0xFF;
+  s_jackSettling = false;
+  s_hpMuted = true;  // reset default
+  s_hpRouteWanted = false;
   // rev4: TLV320 ~RESET is on expander P12 (AUDIO_RESET_PIN is -1; GPIO21 is now
   // camera Y7 and must NOT be driven here). Pulse ~RESET low then release.
   hal::io::setAudioReset(true);   // assert (LOW)
@@ -127,10 +179,15 @@ bool configureForPlayback() {
   ok &= s_codec.setChannelVolume(false, 0.0f);  // Left — unity; mixer amp already adds +6 dB
   ok &= s_codec.setChannelVolume(true, 0.0f);   // Right
   
-  // Headphone output
-  ok &= s_codec.configureHeadphoneDriver(false, false, TLV320_HP_COMMON_1_35V, false);
-  ok &= s_codec.configureHPL_PGA(0, true);
-  ok &= s_codec.configureHPR_PGA(0, true);
+  // Headphone output. The amp's power and mute follow hpShouldMute() (on only
+  // while the route includes headphones and I2S TX runs); applyOutputRoute()
+  // below records the route. Pop removal: soft power-up (15 ms) and a 4 ms
+  // output ramp; DAC powers down only after the amps have.
+  ok &= s_codec.configureHeadphonePop(true, TLV320_HP_TIME_15MS, TLV320_RAMP_4MS);
+  const bool hpMute = hpShouldMute();
+  const bool hpOk = writeHeadphoneAmp(hpMute);
+  if (hpOk) s_hpMuted = hpMute;
+  ok &= hpOk;
   // Analog volume codes: lower = louder on HPL/HPR/SPK (see Adafruit basicI2Sconfig; 0 ≈ 0 dB on SPK).
   ok &= s_codec.setHPLVolume(true, 4);
   ok &= s_codec.setHPRVolume(true, 4);
@@ -165,6 +222,7 @@ bool configureHeadsetDetection() {
          s_codec.setGPIO1Mode(TLV320_GPIO1_INT1);
   s_headsetPollMs = millis();
   s_headsetCandidate = 0xFF;
+  setJackSettling(false);
   return s_headsetDetectionReady;
 }
 
@@ -198,6 +256,11 @@ bool readRegister(uint8_t page, uint8_t reg, uint8_t* value) {
 uint32_t codecConfigGeneration() {
   return s_codecConfigGeneration;
 }
+
+HeadphoneMuteStats headphoneMuteStats() {
+  return {s_hpMuted, s_hpUnmutes, s_hpMutes};
+}
+
 
 static void applyPlaybackAfterMic() {
   if (s_codecInitialized) {
@@ -246,6 +309,9 @@ void invalidateForWake() {
   // I2S driver and clear every cache flag so the next sound does a full re-init:
   //   ensurePlaybackCodec(): !codecReady() -> hardwareReset() + initCodec();
   //   bumped codecConfigGeneration -> sfx_voice re-runs configureForPlayback().
+  // Mute the HP amp first: until the next sound re-inits the codec it would
+  // otherwise sit powered and unmuted on a clockless DAC.
+  writeHeadphoneMute(true);
   if (s_txInstalled || s_micInstalled) {
     i2s_stop(I2S_NUM_0);
     i2s_driver_uninstall(I2S_NUM_0);
@@ -257,6 +323,8 @@ void invalidateForWake() {
   s_headsetDetectionReady = false;
   s_headphonesPresent = false;
   s_headsetCandidate = 0xFF;
+  s_jackSettling = false;
+  s_hpRouteWanted = false;
   s_codecMode = CodecMode::Unknown;
   ++s_codecConfigGeneration;
 }
@@ -283,18 +351,17 @@ void setSpeakerEnabled(bool on) {
   }
 }
 
+// Selects whether the route includes headphones. The amp itself is powered only
+// while TX runs (see hpShouldMute); this just records intent and resyncs.
 static void enableHeadphonePath(bool on) {
   if (retirementPending()) return;
   if (!s_codecInitialized) return;
+  s_hpRouteWanted = on;
   if (on) {
-    s_codec.configureHeadphoneDriver(true, true, TLV320_HP_COMMON_1_35V, false);
-    s_codec.configureHPL_PGA(0, true);
-    s_codec.configureHPR_PGA(0, true);
     s_codec.setHPLVolume(true, 4);
     s_codec.setHPRVolume(true, 4);
-  } else {
-    s_codec.configureHeadphoneDriver(false, false, TLV320_HP_COMMON_1_35V, false);
   }
+  syncHeadphoneMute();
 }
 
 static void applyOutputRoute() {
@@ -345,6 +412,7 @@ void serviceOutputRoute(uint32_t nowMs) {
   const uint8_t status = headsetStatus();
   if (status != 0 && status != 1 && status != 3) {
     s_headsetCandidate = 0xFF;
+    setJackSettling(false);
     return;
   }
   // Both 3-pole headphones and 4-pole headsets select Aux. Require a stable
@@ -353,16 +421,22 @@ void serviceOutputRoute(uint32_t nowMs) {
   if (present != s_headsetCandidate) {
     s_headsetCandidate = present;
     s_headsetCandidateMs = nowMs;
+    // Mute while a change from the current state is being debounced.
+    setJackSettling((present != 0) != s_headphonesPresent);
     return;
   }
   if ((uint32_t)(nowMs - s_headsetCandidateMs) < kHeadsetDebounceMs ||
       s_headphonesPresent == (present != 0)) return;
   s_headphonesPresent = present != 0;
+  s_jackSettling = false;  // re-synced by applyOutputRoute() or below
   if (s_outputRoute == OutputRoute::Auto) {
     applyOutputRoute();
     Serial.printf("[hal_audio] auto -> %s (jack=%u)\n",
                   s_headphonesPresent ? "aux" : "speaker", status);
   }
+  syncHeadphoneMute();
+  Serial.printf("[hal_audio] jack %s (status=%u) hp=%s\n",
+                s_headphonesPresent ? "in" : "out", status, s_hpMuted ? "muted" : "live");
 }
 
 static void outputRouteApplyFromNvs() {
@@ -557,6 +631,7 @@ bool txBegin(uint32_t sampleRate) {
 
   // Ensure RX/TX are not installed from any prior mode.
   if (s_micInstalled || s_txInstalled) {
+    writeHeadphoneMute(true);  // BCLK is about to stop
     i2s_stop(I2S_NUM_0);
     i2s_driver_uninstall(I2S_NUM_0);
     s_micInstalled = false;
@@ -648,6 +723,8 @@ bool txBegin(uint32_t sampleRate) {
     s_txDmaOffset = 0;
     ++s_txGeneration;
     unlockI2s();
+    // BCLK is running again; the DAC PLL relocks within the first (zeroed) DMA buffers.
+    syncHeadphoneMute();
     return true;
   }
 
@@ -692,6 +769,7 @@ void txEnd() {
     return;
   }
   if (s_txInstalled) {
+    writeHeadphoneMute(true);  // mute before BCLK (the DAC PLL's clock) stops
     i2s_stop(I2S_NUM_0);
     i2s_driver_uninstall(I2S_NUM_0);
     s_txInstalled = false;
