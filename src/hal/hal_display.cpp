@@ -295,6 +295,12 @@ TFT_eSprite& canvas() {
 void markDirtyRect(int x,int y,int w,int h) { s_dirty.add(x,y,w,h); }
 void markDirty(int y, int h) { markDirtyRect(0,y,kCanvasW,h); }
 void markAllDirty() { markDirtyRect(0,0,kCanvasW,kCanvasH); }
+static_assert(kDirtyBandHeight == DirtyBands::BandHeight, "dirty band height");
+bool dirtyBand(int band, int& left, int& right) {
+  if (band < 0 || band >= DirtyBands::Count || !(s_dirty.bits & (uint32_t(1) << band))) return false;
+  left = s_dirty.left[band]; right = s_dirty.right[band];
+  return true;
+}
 
 static void (*s_flushService)() = nullptr;
 void setFlushService(void (*service)()) { s_flushService=service; }

@@ -97,6 +97,9 @@ int main(){
  item.status=QSTATUS_FAILED;strcpy(item.lastError,"HTTP 413");assert(q.saveManifestUnlocked());
  UploadQueue failedBoot;assert(failedBoot.loadManifestUnlocked()&&failedBoot.m_count==1);
  assert(failedBoot.m_items[0].status==QSTATUS_FAILED&&!strcmp(failedBoot.m_items[0].lastError,"HTTP 413"));
+ for(const char* reason:{"Video account changed; requeue required","Video account review required","Video kept for previous account"}){
+ item.status=QSTATUS_FAILED;strcpy(item.lastError,reason);assert(q.saveManifestUnlocked());UploadQueue migrated;
+ assert(migrated.loadManifestUnlocked()&&migrated.m_items[0].status==QSTATUS_PENDING&&!migrated.m_items[0].lastError[0]);}
  printf("PASS actual manifest: %zu cut boundaries, %d I/O failures, short writes, recovery and counters\n",snapshots.size(),saveOps);
 }
 '''

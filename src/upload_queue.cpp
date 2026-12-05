@@ -3,6 +3,7 @@
 #include "services/media_upload_index.h"
 #include "services/media_upload_progress.h"
 #include "services/gallery_receipt.h"
+#include "services/video_upload_accounts.h"
 
 #include <ArduinoJson.h>
 #include <SD.h>
@@ -15,6 +16,7 @@
 #include <new>
 
 #include "core/secrets.h"
+#include "core/device_id.h"
 #include "core/board_time.h"
 #include "core/upload_receipt.h"
 #include "core/watchdog.h"
@@ -200,6 +202,12 @@ bool UploadQueue::loadManifestFileUnlocked(const char* path) {
         it.status        = (QueueItemStatus)(obj["status"] | 0);
         it.deleteAfterUpload = strcmp(it.type,"video") ? (obj["deleteAfterUpload"] | true) : false;
         strlcpy(it.lastError, obj["error"] | "", sizeof(it.lastError));
+        if(!strcmp(it.type,"video") && it.status==QSTATUS_FAILED &&
+           (!strcmp(it.lastError,"Video account changed; requeue required") ||
+            !strcmp(it.lastError,"Video account review required") ||
+            !strcmp(it.lastError,"Video kept for previous account"))) {
+            it.status=QSTATUS_PENDING;it.attempts=0;it.lastError[0]=0;
+        }
 
         // Reset items stuck in UPLOADING state (interrupted by reboot OR by
         // the worker dying mid-upload). They'll be re-attempted on next tick.
@@ -302,6 +310,8 @@ uint32_t UploadQueue::generatePath(const char* prefix, const char* ext,
 // Enqueue
 // ---------------------------------------------------------------------------
 
+static bool receiptBacked(const char* path) {return services::gallery_receipt::tracked(path);}
+
 bool UploadQueue::enqueue(const char* type, const char* filePath,
                           const char* mimeType, bool deleteAfterUpload, uint32_t capturedAtUnix, bool automatic) {
     if (!type || !filePath || !mimeType || !m_initialized) return false;
@@ -317,8 +327,26 @@ bool UploadQueue::enqueue(const char* type, const char* filePath,
         if(!name[0]||strnlen(name,sizeof(QueueItem::id))>=sizeof(QueueItem::id))return false;
         if(!strcasecmp(name,m_inFlightId))return false;
         for(int i=0;i<m_count;++i)if(!strcasecmp(m_items[i].id,name))return false;
-        if (automatic ? (services::gallery_receipt::confirmed(filePath) || services::gallery_receipt::suppressed(filePath)) :
-                        !services::gallery_receipt::clearSuppression(filePath)) return false;
+        if (automatic) {
+            // Discovery/index refill: only this account's (or unowned) media that
+            // is not delivered, declined, held or another account's.
+            if (services::gallery_receipt::suppressed(filePath)) return false;
+            if (receiptBacked(filePath)) {
+                const auto owner = services::gallery_receipt::classify(filePath, false);
+                if (owner != services::gallery_receipt::Ownership::Mine &&
+                    owner != services::gallery_receipt::Ownership::Unowned) return false;
+            }
+        } else {
+            if (!services::gallery_receipt::clearSuppression(filePath)) return false;
+            // A manual send is consent for the current account; signed out it
+            // only records "no owner" (the first account to sign in claims it).
+            if (receiptBacked(filePath)) {
+                const bool recorded = core::secrets::backendConfig().apiKey[0]
+                    ? services::gallery_receipt::claim(filePath)
+                    : services::gallery_receipt::recordOwnerAtCapture(filePath);
+                if (!recorded) Serial.printf("[queue] receipt not updated for %s; worker will re-check\n", filePath);
+            }
+        }
         if(!services::media_upload_index::remember(type,filePath,mimeType,deleteAfterUpload,capturedAtUnix))return false;
         if (m_count >= UPLOAD_QUEUE_MAX_ITEMS) return true; // Durable overflow accepted.
 
@@ -383,7 +411,22 @@ void UploadQueue::tick() {
     // for a full cooldown. Local plain-HTTP fixtures do not require a clock.
     if (!core::time::isSynced() &&
         strncmp(core::secrets::backendConfig().url, "https://", 8) == 0) return;
+    // Gallery media waits for the account identity (/api/profile, or the key ->
+    // account record on SD). Without it a receipt naming another tag is undecided:
+    // every start deferred the head item, stopped net_poll (the only thing that asks
+    // for the identity) and spawned the 12 KiB worker stack again, every 5 s (COM20,
+    // 2026-12-03: 39 photos stuck, internal heap fragmented). Fixtures without
+    // receipts (local test servers) are not gated.
+    if (nextRunnableIsGalleryMedia() && !services::video_upload_accounts::identityKnown()) return;
     startWorker();
+}
+
+bool UploadQueue::nextRunnableIsGalleryMedia() {
+    MutexGuard g(m_mutex);
+    if (!g.taken || !m_items) return false;
+    const int forced = forcedIndexUnlocked();
+    const int index = forced >= 0 ? forced : findRunnableIndexUnlocked(millis());
+    return index >= 0 && receiptBacked(m_items[index].filePath);
 }
 
 // ---------------------------------------------------------------------------
@@ -449,9 +492,19 @@ void UploadQueue::workerLoop() {
 // Network I/O happens with NO mutex held.
 // ---------------------------------------------------------------------------
 
+// Gallery media that discovery also counts (photos and videos it may queue);
+// the status bar subtracts these so the discovery backlog is never counted twice.
+static bool isGalleryMedia(const QueueItem& item) {
+    return !item.deleteAfterUpload && (!strncmp(item.filePath,"/photos/",8) || !strncmp(item.filePath,"/videos/",8));
+}
+
 bool UploadQueue::processOnePending() {
     QueueItem snapshot;
     bool have = false;
+
+    // Signed out: nothing to upload to. Items stay queued and untouched (no
+    // attempt, no error) until an account is linked; the worker then retires.
+    if (!core::secrets::backendConfig().apiKey[0]) return false;
 
     // 1) Snapshot the next eligible item under the mutex.
     {
@@ -508,7 +561,7 @@ bool UploadQueue::processOnePending() {
         }
         if (!live) { m_resetAfterFlight=false; return true; } // cancelled mid-upload
 
-        const char* kinds[] = {"http", "transfer", "file", "prerequisite", "interrupted", "progress"};
+        const char* kinds[] = {"http", "transfer", "file", "prerequisite", "interrupted", "progress", "withdrawn"};
         const bool succeeded = result.kind == UploadResultKind::HttpResponse &&
                                result.httpCode >= 200 && result.httpCode < 300;
         const bool charged = result.attemptStarted &&
@@ -533,6 +586,15 @@ bool UploadQueue::processOnePending() {
             snprintf(m_lastStatus, sizeof(m_lastStatus), "%s paused", live->id);
             saveManifestUnlocked();
             return false;
+        }
+
+        if (result.kind == UploadResultKind::Withdrawn) {
+            // Another account's media: drop the request, never the original.
+            Serial.printf("[queue] %s owned by another account; withdrawn without upload\n", live->id);
+            snprintf(m_lastStatus, sizeof(m_lastStatus), "%s withdrawn", live->id);
+            removeItemAtUnlocked(liveIdx);
+            saveManifestUnlocked();
+            return true;
         }
 
         if (result.kind == UploadResultKind::Progress) {
@@ -582,7 +644,7 @@ bool UploadQueue::processOnePending() {
             Serial.printf("[queue] %s uploaded OK (%d)\n", live->id, result.httpCode);
             snprintf(m_lastStatus, sizeof(m_lastStatus), "%s uploaded OK", live->id);
             ++m_confirmedCount;
-            if(!strncmp(live->filePath,"/photos/",8) && !live->deleteAfterUpload) ++m_confirmedPhotos;
+            if(isGalleryMedia(*live)) ++m_confirmedPhotos;
             if (!strcmp(m_deliveryPath,live->filePath)) m_deliveryConfirmed=true;
             deleteFileIfOwnedUnlocked(*live);
             removeItemAtUnlocked(liveIdx);
@@ -669,7 +731,7 @@ UploadQueue::UploadResult UploadQueue::uploadWithGalleryReceipt(QueueItem& item)
     const bool video = strcmp(item.type,"video")==0;
     // Dispatch before entering the multipart implementation: its large local
     // buffers must not remain on the worker stack during the video TLS handshake.
-    if(item.deleteAfterUpload || (strcmp(item.type,"image") && strcmp(item.type,"video"))) {
+    if(item.deleteAfterUpload || !receiptBacked(item.filePath)) {
         const auto result=video ? doVideoUpload(item) : doUpload(item);
         if(result.kind==UploadResultKind::HttpResponse&&result.httpCode>=200&&result.httpCode<300&&
            !services::media_upload_index::forget(item.filePath)) {
@@ -679,19 +741,53 @@ UploadQueue::UploadResult UploadQueue::uploadWithGalleryReceipt(QueueItem& item)
         return result;
     }
     const auto revision=core::secrets::backendRequest().revision;
-    char binding[65];
     size_t bytes=0;
     uint32_t modified=0;
-    const bool identified=services::video_upload::binding(core::secrets::backendConfig(),binding)
-        && hal::sd::fileInfo(item.filePath,bytes,modified);
-    if(!identified || !bytes) {
+    using Ownership=services::gallery_receipt::Ownership;
+    // Re-read the receipt right before sending. Covers items queued before an
+    // account change, items left queued by older firmware, and the same file
+    // queued twice; the queue never sends media the current account may not have.
+    Ownership owner=hal::sd::fileInfo(item.filePath,bytes,modified) && bytes
+        ? services::gallery_receipt::classify(item.filePath,true) : Ownership::Unavailable;
+    // Videos queued by older firmware have no owner line, but their resume record
+    // names the account that queued them (and any old Send/Keep answer).
+    if(owner==Ownership::Unowned && video) {
+        services::video_upload::Resume resume;
+        if(services::video_upload::load(item.id,resume)==services::video_upload::Load::Ready)
+            owner=services::gallery_receipt::adoptLegacyRequest(item.filePath,resume.backendBinding);
+    }
+    if(owner==Ownership::Unavailable) {
         strlcpy(item.lastError,"Cannot identify upload original",sizeof(item.lastError));
         return {UploadResultKind::GlobalDeferral,0,false,5000};
+    }
+    if(owner==Ownership::Foreign || owner==Ownership::Declined) {
+        // The adoption prompt (or Settings) decides; the original stays on SD.
+        if(!services::media_upload_index::forget(item.filePath)) {
+            strlcpy(item.lastError,"Cannot retire pending request",sizeof(item.lastError));
+            return {UploadResultKind::GlobalDeferral,0,false,5000};
+        }
+        strlcpy(item.lastError,"Owned by another account",sizeof(item.lastError));
+        return {UploadResultKind::Withdrawn,0,false,0};
+    }
+    if(owner==Ownership::Unowned && !services::gallery_receipt::claimUnowned(item.filePath)) {
+        strlcpy(item.lastError,"Cannot record media owner",sizeof(item.lastError));
+        return {UploadResultKind::GlobalDeferral,0,false,5000};
+    }
+    // Already delivered to this account: retire without transmitting it. Videos
+    // are not short-circuited: their admission request returns the existing
+    // receipt before any media bytes, and they own resume records.
+    if(owner==Ownership::SentHere && !video) {
+        if(!services::media_upload_index::forget(item.filePath)) {
+            strlcpy(item.lastError,"Cannot retire pending request",sizeof(item.lastError));
+            return {UploadResultKind::GlobalDeferral,0,false,5000};
+        }
+        Serial.printf("[queue] %s already delivered to this account; retired without upload\n",item.id);
+        return {UploadResultKind::HttpResponse,200,false,0};
     }
     const auto result=video ? doVideoUpload(item) : doUpload(item);
     if(result.kind==UploadResultKind::HttpResponse && result.httpCode>=200 &&
        result.httpCode<300 && (revision!=core::secrets::backendRequest().revision ||
-       !services::gallery_receipt::remember(item.filePath,binding,bytes,modified)||
+       !services::gallery_receipt::remember(item.filePath,bytes,modified)||
        !services::media_upload_index::forget(item.filePath))) {
         strlcpy(item.lastError,"Cannot persist upload receipt",sizeof(item.lastError));
         return {UploadResultKind::GlobalDeferral,0,false,5000};
@@ -858,10 +954,12 @@ UploadQueue::UploadResult UploadQueue::doUpload(QueueItem& item) {
     };
     char headers[640];
     const int headerLen = snprintf(headers, sizeof(headers),
-        "POST %s HTTP/1.1\r\nHost: %s\r\nX-Api-Key: %s\r\n"
+        "POST %s HTTP/1.1\r\nHost: %s\r\nX-Api-Key: %s\r\nX-Device-Id: %s\r\n"
         "Accept-Language: en\r\nContent-Type: multipart/form-data; boundary=%s\r\n"
         "Content-Length: %u\r\nConnection: close\r\n\r\n",
-        endpoint, host, liveKey, boundary, (unsigned)contentLength);
+        // X-Device-Id lets the backend count an upload as this Kami checking in;
+        // uploads hold the network slot, so the heartbeat waits behind them.
+        endpoint, host, liveKey, core::device::id(), boundary, (unsigned)contentLength);
     bool envelopeOk = headerLen > 0 && headerLen < (int)sizeof(headers) &&
         preambleLen > 0 && preambleLen < 512 &&
         postambleLen > 0 && postambleLen < (int)sizeof(postamble) &&
@@ -1110,31 +1208,53 @@ UploadQueue::View UploadQueue::view(const char* preferredId, int fallbackIndex) 
     return v;
 }
 
+static void clearRetryState(QueueItem& item) {
+    item.attempts=0; item.attemptsThisTurn=0;
+    item.lastAttemptAt=0; item.nextEligibleAt=0; item.lastError[0]=0;
+    if(item.status!=QSTATUS_UPLOADING) item.status=QSTATUS_PENDING;
+}
+
 UploadQueue::ForceResult UploadQueue::forceSend(const char* id) {
     MutexGuard g(m_mutex);
     if (!g.taken || !id || !id[0]) return ForceResult::Missing;
     for(int i=0;i<m_count;++i) {
         QueueItem& item=m_items[i];
         if(strcmp(item.id,id)) continue;
-        if(item.status==QSTATUS_UPLOADING) return ForceResult::AlreadyUploading;
+        if(item.status==QSTATUS_UPLOADING || !strcmp(item.id,m_inFlightId)) return ForceResult::AlreadyUploading;
         if(forcedIndexUnlocked()>=0 && strcmp(m_forcedItemId,id)) return ForceResult::Busy;
+        const QueueItem previous=item;
+        if(!strcmp(item.type,"video")) {
+            const auto backend=core::secrets::backendConfig();
+            if(!backend.apiKey[0])return ForceResult::AccountRequired;
+            if(services::video_upload::restart(item.id,item.fileName,backend)!=services::video_upload::Save::Saved)
+                return ForceResult::StorageUnavailable;
+            clearRetryState(item);
+        }
         item.status=QSTATUS_PENDING;
+        if(!saveManifestUnlocked()) {item=previous;return ForceResult::StorageUnavailable;}
         strlcpy(m_forcedItemId,id,sizeof(m_forcedItemId));
         m_nextWorkerStartAt=0;
         snprintf(m_lastStatus,sizeof(m_lastStatus),"Force send requested: %s",id);
         Serial.printf("[queue-control] force item=%s lifetime=%u turn=%u paused=%u\n",
                       id,item.attempts,item.attemptsThisTurn,m_uploadPaused.load());
-        saveManifestUnlocked();
         notifyWorker();
         return ForceResult::Scheduled;
     }
     return ForceResult::Missing;
 }
 
-static void clearRetryState(QueueItem& item) {
-    item.attempts=0; item.attemptsThisTurn=0;
-    item.lastAttemptAt=0; item.nextEligibleAt=0; item.lastError[0]=0;
-    if(item.status!=QSTATUS_UPLOADING) item.status=QSTATUS_PENDING;
+void UploadQueue::retryAccountWaits() {
+    MutexGuard g(m_mutex);if(!g.taken||!m_items)return;
+    bool changed=false;
+    for(int i=0;i<m_count;++i) {
+        auto& item=m_items[i];
+        if(strcmp(item.type,"video")||item.status!=QSTATUS_FAILED)continue;
+        if(strcmp(item.lastError,"Video account changed; requeue required")&&
+           strcmp(item.lastError,"Video account review required")&&
+           strcmp(item.lastError,"Video kept for previous account"))continue;
+        clearRetryState(item);changed=true;
+    }
+    if(changed){saveManifestUnlocked();notifyWorker();}
 }
 
 bool UploadQueue::resetRetryHistory() {
@@ -1278,13 +1398,16 @@ UploadQueue::Counts UploadQueue::countsUnlocked() const {
     result.confirmedPhotos = m_confirmedPhotos;
     result.total = m_count;
     for (int i = 0; i < m_count; i++) {
-        if(!strncmp(m_items[i].filePath,"/photos/",8) && !m_items[i].deleteAfterUpload) ++result.photos;
+        if(isGalleryMedia(m_items[i])) ++result.photos;
+        const bool erred = m_items[i].lastError[0] && strncmp(m_items[i].lastError,"Aborted",7);
         if (m_items[i].status == QSTATUS_PENDING) {
             ++result.pending;
-            if (m_items[i].lastError[0] && strncmp(m_items[i].lastError,"Aborted",7))
-                ++result.retrying;
+            if (erred) ++result.retrying;
         }
         if (m_items[i].status == QSTATUS_UPLOADING) ++result.active;
+        // An in-flight retry keeps its previous error until it succeeds.
+        if (erred && (m_items[i].status == QSTATUS_PENDING || m_items[i].status == QSTATUS_UPLOADING))
+            ++result.stalled;
         if (m_items[i].status == QSTATUS_FAILED) ++result.failed;
     }
     return result;
@@ -1374,12 +1497,22 @@ bool UploadQueue::startWorker() {
   portEXIT_CRITICAL(&m_workerMux);
   m_nextWorkerStartAt = 0;
 
-  if (m_networkAcquire && !m_networkAcquire(8000)) {
-    m_nextWorkerStartAt = now + 2000u;
-    Serial.println("[queue] Network resources busy; worker start deferred");
+  const NetworkAdmission admission =
+      m_networkAcquire ? m_networkAcquire(8000) : NetworkAdmission::Acquired;
+  if (admission != NetworkAdmission::Acquired) {
+    uint32_t delayMs = 2000u;
+    if (admission == NetworkAdmission::LowMemory) {
+      delayMs = upload_queue_policy::lowMemoryAdmissionDelayMs(m_lowMemoryDeferrals);
+      if (m_lowMemoryDeferrals < upload_queue_policy::kLowMemoryDeferralSteps) ++m_lowMemoryDeferrals;
+      Serial.printf("[queue] Upload deferred for memory; retry in %u ms\n", (unsigned)delayMs);
+    } else {
+      Serial.println("[queue] Network resources busy; worker start deferred");
+    }
+    m_nextWorkerStartAt = now + delayMs;
     retireWorker();
     return false;
   }
+  m_lowMemoryDeferrals = 0;
   m_networkHeld = m_networkAcquire != nullptr;
   Serial.printf("[queue] Network lease memory: intFree=%u intLargest=%u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -1612,9 +1745,8 @@ UploadQueue::VideoEnqueue UploadQueue::enqueueVideo(const char* filePath) {
             auto& item=m_items[i];
             if(strcasecmp(item.id,name))continue;
             if(strcmp(item.type,"video")||strcmp(item.filePath,filePath))return VideoEnqueue::Invalid;
-            char expected[65];memcpy(expected,record.backendBinding,sizeof(expected));
             if(load(name,record)!=Load::Ready)return VideoEnqueue::StorageUnavailable;
-            if (strcmp(record.backendBinding, expected)) return VideoEnqueue::AccountChanged;
+            // Worker verifies stable ownership or requests the one-time decision.
             if (item.status != QSTATUS_FAILED) return VideoEnqueue::AlreadyQueued;
             const QueueItem previous = item;
             clearRetryState(item);

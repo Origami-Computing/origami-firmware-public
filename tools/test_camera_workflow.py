@@ -64,9 +64,10 @@ struct VideoRecording{
  struct Stats{unsigned unique=3,maxChunkWriteMs=1,maxQueued=1;};
  Stats captureStats(){return{};}Stats writerStats(){return{};}Stats submissionStats(){return{};}
  unsigned frames(){return 3;}unsigned repeatedFrames(){return 0;}unsigned audioSamples(){return 100;}unsigned dropped(){return 0;}
- const char* path(){return "/clip.avi";}
+ const char* path(){return "/clip.avi";}const char* error(){return "";}
 };}
 namespace photos{struct Target{unsigned sequence=0,capturedAtUnix=0;char path[64]={};};}
+namespace gallery_receipt{bool recordOwnerAtCapture(const char* p){trace+=std::string("owner:")+p+";";return true;}}
 namespace uploads{bool ensureInit(){return true;}struct Queue{void enqueueVideo(const char*){trace+="queue;";}};Queue& queue(){static Queue q;return q;}}
 }
 services::camera::VideoRecording recorder;
@@ -130,7 +131,7 @@ int main(){
   assert(clipActive&&trace=="white;flush;start;clear;flush;acquire;"&&session.lastHd==hd&&session.lastMic==audio);
   release();assert(clipActive&&!recorder.stops);press();release();assert(recorder.stops==1&&stopping);
   recorder.active=false;tick(0);assert(!clipActive);
-  assert(trace=="white;flush;start;clear;flush;acquire;stop-request;close;queue;white;flush;stop;clear;flush;open;restore;");
+  assert(trace=="white;flush;start;clear;flush;acquire;stop-request;close;owner:/clip.avi;queue;white;flush;stop;clear;flush;open;restore;");
   trace.clear();tick(0);assert(trace.empty());
  }
  reset();startOk=false;press();clockMs+=1200;tick(0);release();assert(!clipActive);

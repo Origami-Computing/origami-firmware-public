@@ -1,3 +1,4 @@
+#include "services/gallery_receipt.h"
 #include "apps/cine_camera_app.h"
 #include "sfx/camera_shutter.h"
 #include "sfx/recording.h"
@@ -90,10 +91,16 @@ bool finishClip() {
                 (unsigned long)recorder.frames(), (unsigned long)recorder.repeatedFrames(),
                 (unsigned long)recorder.audioSamples(), (unsigned long)recorder.dropped());
   const bool saved = recorder.state() == services::camera::VideoRecording::State::Saved;
+  // Owner = account signed in when the clip was saved (or none signed out), as for
+  // photos. Without it a clip left unsent at an account switch looked unowned and the
+  // next account claimed it. Recorded here on the UI task: the receipt code does not
+  // fit the 4 KB video_write stack (found 2026-12-03: crash when a clip finished).
+  if (saved && !services::gallery_receipt::recordOwnerAtCapture(recorder.path()))
+    Serial.printf("[camera-clip] owner not recorded for %s; first account to check claims it\n", recorder.path());
   if (saved && services::uploads::ensureInit())
     services::uploads::queue().enqueueVideo(recorder.path());
-  Serial.printf("[camera-clip] saved=%u frames=%lu path=%s\n", saved,
-                (unsigned long)recorder.frames(), recorder.path());
+  Serial.printf("[camera-clip] saved=%u frames=%lu path=%s error=\"%s\"\n", saved,
+                (unsigned long)recorder.frames(), recorder.path(), saved ? "" : recorder.error());
   clipActive = stopping = false;
   lastCameraActivityAt = millis();
   return saved;

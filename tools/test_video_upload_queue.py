@@ -16,6 +16,7 @@ code=r'''
 #include <functional>
 enum QueueItemStatus:uint8_t {QSTATUS_PENDING,QSTATUS_UPLOADING,QSTATUS_COMPLETED,QSTATUS_FAILED};
 uint32_t now=100;uint32_t millis(){return now;}
+size_t strlcpy(char* dst,const char* src,size_t cap){size_t n=strlen(src);if(cap){size_t copy=n<cap-1?n:cap-1;memcpy(dst,src,copy);dst[copy]=0;}return n;}
 bool locked=false;int feeds=0,yields=0;
 struct MutexGuard {bool taken=true;MutexGuard(int){assert(!locked);locked=true;}~MutexGuard(){locked=false;}};
 void vTaskDelay(int n){assert(!locked&&n==1);++yields;now+=n;}
@@ -23,12 +24,13 @@ namespace core {namespace watchdog {void feed(){++feeds;}}}
 '''+block(header,'struct QueueItem {')+';\nclass UploadQueue {public:\n'+block(header,'    enum class UploadResultKind')+';\n'+block(header,'    struct UploadResult {')+r''';
  QueueItem m_items[2]{};int m_count=1,m_mutex=0;bool m_workerStop=false,m_uploadPaused=false;
  UploadResult doVideoUpload(QueueItem&);
+ void reportProgress(const char*,uint32_t,uint32_t){}
 };
 '''+block(source,'UploadQueue::UploadResult UploadQueue::doVideoUpload(')+r'''
 using namespace services::video_upload;
 Result next{Step::Progress,204,250,"fixture"};std::function<void()> during;
 namespace services {namespace video_upload {
-Result advance(const char* id,const char* path,bool (*check)(void*),void* context){
+Result advance(const char* id,const char* path,bool (*check)(void*),void* context,ProgressFn progress){
  assert(!strcmp(id,"VID_test.avi")&&!strcmp(path,"/videos/VID_test.avi"));
  if(!check(context))return {Step::Cancelled,0,0,"paused"};
  if(during)during();now+=11;

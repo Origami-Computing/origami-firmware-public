@@ -71,6 +71,12 @@ class UploadQueue {public:
 '''
 if not args.source_ref:
     code = code.replace('#include <cassert>', '#include <cassert>\n#include <atomic>\n#include <thread>\n#include <mutex>\n#include <chrono>')
+    # Current admission returns an outcome and backs off low-memory deferrals
+    # with the production policy header (pure; no hardware dependencies).
+    code = code.replace('namespace upload_queue_policy {bool deadlinePending(uint32_t now,uint32_t deadline){return deadline&&int32_t(now-deadline)<0;}}',
+                        '#include "upload_queue_policy.h"')
+    code = code.replace('bool (*m_networkAcquire)(uint32_t)=nullptr;',
+                        'enum class NetworkAdmission:uint8_t{Acquired,Busy,LowMemory};\n NetworkAdmission (*m_networkAcquire)(uint32_t)=nullptr;uint8_t m_lowMemoryDeferrals=0;')
     code = code.replace('unsigned now=0,staleNotifications=0,releases=0;', 'std::atomic<unsigned> now{0}; unsigned staleNotifications=0,releases=0; bool spawnFails=false; std::atomic<bool> publicationWait{false};')
     code = code.replace('bool alive=true;', 'std::atomic<bool> alive{true};')
     code = code.replace('task={};','task.alive=true;')
@@ -121,7 +127,7 @@ if not args.source_ref:
     code = code[:code.index('void reset(){')] + r'''
 void reset(){task.alive=true;now=0;staleNotifications=releases=0;current=nullptr;duringSpawn=beforeNotify=nullptr;spawnFails=false;publicationWait=false;}
 void run(UploadQueue& q){current=&task;q.workerLoop();}
-void lease(UploadQueue& q){q.m_networkAcquire=[](uint32_t){return true;};q.m_networkRelease=[](){++releases;};}
+void lease(UploadQueue& q){q.m_networkAcquire=[](uint32_t){return UploadQueue::NetworkAdmission::Acquired;};q.m_networkRelease=[](){++releases;};}
 int main(){
  reset();UploadQueue first;lease(first);std::thread worker;
  duringSpawn=[&]{worker=std::thread([&]{run(first);});while(!publicationWait)std::this_thread::yield();assert(task.alive&&first.workerRunning());};
@@ -147,7 +153,7 @@ int main(){
  puts("PASS spawn failure releases once and permits later retry");
 
  reset();UploadQueue fifth;lease(fifth);
- fifth.m_networkAcquire=[](uint32_t){return false;};
+ fifth.m_networkAcquire=[](uint32_t){return UploadQueue::NetworkAdmission::Busy;};
  assert(!fifth.startWorker()&&!fifth.workerRunning()&&releases==0);
  assert(fifth.stopWorkerForVoice(0)&&fifth.m_uploadPaused);
  assert(!fifth.startWorker());
@@ -157,14 +163,26 @@ int main(){
  duringSpawn=nullptr;
  // Check admission before task creation, while network acquisition still owns it.
  static UploadQueue* admitting=nullptr;admitting=&sixth;
- sixth.m_networkAcquire=[](uint32_t){assert(admitting->workerRunning());assert(!admitting->stopWorkerForVoice(0));return true;};
+ sixth.m_networkAcquire=[](uint32_t){assert(admitting->workerRunning());assert(!admitting->stopWorkerForVoice(0));return UploadQueue::NetworkAdmission::Acquired;};
  assert(sixth.startWorker());run(sixth);assert(releases==1);
  puts("PASS network acquisition is visible to stop before a task exists");
+
+ reset();UploadQueue seventh;lease(seventh);
+ seventh.m_networkAcquire=[](uint32_t){return UploadQueue::NetworkAdmission::LowMemory;};
+ const unsigned expected[]={2000,4000,8000,16000,32000,60000,60000};
+ for(unsigned delay:expected){
+  assert(!seventh.startWorker()&&!seventh.workerRunning()&&releases==0);
+  assert(seventh.m_nextWorkerStartAt==now+delay);
+  assert(!seventh.startWorker());  // Deadline still pending; no admission attempt.
+  now=now+delay;
+ }
+ lease(seventh);assert(seventh.startWorker()&&seventh.m_lowMemoryDeferrals==0);run(seventh);assert(releases==1);
+ puts("PASS low-memory admission backs off 2-32 s then 60 s, leaves no worker, resets after admission");
 }
 '''
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory)
     (path / 'probe.cpp').write_text(code)
-    subprocess.run(['c++', '-std=c++14', '-pthread', '-fsanitize='+('thread' if args.thread_sanitizer else 'address,undefined'),
+    subprocess.run(['c++', '-std=c++14', '-pthread', '-I', str(ROOT / 'include'), '-fsanitize='+('thread' if args.thread_sanitizer else 'address,undefined'),
                     str(path / 'probe.cpp'), '-o', str(path / 'probe')], check=True)
     subprocess.run([str(path / 'probe')], check=True, timeout=30)

@@ -31,8 +31,14 @@ struct {void println(const char*){}template<class...T>void printf(const char*,T.
 struct {bool exists(const char*){return mounted;}}SD;
 namespace hal {namespace sd {bool fileInfo(const char*,size_t& bytes,uint32_t& modified){bytes=fileBytes;modified=1;return mounted;}}}
 namespace core {namespace secrets {BackendConfig backendConfig(){return backend;}}}
-bool receipt=false,hold=false;
-namespace services {namespace gallery_receipt {bool confirmed(const char*){return receipt;}bool suppressed(const char*){return hold;}bool clearSuppression(const char*){hold=false;return true;}}}
+namespace services {namespace media_upload_index {bool remember(const char*,const char*,const char*,bool,uint32_t){return true;}}}
+bool receipt=false,hold=false,foreign=false,declined=false,unowned=false;int claims=0,captures=0;
+namespace services {namespace gallery_receipt {
+enum class Ownership{Unavailable,SentHere,Unowned,Mine,Declined,Foreign};
+bool tracked(const char* p){return !strncmp(p,"/photos/",8)||!strncmp(p,"/videos/",8)||!strncmp(p,"/recordings/",12);}
+Ownership classify(const char*,bool upgrade){assert(!upgrade);return receipt?Ownership::SentHere:foreign?Ownership::Foreign:declined?Ownership::Declined:unowned?Ownership::Unowned:Ownership::Mine;}
+bool claim(const char*){++claims;return true;}bool recordOwnerAtCapture(const char*){++captures;return true;}
+bool suppressed(const char*){return hold;}bool clearSuppression(const char*){hold=false;return true;}}}
 namespace services {namespace video_upload {
 bool binding(const core::secrets::BackendConfig& b,char (&out)[65]){if(!b.apiKey[0])return false;memset(out,!strcmp(b.apiKey,"account")?'b':'c',64);out[64]=0;return true;}
 Load load(const char*,Resume& out){if(!haveState)return Load::Missing;out=persisted;return Load::Ready;}
@@ -50,15 +56,22 @@ enum QueueItemStatus:uint8_t{QSTATUS_PENDING,QSTATUS_UPLOADING,QSTATUS_COMPLETED
  bool saveManifestUnlocked(){++manifests;events.push_back("manifest");assert(m_count>0);return manifestOk;}
  void notifyWorker(){++notifies;events.push_back("notify");}
 };
-'''+block(source,'bool withinUploadPath(')+'\n'+block(source,'bool UploadQueue::mutationBlocksUnlocked(')+'\n'+block(source,'UploadQueue::VideoEnqueue UploadQueue::enqueueVideo(')+'\n'+block(source,'bool UploadQueue::enqueue(')+r'''
+'''+block(source,'bool withinUploadPath(')+'\n'+block(source,'bool UploadQueue::mutationBlocksUnlocked(')+'\n'+block(source,'UploadQueue::VideoEnqueue UploadQueue::enqueueVideo(')+'\n'+block(source,'static bool receiptBacked(')+'\n'+block(source,'bool UploadQueue::enqueue(')+r'''
 void reset(){assert(!allocations);mounted=eraseOk=saveOk=manifestOk=true;noMemory=haveState=false;allocations=erases=saves=manifests=notifies=0;fileBytes=123;backend={};strcpy(backend.apiKey,"account");strcpy(backend.url,"https://fixture.invalid");persisted={};events.clear();}
 int main(){
  reset();{UploadQueue q;const char* image="/photos/IMG_123.jpg";
  receipt=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);
  receipt=false;hold=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);
+ // Automatic (discovery/refill): another account's or declined media is never admitted.
+ hold=false;foreign=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);
+ foreign=false;declined=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);
+ declined=false;assert(claims==0&&captures==0); // automatic admission never claims
  hold=false;assert(q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==1);
  assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==1);
- q.m_count=20;hold=true;assert(!q.enqueue("image","/photos/IMG_456.jpg","image/jpeg",false)&&!hold);
+ q.m_count=20;hold=true;assert(q.enqueue("image","/photos/IMG_456.jpg","image/jpeg",false)&&!hold);
+ // A manual send is consent: claimed for the current account; signed out it records no owner.
+ assert(claims==1&&captures==0);foreign=true;assert(q.enqueue("image","/photos/IMG_457.jpg","image/jpeg",false)&&claims==2);foreign=false;
+ {auto saved=backend;backend.apiKey[0]=0;assert(q.enqueue("image","/photos/IMG_458.jpg","image/jpeg",false)&&captures==1&&claims==2);backend=saved;}
  }
  using E=UploadQueue::VideoEnqueue;const char* path="/videos/VID_test.avi";
  reset();{UploadQueue q;assert(q.enqueueVideo(path)==E::Queued&&q.m_count==1);
@@ -66,12 +79,13 @@ int main(){
  assert(!q.items[0].deleteAfterUpload&&!strcmp(q.items[0].type,"video")&&!strcmp(q.items[0].filePath,path));
  assert(!persisted.media.bytes&&!persisted.media.sha256[0]&&!persisted.session[0]);
  assert(q.enqueueVideo(path)==E::AlreadyQueued&&saves==1&&manifests==1);
- strcpy(backend.apiKey,"other");assert(q.enqueueVideo(path)==E::AccountChanged&&saves==1);
+ strcpy(backend.apiKey,"other");assert(q.enqueueVideo(path)==E::AlreadyQueued&&saves==1);
+ q.items[0].status=QSTATUS_FAILED;assert(q.enqueueVideo(path)==E::Queued&&saves==1);
  }
  reset();{UploadQueue q;strcpy(q.m_inFlightId,"VID_test.avi");assert(q.enqueueVideo(path)==E::Busy&&events.empty());
  assert(!q.enqueue("image",path,"image/jpeg",false)&&events.empty());}
  reset();{UploadQueue q;strcpy(q.m_mutationPath,"/VIDEOS");assert(q.enqueueVideo(path)==E::Busy&&events.empty());assert(!q.enqueue("image",path,"image/jpeg",false));}
- reset();{UploadQueue q;q.m_count=20;assert(q.enqueueVideo(path)==E::Full&&events.empty());}
+ reset();{UploadQueue q;q.m_count=20;assert(q.enqueueVideo(path)==E::Queued&&events.empty());}
  for(const char* bad:{"/other/VID_test.avi","/videos/../bad.avi","/videos/.hidden.avi","/videos/overly_long_recording_name.avi","/videos/VID_test.wav"}){
  reset();UploadQueue q;assert(q.enqueueVideo(bad)==E::Invalid&&events.empty());}
  reset();{UploadQueue q;assert(!q.enqueue("video",path,"video/x-msvideo",true)&&events.empty());assert(q.enqueue("video",path,"video/x-msvideo",false)&&q.m_count==1);}

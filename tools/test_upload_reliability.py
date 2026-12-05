@@ -10,6 +10,21 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--thread-sanitizer', action='store_true')
 args = p.parse_args()
 checks = [
+    ('test_account_identity_transport.py', []),
+    ('test_account_info.py', []),
+    ('test_account_sign_out.py', []),
+    ('test_sync_backlog_counts.py', []),
+    # Sync glyph pixel parity uses the private design-library renderers.
+    ('test_gallery_upload_completion.py', []),
+    ('test_gallery_receipt.py', []),
+    ('test_photo_upload_backlog.py', []),
+    ('test_media_upload_index.py', []),
+    ('test_video_enqueue.py', []),
+    ('test_photo_storage.py', []),
+    ('test_video_upload_accounts.py', []),
+    ('test_video_upload.py', []),
+    ('test_video_force_send.py', []),
+    ('test_media_adoption.py', []),
     ('test_upload_backend.py', []),
     ('test_upload_receipt.py', []),
     ('test_upload_discovery_admission.py', []),

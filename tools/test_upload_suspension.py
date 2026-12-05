@@ -17,14 +17,19 @@ with tempfile.TemporaryDirectory() as directory:
 struct Logger {void println(const char*){} template<class... T> void printf(const char*,T...) {}};extern Logger Serial;
 extern int queueTicks;
 struct UploadQueue {
- void setNetworkCoordinator(bool(*)(uint32_t),void(*)());
+ enum class NetworkAdmission : uint8_t {Acquired,Busy,LowMemory};
+ void retryAccountWaits(){}
+ void setNetworkCoordinator(NetworkAdmission(*)(uint32_t),void(*)());
  bool init();void tick(){++queueTicks;}bool workerRunning();void requestStopForVoice();bool stopWorkerForVoice(uint32_t);bool resumeWorker();
 };''')
+    # Suspension is exercised signed in; signed-out gating is covered by test_upload_discovery_admission.py.
+    write('core/secrets.h','#pragma once\nnamespace core {namespace secrets {struct BackendConfig {char url[16]="https://x",apiKey[16]="key";};inline BackendConfig backendConfig(){return {};}}}')
+    write('services/video_upload_accounts.h','#include <stdint.h>\nnamespace services {namespace video_upload_accounts {inline uint32_t revision(){return 1;}}}')
     write('services/morning_quote.h','#include <stdint.h>\nnamespace services {namespace morning_quote {bool pollPeripheralPause();bool suspendForPeripheralIo(uint32_t);void resumeAfterPeripheralIo();}}')
     write('core/menu_config.h','')
     write('services/net_poll.h','#include <stdint.h>\nnamespace services {namespace net_poll {bool onboardingRegistrationPriority();void requestStop();bool running();bool stop(uint32_t);bool start();void requestStart();bool startRequested();}}')
     write('hal/hal_sd.h','namespace hal {namespace sd {bool mounted();}}')
-    write('widgets/sync.h','#include <stdint.h>\nnamespace widgets {namespace sync {inline bool reclaimPollingStack(uint32_t){return true;}inline void restartPollingIfRequested(){}void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
+    write('widgets/sync.h','#include <stdint.h>\n#include <stddef.h>\nnamespace widgets {namespace sync {inline size_t reclaimablePollingStackBytes(){return 10240;}inline bool reclaimPollingStack(uint32_t){return true;}inline void restartPollingIfRequested(){}void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
     write('services/photo_upload_backlog.h','#include "upload_queue.h"\nnamespace services {namespace photo_upload_backlog {inline void tick(UploadQueue&) {}}}')
     write('services/media_upload_index.h','#include "upload_queue.h"\nnamespace services {namespace media_upload_index {inline void tick(UploadQueue&) {}}}')
     write('services/firmware_update.h','namespace services {namespace firmware_update {inline bool noticeInFlight(){return false;}}}')
@@ -56,9 +61,10 @@ void vTaskDelay(uint32_t ms){
  }
  now+=ms;if(acknowledge&&agent::suspendRequested())agent::acknowledgeSuspended();
 }
-bool (*acquireNetwork)(uint32_t)=nullptr;void (*releaseNetwork)()=nullptr;
-void UploadQueue::setNetworkCoordinator(bool(*acquire)(uint32_t),void(*release)()){
- ++installs;acquireNetwork=acquire;releaseNetwork=release;
+UploadQueue::NetworkAdmission (*acquireNetworkRaw)(uint32_t)=nullptr;void (*releaseNetwork)()=nullptr;
+bool acquireNetwork(uint32_t ms){return acquireNetworkRaw(ms)==UploadQueue::NetworkAdmission::Acquired;}
+void UploadQueue::setNetworkCoordinator(UploadQueue::NetworkAdmission(*acquire)(uint32_t),void(*release)()){
+ ++installs;acquireNetworkRaw=acquire;releaseNetwork=release;
 }
 namespace core {namespace watchdog {void feed(){}}}
 Logger Serial;std::string trace;bool initOk=true,mounted=false,stopOk=true,netOk=true,widgetOk=true,quoteOk=true,worker=false;
@@ -207,7 +213,7 @@ int main(int argc,char** argv){using namespace services::uploads;using namespace
  suspendForAlertAudio();assert(audioPriorityActive()&&!voicePriorityActive());
  assert(trace=="rsw");trace.clear();
  {PeriodicWork periodic;assert(!periodic.tryEnter());}
- assert(!acquireUploadNetwork(30));int priorTicks=queueTicks;serviceTick();assert(trace.empty()&&queueTicks==priorTicks);
+ assert(acquireUploadNetwork(30)!=UploadQueue::NetworkAdmission::Acquired);int priorTicks=queueTicks;serviceTick();assert(trace.empty()&&queueTicks==priorTicks);
  assert(suspendForKamiVoice().uploadsReady);trace.clear();
  resumeAfterAlertAudio();assert(audioPriorityActive()&&voicePriorityActive()&&trace.empty());
  resumeAfterKamiVoice();assert(!audioPriorityActive()&&trace=="WU");trace.clear();
@@ -218,7 +224,7 @@ int main(int argc,char** argv){using namespace services::uploads;using namespace
  resumeAfterAlertAudio();assert(trace.empty());
  {PeriodicWork periodic;assert(periodic.tryEnter());
   PeriodicWork::prioritizeInstall(true);assert(periodic.yieldIfNeeded());
-  assert(!periodic.tryEnter());assert(!acquireUploadNetwork(30));
+  assert(!periodic.tryEnter());assert(acquireUploadNetwork(30)!=UploadQueue::NetworkAdmission::Acquired);
   assert(periodic.tryEnter(true));periodic.release();PeriodicWork::prioritizeInstall(false);
   assert(periodic.tryEnter());}
  mounted=true;assert(!suspendForMusicAudio().uploadsReady);assert(trace=="u");trace.clear();stopOk=true;

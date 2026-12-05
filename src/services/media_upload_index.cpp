@@ -1,6 +1,7 @@
 #include "services/media_upload_index.h"
 #include "services/gallery_receipt.h"
 #include "services/video_upload_state.h"
+#include "services/video_upload_accounts.h"
 #include "hal/hal_sd.h"
 #include "upload_queue.h"
 #include <Arduino.h>
@@ -127,9 +128,23 @@ void tick(UploadQueue& queue) {
     Record record;
     {Guard guard;if(!read(location,record))return;}
     if(queue.containsFile(record.path))return; // Preserve retry/failure history.
-    char account[65];if(!video_upload::binding(core::secrets::backendConfig(),account)||
-       (record.account[0]&&strcmp(account,record.account)))return;
-    if(gallery_receipt::confirmed(record.path)||gallery_receipt::suppressed(record.path)) {forget(record.path);return;}
+    const auto backend=core::secrets::backendRequest();
+    char account[65];if(!video_upload::binding(backend.backend,account))return;
+    if(gallery_receipt::tracked(record.path)) {
+        // The media receipt decides (owner, sent, declined), not the key that was
+        // current when the request was recorded. Another account's media waits
+        // for the adoption prompt; a delivered or held file retires its request.
+        using Ownership=gallery_receipt::Ownership;
+        auto owner=gallery_receipt::classify(record.path,true);
+        // Recorded by firmware without owner lines: the request's key names its account.
+        if(owner==Ownership::Unowned&&record.account[0])
+            owner=gallery_receipt::adoptLegacyRequest(record.path,record.account);
+        if(owner==Ownership::SentHere||gallery_receipt::suppressed(record.path)) {forget(record.path);return;}
+        if(owner!=Ownership::Mine&&owner!=Ownership::Unowned)return;
+    } else {
+        if(record.account[0]&&strcmp(account,record.account))return;
+        if(gallery_receipt::suppressed(record.path)) {forget(record.path);return;}
+    }
     size_t bytes=0;uint32_t modified=0;
     if(!hal::sd::fileInfo(record.path,bytes,modified)||bytes!=record.bytes||modified!=record.modified)return;
     queue.enqueue(record.type,record.path,record.mime,record.owned,record.captured,true);

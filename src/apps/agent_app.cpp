@@ -20,6 +20,7 @@
 // only via the functions declared in include/apps/agent_app.h.
 
 #include "apps/agent_app.h"
+#include "apps/media_adoption_app.h"
 #include "apps/menu_app.h"
 #include "nav_handler.h"
 
@@ -422,8 +423,12 @@ static AppPresentation presentationPolicy() {
     }
     // A covered recording retains its stage until resume; cancellation is async.
     // Its full listening scene must not overwrite the newly mounted app.
-    p.drawOverlay=[](TFT_eSprite&) {
-        if(NavHandler::instance().top()==&app && isRecording()) drawRecordingOverlay();
+    p.drawOverlay=[](TFT_eSprite& canvas) {
+        if(NavHandler::instance().top()!=&app) return;
+        if(isRecording()) drawRecordingOverlay();
+        // The "files from another account" sheet sits over the live eyes, which keep
+        // animating above it (nothing is pushed over Home while it is open).
+        if(app.currentScreen==&kScreenEyes) apps::media_adoption::drawOverHome(canvas);
     };
     return p;
 }
@@ -437,6 +442,7 @@ static core::health::RuntimePolicy runtimePolicy() {
     return policy;
 }
 static void prepareForSleep() {
+    apps::media_adoption::closeHomeSheet();  // unanswered; offered again after wake
     S().handsFree=S().handsFreeReady=false;
     stopEyesFeedback();
     // Preserve the existing sleep contract: an in-flight turn is cancelled;

@@ -348,7 +348,7 @@ static void handleSettings() {
     server->send(200, "application/json", "{\"success\":false,\"error\":\"API key required\"}");
     return;
   }
-  bool ok = core::secrets::setApiKey(apiKey.c_str());
+  bool ok = core::secrets::linkAccountIfUnlinked(apiKey.c_str());
   if (ok) {
     server->send(200, "application/json", "{\"success\":true}");
   } else {

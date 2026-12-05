@@ -10,6 +10,7 @@ root = Path(__file__).resolve().parents[1]
 SOURCE = r'''#include "apps/photos_flow.h"
 #include <cassert>
 #include <cstdio>
+#include <string>
 using namespace apps::photos;
 using namespace apps::photos::flow;
 static const Item photo{false,false}, uploadedPhoto{false,true}, video{true,false};
@@ -23,11 +24,11 @@ int main(){
  // RB plays the video under the cursor and does nothing on a photo.
  assert(apply(m,Input::Right,0,video,true)==Command::Play && m.mode==Mode::Browse);
  assert(apply(m,Input::Right,0,photo,true)==Command::None && m.mode==Mode::Browse);
- // C opens the sheet for videos (Play, Upload, Delete) and photos (Upload, Delete).
- assert(apply(m,Input::Press,0,video,true)==Command::OpenSheet && m.sheet.count==3 && m.focused()==policy::Action::Play);
+ // C opens the sheet for videos (Play, Upload, Delete, Exit) and photos (Upload, Delete, Exit).
+ assert(apply(m,Input::Press,0,video,true)==Command::OpenSheet && m.sheet.count==4 && m.focused()==policy::Action::Play);
  assert(apply(m,Input::Back,0,video,true)==Command::RedrawImage && m.mode==Mode::Browse);
  assert(apply(m,Input::Press,0,photo,true)==Command::OpenSheet && m.mode==Mode::Sheet);
- assert(m.sheet.count==2 && m.focused()==policy::Action::Upload);
+ assert(m.sheet.count==3 && m.focused()==policy::Action::Upload);
  // RB is inert in the sheet; turning never browses.
  assert(apply(m,Input::Right,0,photo,true)==Command::None && m.mode==Mode::Sheet);
  assert(apply(m,Input::Turn,-5,photo,true)==Command::None && m.row==0 && m.index==4);
@@ -47,7 +48,7 @@ int main(){
  assert(apply(m,Input::Press,0,photo,true)==Command::Delete);
  removed(m, 4); assert(m.mode==Mode::Browse && m.index==3 && m.count==4);
  // An uploaded photo still offers Upload (re-upload) before Delete.
- assert(apply(m,Input::Press,0,uploadedPhoto,true)==Command::OpenSheet && m.sheet.count==2);
+ assert(apply(m,Input::Press,0,uploadedPhoto,true)==Command::OpenSheet && m.sheet.count==3);
  assert(m.focused()==policy::Action::Upload);
  apply(m,Input::Back,0,photo,true);
  // Upload only queues: the sheet closes and browsing continues immediately.
@@ -55,6 +56,18 @@ int main(){
  assert(apply(m,Input::Press,0,photo,true)==Command::Upload);
  uploadQueued(m); assert(m.mode==Mode::Browse);
  assert(apply(m,Input::Turn,1,photo,true)==Command::Browse);
+ // Exit (last row) closes the sheet like LB: same item, still in the gallery, never leaves Photos.
+ { const int at=m.index;
+   assert(apply(m,Input::Press,0,photo,true)==Command::OpenSheet);
+   apply(m,Input::Turn,1,photo,true); apply(m,Input::Turn,1,photo,true);
+   assert(m.focused()==policy::Action::Exit && m.row==2);
+   assert(apply(m,Input::Turn,30,photo,true)==Command::None && m.focused()==policy::Action::Exit);
+   assert(apply(m,Input::Press,0,photo,false)==Command::None && m.mode==Mode::Sheet);
+   assert(apply(m,Input::Press,0,photo,true)==Command::RedrawImage && m.mode==Mode::Browse && m.index==at);
+   assert(apply(m,Input::Press,0,video,true)==Command::OpenSheet);
+   for(int i=0;i<3;++i) apply(m,Input::Turn,1,video,true);
+   assert(m.focused()==policy::Action::Exit && std::string(m.focusName())=="exit");
+   assert(apply(m,Input::Press,0,video,true)==Command::RedrawImage && m.mode==Mode::Browse); }
  // Failed delete/upload return to the sheet.
  apply(m,Input::Press,0,photo,true); uploadFailed(m); assert(m.mode==Mode::Sheet);
  deleteFailed(m); assert(m.mode==Mode::Sheet && m.row==0);
@@ -86,4 +99,4 @@ with tempfile.TemporaryDirectory() as td:
                    stderr=subprocess.DEVNULL if "ziglang" in " ".join(compiler()) or "zig" in os.environ.get("CXX", "") else None)
     output = subprocess.check_output([str(exe)], text=True)
     assert output.strip() == "PASS", output
-print("PASS Photos flow: browse, RB play, sheet, confirm, queue-only upload, failures, exit and empty gallery")
+print("PASS Photos flow: browse, RB play, sheet, sheet Exit row, confirm, queue-only upload, failures, exit and empty gallery")

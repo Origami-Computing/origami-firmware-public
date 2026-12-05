@@ -1,4 +1,7 @@
+#include <esp_heap_caps.h>
+#include <esp_rom_sys.h>
 #include "control/native_apps.h"
+#include "apps/media_adoption_app.h"
 #include "hal/hal_encoder_trace.h"
 #include "apps/agent/agent_flow.h"
 #include "services/vibration.h"
@@ -299,12 +302,21 @@ static void uiTask(void*) {
 
         // Offer the tutorial only after Boot has unwound to the real root.
         if (!apps::factory_test::serviceBootOffer()) apps::tutorial::serviceBootOffer();
+        // Files captured by another account: one sheet over idle Home after a full scan.
+        apps::media_adoption::serviceOffer();
         // Reopen the screen whose BLE start needed a restart (see phone_link).
         {
             static bool s_bootVisitChecked = false;
-            if (!s_bootVisitChecked && nav.depth() == 1 && !nav.systemScreenActive()) {
+            // Wait for Boot to hand off to the real root: the hand-off unwinds
+            // the stack, which would close a visit reopened during the animation.
+            if (!s_bootVisitChecked && nav.root() != &apps::boot::app && nav.depth() == 1 &&
+                !nav.systemScreenActive()) {
                 s_bootVisitChecked = true;
-                switch (services::phone_link::takeBootVisit()) {
+                const auto bootVisit = services::phone_link::takeBootVisit();
+                // The restart wasn't idleness: give the person the usual minute
+                // from now, not from boot, before idle return closes the visit.
+                if (bootVisit != services::phone_link::Visit::None) services::notifyUserActivity();
+                switch (bootVisit) {
                 case services::phone_link::Visit::Apps: nav.push(&apps::app_store::app); break;
                 case services::phone_link::Visit::WiFi: nav.push(&apps::wifi_phone::app); break;
                 case services::phone_link::Visit::Connect: nav.push(&apps::connect_phone::app); break;
@@ -394,6 +406,9 @@ static void uiTask(void*) {
         const uint32_t batteryIdleDur = (uint32_t)(now - s_batteryIdleStartMs);
         const uint32_t sleepIdleDur = idleDur < batteryIdleDur ? idleDur : batteryIdleDur;
 
+        // A connected phone is mid-conversation (sign-in, account choice): keep
+        // the visit open and count it as activity so Home waits a full interval.
+        if (services::phone_link::connected()) services::notifyUserActivity();
         if (runtimePolicy.allowIdleReturn && !fsBusy) {
             if (idleDur >= IDLE_RETURN_TO_KAMI_HOME_MS) {
                 if (NavHandler::instance().depth() > 1) {
@@ -546,6 +561,21 @@ static bool phoneDevReset() {
 }
 #endif
 
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+// Dev diagnostics: name every failed heap allocation (size + caps) so internal
+// RAM shortfalls show what actually failed, not just the downstream error.
+static void IRAM_ATTR logFailedAlloc(size_t size, uint32_t caps, const char* fn) {
+    // Libraries probe internal RAM then fall back (the camera driver does so
+    // every frame); report each (size, caps) once in a row, not per frame.
+    static size_t lastSize = 0; static uint32_t lastCaps = 0;
+    if (size == lastSize && caps == lastCaps) return;
+    lastSize = size; lastCaps = caps;
+    esp_rom_printf("[heap-fail] %s size=%u caps=0x%x internal_largest=%u\n", fn ? fn : "?",
+                   (unsigned)size, (unsigned)caps,
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+#endif
+
 static void* mbedtlsPsramCalloc(size_t n, size_t size) {
     return heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
@@ -566,6 +596,9 @@ void setup() {
 #endif
                                      });
     mbedtls_platform_set_calloc_free(mbedtlsPsramCalloc, heap_caps_free);
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    heap_caps_register_failed_alloc_callback(logFailedAlloc);
+#endif
 
     if (!core::board::bringupMenuHardware(shippingWakeAuthorized)) {
         Serial.println("[menu] board bringup FAILED — halting");
@@ -686,7 +719,7 @@ void setup() {
     // A Get apps / Join Wi-Fi / Connect to app screen that restarted because
     // BLE no longer fit needs the same head start.
     if (!services::onboarding_progress::load().completed ||
-        services::phone_link::pendingBootVisit() != services::phone_link::Visit::None)
+        services::phone_link::bootedForVisit())
         hal::ble::reserveControllerBlock();
     s_setupHealthy = services::startBackgroundTasks();
     if (!s_setupHealthy) {

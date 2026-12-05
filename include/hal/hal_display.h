@@ -77,6 +77,12 @@ void markDirty(int y, int h);
 void markDirtyRect(int x, int y, int w, int h);
 /** Mark entire canvas dirty. */
 void markAllDirty();
+/** Dirty tracking is kept in bands of this many rows (UI task). */
+constexpr int kDirtyBandHeight = 8;
+/** True when band `band` (rows band*8 ..) is dirty for the next flush; left/right
+ * receive its dirty column extent [left,right). Lets an overlay restore only what
+ * the view beneath it repainted this frame. */
+bool dirtyBand(int band, int& left, int& right);
 
 /**
  * Transpose dirty rectangles from landscape to portrait, acquire SPI, wait for

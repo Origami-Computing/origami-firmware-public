@@ -24,6 +24,7 @@
 #include "apps/pomodoro_app.h"
 #include "apps/pong_app.h"
 #include "apps/settings_menu_app.h"
+#include "apps/media_adoption_app.h"
 #include "apps/custom_apps_settings_app.h"
 #include "apps/steps_app.h"
 #include "apps/timer_app.h"
@@ -544,6 +545,7 @@ static const ScreenHints kOtaHints[] = {
 #undef HINTS
 
 static const AppInfo kApps[] = {
+    {&apps::media_adoption::app, nullptr, 0},
     {&apps::custom_apps_settings::app, nullptr, 0},
 #if defined(KAMI_GAMES) && KAMI_GAMES
     {&apps::tennis::app, nullptr, 0},

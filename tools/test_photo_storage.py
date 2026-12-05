@@ -13,7 +13,7 @@ struct Queue {struct Counts{};Counts counts(){return {};}uint32_t generatePath(c
 namespace services {namespace uploads {bool ensureInit();Queue& queue();inline Queue* readyQueue(){return &queue();}}}
 ''')
     write('services/photo_upload_backlog.h','#include "services/uploads.h"\nnamespace services {namespace photo_upload_backlog {inline void changed(){}inline void saved(const Queue::Counts&) {}}}')
-    write('services/gallery_receipt.h','extern bool reviewHeld; namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return reviewHeld;}}}')
+    write('services/gallery_receipt.h','#include <string>\nextern bool reviewHeld; extern std::string ownerRecorded; namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return reviewHeld;}inline bool recordOwnerAtCapture(const char* p){ownerRecorded=p;return true;}}}')
     write('services/media_upload_index.h','namespace services {namespace media_upload_index {inline bool remember(const char*,const char*,const char*,bool,unsigned){return true;}}}')
     write('hal/hal_sd.h',r'''#pragma once
 #include <stddef.h>
@@ -30,14 +30,16 @@ namespace hal {namespace sd {bool ensureDir(const char*);bool ensureMediaMounted
 #include <cstring>
 #include <map>
 #include <string>
-bool synced=true,reviewHeld=false; uint32_t sentCapture=0;
+bool synced=true,reviewHeld=false; uint32_t sentCapture=0; std::string ownerRecorded;
 namespace core {namespace time {bool isSynced(){return synced;}}}
 bool mounted=true,dirOk=true,initOk=true,writeOk=true,queueOk=true;
 int initializes=0,directories=0,writes=0,deletes=0,queued=0;
-uint32_t seq=42;std::string generated="/upload/IMG_00042.jpg";
+uint32_t seq=42;std::string generated="/upload/IMG_00042.jpg";bool counting=false;int generatedCount=0;
 std::map<std::string,std::string> files;Queue q;
 namespace services {namespace uploads {bool ensureInit(){++initializes;return initOk;}Queue& queue(){return q;}}}
-uint32_t Queue::generatePath(const char* prefix,const char* ext,char*out,size_t cap){assert(!strcmp(prefix,"IMG")&&!strcmp(ext,".jpg"));snprintf(out,cap,"%s",generated.c_str());return seq;}
+uint32_t Queue::generatePath(const char* prefix,const char* ext,char*out,size_t cap){assert(!strcmp(prefix,"IMG")&&!strcmp(ext,".jpg"));++generatedCount;
+ if(counting){snprintf(out,cap,"/upload_queue/IMG_%05u.jpg",(unsigned)seq);return seq++;}
+ snprintf(out,cap,"%s",generated.c_str());return seq;}
 bool Queue::enqueue(const char* kind,const char* path,const char* mime,bool remove,uint32_t capture){sentCapture=capture;++queued;assert(!strcmp(kind,"image")&&!strcmp(mime,"image/jpeg")&&!remove);assert(files.count(path));return queueOk;}
 namespace hal {namespace sd {
 bool mountSucceeds=true;
@@ -62,20 +64,31 @@ const auto captured=target.capturedAtUnix;
 synced=false; // Losing time later must not overwrite the original capture.
 uint8_t jpeg[]={0xff,0xd8,1,0xff,0xd9};
 assert(photos::write(target,jpeg,sizeof(jpeg)));assert(files[target.path].size()==sizeof(jpeg));
+assert(ownerRecorded==target.path); // owner recorded at save time
 assert(photos::enqueue(target)&&queued==1&&sentCapture==captured);
 queueOk=false;assert(photos::enqueue(target)&&files.count(target.path)&&sentCapture==captured);
 reviewHeld=true;assert(!photos::enqueue(target)); // Failed approval-marker removal is not accepted backlog work.
 reviewHeld=false;
 auto unknown=target;photos::markCaptured(unknown);assert(unknown.capturedAtUnix==0);
 assert(!photos::prepare().valid());assert(writes==1&&deletes==0); // collision leaves existing photo untouched
-files.clear();writeOk=false;assert(!photos::write(target,jpeg,sizeof(jpeg)));assert(files.empty()&&deletes==1);
+files.clear();ownerRecorded.clear();writeOk=false;assert(!photos::write(target,jpeg,sizeof(jpeg)));assert(files.empty()&&deletes==1);
+assert(ownerRecorded.empty()); // no receipt for a photo that was not saved
 seq=0;auto invalid=photos::prepare();assert(!invalid.valid());int beforeWrites=writes,beforeDeletes=deletes,beforeQueue=queued;
 assert(!photos::write(invalid,jpeg,sizeof(jpeg))&&!photos::enqueue(invalid));assert(writes==beforeWrites&&deletes==beforeDeletes&&queued==beforeQueue);
 seq=43;generated="/upload/";assert(!photos::prepare().valid());
 generated=std::string(63,'x');assert(!photos::prepare().valid());
 generated="IMG_00043.jpg";target=photos::prepare();assert(target.valid()&&!strcmp(target.path,"/photos/IMG_00043.jpg"));
+// A sequence behind the card (lost/restored manifest): taken names are skipped, never
+// overwritten, and the shot still saves (device: IMG_00063/64 existed, nextImg=62).
+files.clear();counting=true;seq=62;files["/photos/IMG_00062.jpg"]="old";files["/photos/IMG_00063.jpg"]="old";
+target=photos::prepare();assert(target.valid()&&target.sequence==64&&!strcmp(target.path,"/photos/IMG_00064.jpg"));
+assert(files["/photos/IMG_00062.jpg"]=="old"&&files["/photos/IMG_00063.jpg"]=="old");
+// Bounded: 16 taken names in a row is a failure, not an endless scan.
+files.clear();seq=100;for(unsigned i=100;i<116;++i){char p[40];snprintf(p,sizeof(p),"/photos/IMG_%05u.jpg",i);files[p]="old";}
+generatedCount=0;assert(!photos::prepare().valid()&&generatedCount==16);
+seq=116;target=photos::prepare();assert(target.valid()&&target.sequence==116);
 }
 ''')
     subprocess.run(['c++','-std=c++11','-fsanitize=address,undefined','-I'+str(root),'-I'+str(ROOT/'include'),str(ROOT/'src/services/photo_storage.cpp'),str(ROOT/'src/core/cine_exif.cpp'),str(root/'main.cpp'),'-o',str(root/'test')],check=True)
     subprocess.run([str(root/'test')],check=True)
-print('PASS photo naming/metadata, collisions, path bounds, partial-write cleanup and queue-failure retention under sanitizers')
+print('PASS photo naming/metadata, owner recorded only for saved photos, collisions (skips taken names, bounded), path bounds, partial-write cleanup and queue-failure retention under sanitizers')

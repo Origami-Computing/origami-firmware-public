@@ -4,7 +4,7 @@
 
 namespace services { namespace video_upload {
 // Capture before enqueue, using one owned backend snapshot. Stable across bearer
-// renewal; URL/account-key changes require explicit requeue. No I/O/allocation.
+// renewal; credential changes require verified ownership or explicit requeue. No I/O/allocation.
 // Backend video routes also require the key and bearer to identify the same user.
 // Output is lowercase SHA-256 on success, empty on failure; never log inputs.
 bool binding(const core::secrets::BackendConfig& backend,char (&out)[65]);
@@ -16,7 +16,7 @@ constexpr size_t kQueueIdCapacity = 24;
 struct Resume {
     core::video_upload::Identity media;
     // SHA-256 fingerprint of the backend/account configuration captured at enqueue.
-    // Never the raw API key or device token. A changed binding needs explicit requeue.
+    // Never the raw API key or device token. A changed binding needs verified ownership or explicit requeue.
     char backendBinding[65]{};
     char session[37]{};
     uint8_t generation=0;
@@ -45,6 +45,17 @@ Load load(const char* queueId,Resume& out);
 // atomic filesystem or an SD power-loss guarantee. Refuses identity/backend/
 // session rebinding and backwards/skipped generations; an increment clears URL.
 Save save(const char* queueId,const Resume& record);
+// Explicit Send file now: replace only this video's resume record with an
+// unhashed request for the supplied backend. Clears session/generation/storage
+// URLs; preserves source and prior slot until readback succeeds. Caller must
+// exclude a live/in-flight owner and serialize with enqueue/worker operations.
+// Failure may be ambiguous after a completed write; reload before using state.
+Save restart(const char* queueId,const char* name,const core::secrets::BackendConfig& backend);
+// UploadQ only, after verified same-account identity (or authenticated legacy
+// session proof). Renews the credential binding while retaining immutable media,
+// session, generation and resumable offset URL. Same serialized ownership and
+// ambiguous-write contract as restart; never use for a different/unknown owner.
+Save reauthorize(const char* queueId,const core::secrets::BackendConfig& backend);
 // Explicit queue removal only. Deletes resume metadata, never the source video.
 // Best effort across the two files; false means cleanup was incomplete.
 bool erase(const char* queueId);

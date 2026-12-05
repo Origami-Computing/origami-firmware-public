@@ -11,6 +11,7 @@
 #include "apps/cine_camera_app.h"
 #include "apps/voice_recorder_app.h"
 #include "apps/menu_app.h"
+#include "apps/media_adoption_app.h"
 #include "services/eyes_asset.h"
 #include "hal/hal_display.h"
 #include "hal/hal_imu.h"
@@ -152,11 +153,15 @@ void tickScreen(uint32_t nowMs) {
 }
 
 void inputScreen(hal::input::InputEvent ev) {
+    // The "files from another account" sheet drawn over Home takes every control
+    // while it is open; the eyes keep animating and do not react.
+    if (apps::media_adoption::homeInput(ev)) return;
     prepareScreenInput(ev);
     onInput(flow::state(), ev);
 }
 
 bool chordScreen() {
+    if (apps::media_adoption::homeSheetOpen()) return true;  // no talk turn under the sheet
     return onChord(flow::state());
 }
 

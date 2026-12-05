@@ -31,6 +31,7 @@ static uint32_t heartStart=0;
 static bool hearts=false;
 static constexpr int kWidth=252,kHeight=170,kTop=42;
 static int previousTop=-1,previousBottom=-1;
+static int paintFloor=0;  // 0: none; else the first row the open-eye paint leaves alone
 static bool previousExpression=false;
 static kami_expression::Frame blinkFrame;
 
@@ -238,6 +239,9 @@ static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
     int top=max(kSystemStatusBarH,(int)floorf(y+h*.5f+oy-kCacheH*.5f)-1);
     int bottom=min((int)t.height(),(int)ceilf(y+h*.5f+oy+kCacheH*.5f)+1);
     int first=previousTop<0?y:min(top,previousTop),last=previousBottom<0?y+h:max(bottom,previousBottom);
+    // A sheet drawn over Home owns the rows from paintFloor down: no raster there.
+    if(paintFloor>0&&last>paintFloor)last=max(first,paintFloor);
+    const int floorY=paintFloor>0?paintFloor:(int)t.height();
     if(motionCache){
       // Preserve shape as well as squash: a closed blink has squash=1,
       // but Shape::Squeeze. Treating that as open caused two flashes per blink.
@@ -248,7 +252,9 @@ static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
       t.fillRect(x,first,w,last-first,TFT_WHITE);
       const bool swap=t.getSwapBytes();t.setSwapBytes(false);
       const uint16_t* pixels=framePixels(motionCache,motionOffsets,index,kCacheFrames,kCacheW*kCacheH);
-      if(pixels)t.pushImage((int)lroundf(x+w*.5f+ox-kCacheW*.5f),(int)lroundf(y+h*.5f+oy-kCacheH*.5f),kCacheW,kCacheH,pixels);
+      const int px=(int)lroundf(x+w*.5f+ox-kCacheW*.5f),py=(int)lroundf(y+h*.5f+oy-kCacheH*.5f);
+      const int rows=min(kCacheH,floorY-py);  // cache rows are contiguous: keep the top ones
+      if(pixels){if(rows>0)t.pushImage(px,py,kCacheW,rows,pixels);}
       else if(homeSqueeze>0||!blinking)rig::drawHomeMorph(t,x,y,w,h,homeSqueeze,homeSqueeze>0?1:blink,nominal,ox,oy,first-y,last-y);
       else rig::drawExpression(t,x,y,w,h,current,blinkFrame,TFT_WHITE,nominal,rig::kHomeSpacing,ox,oy);
       t.setSwapBytes(swap);
@@ -298,8 +304,12 @@ static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
   int dirtyBottom=previousBottom<0?y+h:max(inkBottom,previousBottom);
   if(hearts){dirtyTop=y;dirtyBottom=y+h;inkTop=y;inkBottom=y+h;}
   dirtyTop=max(y,dirtyTop);dirtyBottom=min(y+h,dirtyBottom);
+  // A sheet drawn over Home owns the rows from paintFloor down: no raster there.
+  if(paintFloor>0)dirtyBottom=min(dirtyBottom,paintFloor);
+  if(dirtyBottom<=dirtyTop)dirtyBottom=dirtyTop;
   uint32_t start=micros();
-  rig::draw(t,x,y,w,h,current,blink,TFT_WHITE,nominal,ox,oy,false,255,dirtyTop-y,dirtyBottom-y,rig::kHomeSpacing);
+  if(dirtyBottom>dirtyTop)
+    rig::draw(t,x,y,w,h,current,blink,TFT_WHITE,nominal,ox,oy,false,255,dirtyTop-y,dirtyBottom-y,rig::kHomeSpacing);
   drawHearts(t,now,y,y+h);
   previousTop=inkTop;previousBottom=inkBottom;
   lastRenderUs=micros()-start;maxRenderUs=max(lastRenderUs,maxRenderUs);++frames;
@@ -347,6 +357,7 @@ bool drawConversationEyes(TFT_eSPI& t,float x,float y,uint32_t now,bool onlyChan
 }
 float sharedBlink(uint32_t now){return closure(now);}
 void invalidatePaint(){previousTop=previousBottom=-1;previousExpression=false;}
+void setPaintFloor(int y){paintFloor=y>0?y:0;}
 bool drawFrame(TFT_eSPI& t,int frame,int yOff){
   if(frame<0||frame>=3)return false;
   return paint(t,frame==0?1:frame==1?.5f:.05f,yOff,millis());

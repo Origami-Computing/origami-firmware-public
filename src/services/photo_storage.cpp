@@ -17,15 +17,21 @@ bool initialize() {
 }
 bool available() { return hal::sd::mounted(); }
 Target prepare() {
-    Target target;
-    char queuePath[64] = {};
-    target.sequence = uploads::queue().generatePath("IMG", ".jpg", queuePath, sizeof(queuePath));
-    if (!target.sequence) return {};
-    const char* slash = strrchr(queuePath, '/');
-    const char* name = slash ? slash + 1 : queuePath;
-    const int n = snprintf(target.path, sizeof(target.path), "/photos/%s", name);
-    if (!name[0] || n < 0 || (size_t)n >= sizeof(target.path) || hal::sd::exists(target.path)) return {};
-    return target;
+    // The sequence lives in the queue manifest, which can fall behind the card (a
+    // lost or restored manifest, a card from another device). Skip names already
+    // taken, as video does, instead of failing the shot ("Could not create photo").
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        Target target;
+        char queuePath[64] = {};
+        target.sequence = uploads::queue().generatePath("IMG", ".jpg", queuePath, sizeof(queuePath));
+        if (!target.sequence) return {};
+        const char* slash = strrchr(queuePath, '/');
+        const char* name = slash ? slash + 1 : queuePath;
+        const int n = snprintf(target.path, sizeof(target.path), "/photos/%s", name);
+        if (!name[0] || n < 0 || (size_t)n >= sizeof(target.path)) return {};
+        if (!hal::sd::exists(target.path)) return target;
+    }
+    return {};
 }
 void markCaptured(Target& target) {
     target.capturedAtUnix = core::time::isSynced() ? static_cast<uint32_t>(::time(nullptr)) : 0;
@@ -34,7 +40,10 @@ bool write(const Target& target, const uint8_t* jpeg, size_t length) {
     if (!target.valid()) return false;
     const bool saved = hal::sd::writeFile(target.path, jpeg, length);
     if (!saved) hal::sd::removeFile(target.path);
-    else if(!gallery_receipt::suppressed(target.path)) {
+    // Owner = account signed in when the photo was saved (or none signed out).
+    // A failed write only leaves it unowned: the first account to check claims it.
+    if (saved) (void)gallery_receipt::recordOwnerAtCapture(target.path);
+    if (saved && !gallery_receipt::suppressed(target.path)) {
         if(!media_upload_index::remember("image",target.path,"image/jpeg",false,target.capturedAtUnix))photo_upload_backlog::changed();
         if(auto* queue=uploads::readyQueue())photo_upload_backlog::saved(queue->counts());
     }
@@ -52,7 +61,10 @@ bool write(const Target& target, const uint8_t* jpeg, size_t length,
                                      {jpeg + offset, length - offset}};
     const bool saved = hal::sd::writeFileParts(target.path, parts, 3);
     if (!saved) hal::sd::removeFile(target.path);
-    else if(!gallery_receipt::suppressed(target.path)) {
+    // Owner = account signed in when the photo was saved (or none signed out).
+    // A failed write only leaves it unowned: the first account to check claims it.
+    if (saved) (void)gallery_receipt::recordOwnerAtCapture(target.path);
+    if (saved && !gallery_receipt::suppressed(target.path)) {
         if(!media_upload_index::remember("image",target.path,"image/jpeg",false,target.capturedAtUnix))photo_upload_backlog::changed();
         if(auto* queue=uploads::readyQueue())photo_upload_backlog::saved(queue->counts());
     }

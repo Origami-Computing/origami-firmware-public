@@ -100,7 +100,7 @@ private:
     bool prepareOutput(char* temporary, size_t capacity);
     void write();
     bool beginCommon(uint16_t width, uint16_t height, bool withAudio);
-    bool prepareAudio();
+    bool prepareAudio();bool startMicReader();
     void releaseAudio();
     static void runMic(void* self);
     void captureAudio();

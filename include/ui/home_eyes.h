@@ -76,6 +76,9 @@ float sharedBlink(uint32_t now);
 // The caller cleared the panel: the next eye paint restores its whole rectangle
 // instead of only the band it last touched.
 void invalidatePaint();
+// A sheet drawn over Home owns rows y..bottom: the open-eye paint leaves them alone
+// (no raster, no dirty rows). 0 removes the floor; call invalidatePaint() after.
+void setPaintFloor(int y);
 // Pure UI paint using the wake face/hand, starting open before the happy wave.
 // Does not start a wake action or mutate home expression/blink state.
 void drawOutroWave(TFT_eSPI& target,uint32_t age);

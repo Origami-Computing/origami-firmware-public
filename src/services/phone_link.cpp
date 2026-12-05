@@ -1,6 +1,8 @@
 #include "widgets/sync.h"
 #include "services/phone_link.h"
+#include "services/video_upload_accounts.h"
 #include "services/peripheral_reservation.h"
+#include "services/background_network.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -185,7 +187,10 @@ void sendPending() {
 
 // ---- status helpers -----------------------------------------------------------
 bool accountLinked() {
-  return core::secrets::backendConfig().apiKey[0] && core::secrets::hasDeviceToken();
+  // Association exists before registration completes. Tell phones not to
+  // register this device under another account during a Wi-Fi-only visit.
+  const auto request = core::secrets::backendRequest();
+  return request.backend.apiKey[0] || request.token[0];
 }
 bool leapSeen = false;
 enum class Swap : uint8_t { Wait, Acquire, Done };
@@ -194,7 +199,7 @@ uint32_t s_visitLeapAt = 0;   // Connect visit: when the leaping eyes land
 // Survives esp_restart (not a power cycle): a visit to reopen with BLE first.
 constexpr uint32_t kBootVisitMagic = 0x4B560000u;
 RTC_NOINIT_ATTR uint32_t s_bootVisitWord;
-bool s_bootVisitUsed = false;  // this boot already came from a visit restart
+bool s_bootVisitUsed = false;  // this boot came from a visit restart; cleared when it closes
 constexpr uint32_t kBootSetupMagic = 0x4B530001u;
 RTC_NOINIT_ATTR uint32_t s_bootSetupWord;
 bool s_bootSetupUsed = false;  // this boot already came from a setup restart
@@ -583,6 +588,13 @@ void dispatch(const char* json) {
     if (s_visit != Visit::None) doc["visit"] = visitName(s_visit);
     fillWifi(doc["wifi"].to<JsonObject>());
     doc["account"]["linked"] = accountLinked();
+    // Lets the phone check "same account?" before it links (hashes only).
+    if (link.encrypted) {
+      char key[65], owner[65];
+      services::video_upload_accounts::phoneIdentity(key, owner);
+      if (key[0]) doc["account"]["key"] = key;
+      if (owner[0]) doc["account"]["owner"] = owner;
+    }
     respond(id, doc);
   } else if (!strcmp(op, "device.state")) {
     const auto power = hal::power::read();
@@ -627,11 +639,10 @@ void dispatch(const char* json) {
     for (size_t i = 0; i < tokenLength; ++i) {
       if (token[i] <= ' ' || token[i] > '~') { fail(id, "invalid", "device_token characters"); return; }
     }
-    if (!core::secrets::setApiKey(key)) { fail(id, "failed", "key not saved"); return; }
+    bool accepted = false;
+    if (!core::secrets::linkAccountIfUnlinked(key, token, &accepted)) { fail(id, "failed", "account not saved"); return; }
+    if (!accepted) { fail(id, "already_linked", "Sign out on Kami before linking another account"); return; }
     if (tokenLength) {
-      if (!core::secrets::setDeviceTokenFor(core::secrets::backendRequest(), token)) {
-        fail(id, "failed", "token not saved"); return;
-      }
       respondEmpty(id);
       s_account = Account::Idle;
       accountEvent("linked", nullptr);
@@ -803,6 +814,10 @@ void serviceVisit(uint32_t now) {
   if (s_visit == Visit::None) { s_swap.release(); return; }
   if (hal::ble::started()) { s_swap.release(); s_swapStage = Swap::Done; return; }
   if (s_visitFailed || s_swapStage == Swap::Done) return;
+  // Before wifi_mgr's boot pass, stop() would only abort the Wi-Fi start and
+  // BLE would take the internal RAM the driver needs (restored Wi-Fi then
+  // fails to init). wifi_mgr starts BLE itself when boot reserved its block.
+  if (!hal::wifi::taskBooted()) return;
   if (s_swapStage == Swap::Wait) {
     // wifi_mgr starts BLE for the phone session when the block is free.
     if (now - s_visitAt < 2500) return;
@@ -810,7 +825,7 @@ void serviceVisit(uint32_t now) {
   }
   const auto r = s_swap.pollAcquire();
   if (r == background_network::PeripheralReservation::Result::Pending) {
-    if (now - s_visitAt > 12000) { s_swap.release(); s_visitFailed = true; Serial.println("[phone-link] visit: background I/O busy"); }
+    if (now - s_visitAt > 12000) { background_network::printPeripheralBlockers(); s_swap.release(); s_visitFailed = true; Serial.println("[phone-link] visit: background I/O busy"); }
     return;
   }
   if (r != background_network::PeripheralReservation::Result::Acquired) {
@@ -823,6 +838,7 @@ void serviceVisit(uint32_t now) {
   s_swapStage = Swap::Done;
   s_visitFailed = !up;
   Serial.printf("[phone-link] visit: BLE %s after radio swap\n", up ? "up" : "unavailable");
+  if (!up) heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!up && !s_bootVisitUsed) {
     // Fragmented RAM: restart with BLE's block reserved first; the same
     // screen reopens and the phone, still looking, connects.
@@ -893,6 +909,13 @@ void closeVisit() {
   if (s_visit == Visit::None) return;
   s_visit = Visit::None; s_swap.release(); s_swapStage = Swap::Done; s_visitLeapAt = 0;
   Serial.println("[phone-link] visit closed");
+  if (s_bootVisitUsed) {
+    // The restarted visit is over: a later visit may restart again, and the
+    // widget poller held back for it (see bootedForVisit) can start now.
+    s_bootVisitUsed = false;
+    if (core::secrets::wifiNetworkCount() > 0 && !widgets::sync::pollTaskRunning())
+      widgets::sync::startPolling();
+  }
 }
 
 Visit pendingBootVisit() {
@@ -906,6 +929,8 @@ bool takeSetupRestart() {
   if (restarted) s_bootSetupUsed = true;
   return restarted;
 }
+
+bool bootedForVisit() { return s_bootVisitUsed || pendingBootVisit() != Visit::None; }
 
 Visit takeBootVisit() {
   const Visit v = pendingBootVisit();

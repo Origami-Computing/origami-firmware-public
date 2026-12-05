@@ -34,6 +34,11 @@ bool readRegister(uint8_t page, uint8_t reg, uint8_t* value);
 
 /** Monotonic counter bumped on every configureForPlayback/Recording(). */
 uint32_t codecConfigGeneration();
+// Headphone-amp diagnostics: whether the amp is off (HP drivers muted and powered
+// down) as last written, and how many times it was turned on / off since boot.
+struct HeadphoneMuteStats { bool muted; uint32_t unmutes; uint32_t mutes; };
+HeadphoneMuteStats headphoneMuteStats();
+
 
 /**
  * End of a mic capture session: uninstall I2S RX and reconfigure the TLV320 for

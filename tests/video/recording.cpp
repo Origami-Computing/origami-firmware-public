@@ -1,5 +1,7 @@
 #include "services/video_recording.h"
 #include "services/camera_session.h"
+#include "services/gallery_receipt.h"
+#include "services/uploads.h"
 #include <Arduino.h>
 #include "core/mjpeg_avi.h"
 #include "hal/hal_sd.h"
@@ -257,15 +259,24 @@ int main(int argc,char** argv){
  camera.active=false;assert(!r.beginWithAudio(camera,640,480));camera.active=true;
  for(int mode=0;mode<4;++mode){
   failMicAdmission=mode==0;failMicInit=mode==1;failMicSpawn=mode==2;failSpawn=mode==3;
-  assert(!r.beginWithAudio(camera,640,480));join();assert(!allocations&&!micOwners&&!micLeases);
+  if(failMicSpawn){
+   // The mic reader starts once the clip file is open, so this fails in the writer.
+   assert(r.beginWithAudio(camera,640,480));waitFor(r,State::Failed);r.close();join();
+   assert(strstr(r.error(),"Microphone worker")&&!files.count(r.path())&&!files.count(std::string(r.path())+".part"));
+  } else assert(!r.beginWithAudio(camera,640,480));
+  join();assert(!allocations&&!micOwners&&!micLeases);
  }
  failMicAdmission=failMicInit=failMicSpawn=failSpawn=false;
+ const int ownersBefore=services::gallery_receipt::ownerRecords;
  assert(r.beginWithAudio(camera,640,480));waitFor(r,State::Recording);
  for(unsigned i=0;i<4;++i){
   assert(r.submit(jpeg.data(),jpeg.size(),millis()));
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
  }
  r.stop();r.close();join();assert(r.state()==State::Saved&&!allocations&&!micOwners&&!micLeases);
+ // Camera clips record their owner on the UI task (cine_camera_app finishClip,
+ // tools/test_camera_workflow.py); the receipt code does not fit the writer's stack.
+ assert(services::gallery_receipt::ownerRecords==ownersBefore);
  const auto combined=files.at(r.path());core::avi::Info av;
  assert(core::avi::parse(combined.data(),combined.size(),av,324)&&av.audioSamples==micSamples);
  assert(av.frames>=av.audioSamples/1600&&av.frames<=av.audioSamples/1600+2);
@@ -345,6 +356,15 @@ int main(int argc,char** argv){
   if(failClose)assert(files.count(std::string(r.path())+".part"));
  }
  failWrite=0;failSeek=failRename=failClose=false;
+ // Reserving the clip's name can take seconds (counter behind the card's files, each
+ // retry saving the manifest in a busy /upload_queue). The microphone must not fill its
+ // 1 s ring before the file is open (found 2026-12-03: "Audio buffer overrun", clip lost).
+ micLimit=96000;services::uploads::reserveDelayMs=1500;
+ assert(r.beginWithAudio(camera,640,480));waitFor(r,State::Recording);
+ assert(r.submit(jpeg.data(),jpeg.size(),millis()));std::this_thread::sleep_for(std::chrono::milliseconds(100));
+ r.stop();r.close();join();
+ assert(r.state()==State::Saved&&!allocations&&!micOwners&&!micLeases);
+ services::uploads::reserveDelayMs=0;micLimit=9600;
  // A slow SD consumer cannot silently lose PCM and advertise a successful clip.
  blockWrites=true;fastMic=true;micLimit=96000;
  assert(r.beginWithAudio(camera,640,480));

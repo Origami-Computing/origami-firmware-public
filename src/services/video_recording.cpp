@@ -3,6 +3,7 @@
 #include "services/uploads.h"
 #include "core/mjpeg_avi.h"
 #include "hal/hal_sd.h"
+#include "services/gallery_receipt.h"
 #include "hal/hal_tasks.h"
 #include <Arduino.h>
 #include <esp_heap_caps.h>
@@ -166,6 +167,9 @@ void VideoRecording::write() {
     const bool closed=hal::sd::closeWriter(&file);
     ok=ok && closed;
     if (ok && count) ok = hal::sd::replaceFile(temporary, path_);
+    // Owner = account signed in when the video was saved (or none signed out).
+    if (ok && count && !services::gallery_receipt::recordOwnerAtCapture(path_))
+        Serial.printf("[video] owner not recorded for %s; first account to check claims it\n", path_);
     if (!ok || !count) {
         // Leave non-empty failed .part files for recovery; never advertise them as playable.
         if (!count && temporary[0]) hal::sd::removeFile(temporary);

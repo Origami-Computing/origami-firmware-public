@@ -95,8 +95,8 @@ bool valid(const Resume& r) {
     const size_t n=strlen(endpoint.path);
     return !strncmp(location.path,endpoint.path,n)&&location.path[n]=='/'&&location.path[n+1];
 }
-bool compatible(const Resume& old,const Resume& next) {
-    if(strcmp(old.media.name,next.media.name)||strcmp(old.backendBinding,next.backendBinding))return false;
+bool compatible(const Resume& old,const Resume& next,bool renewed=false) {
+    if(strcmp(old.media.name,next.media.name)||(!renewed&&strcmp(old.backendBinding,next.backendBinding)))return false;
     if(old.media.bytes && (old.media.bytes!=next.media.bytes||strcmp(old.media.sha256,next.media.sha256)))return false;
     if(!old.session[0])return true;
     if(strcmp(old.session,next.session)||next.generation<old.generation||next.generation>old.generation+1)return false;
@@ -223,14 +223,14 @@ Load load(const char* id,Resume& out) {
     uint32_t sequence=0;unsigned slot=0;
     return loadSlots(id,out,sequence,slot,*work.value);
 }
-Save save(const char* id,const Resume& record) {
+static Save store(const char* id,const Resume& record,unsigned mode) {
     char path[64];if(!pathFor(id,0,path,sizeof(path))||!valid(record))return Save::Invalid;
     Scratch scratch;if(!scratch.value)return Save::NoMemory;
     Work& work=*scratch.value;uint32_t sequence=0;unsigned selected=1;
     const Load status=loadSlots(id,work.selected,sequence,selected,work);
     if(status==Load::Corrupt)return Save::Corrupt;
     if(status!=Load::Ready&&status!=Load::Missing)return Save::Unavailable;
-    if(status==Load::Ready&&!compatible(work.selected,record))return Save::Conflict;
+    if(status==Load::Ready && (mode==1 ? strcmp(work.selected.media.name,record.media.name)!=0 : !compatible(work.selected,record,mode==2)))return Save::Conflict;
     if(status==Load::Ready&&same(work.selected,record))return Save::Saved;
     if(!hal::sd::ensureDir("/upload_queue")||!hal::sd::ensureDir(kDirectory))return Save::Unavailable;
     pathFor(id,1-selected,path,sizeof(path));++sequence;
@@ -240,6 +240,24 @@ Save save(const char* id,const Resume& record) {
     uint32_t verified=0;
     if(read(path,work,verified)!=Read::Valid||verified!=sequence||!same(work.candidate,record))return Save::Unavailable;
     return Save::Saved;
+}
+Save save(const char* id,const Resume& record) { return store(id,record,false); }
+Save restart(const char* id,const char* name,const core::secrets::BackendConfig& backend) {
+    Scratch scratch;if(!scratch.value)return Save::NoMemory;
+    Resume& fresh=scratch.value->candidate;
+    if(!name||strnlen(name,sizeof(fresh.media.name))>=sizeof(fresh.media.name))return Save::Invalid;
+    strcpy(fresh.media.name,name);
+    if(!binding(backend,fresh.backendBinding))return Save::Invalid;
+    // Write the alternate slot first. An interrupted replacement must leave
+    // either the old request or the fresh one readable, never erase both.
+    return store(id,fresh,true);
+}
+Save reauthorize(const char* id,const core::secrets::BackendConfig& backend) {
+    Scratch scratch;if(!scratch.value)return Save::NoMemory;
+    auto& record=scratch.value->candidate;
+    if(load(id,record)!=Load::Ready)return Save::Unavailable;
+    if(!binding(backend,record.backendBinding))return Save::Invalid;
+    return store(id,record,2);
 }
 bool erase(const char* id) {
     char path[64];if(!pathFor(id,0,path,sizeof(path))||!hal::sd::mounted())return false;

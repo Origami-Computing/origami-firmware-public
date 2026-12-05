@@ -28,7 +28,7 @@ bool saveAndConnect(const Credentials& creds, bool keepApUp) {
   (void)core::secrets::setLastConnectedWifi(creds.ssid);
 
   if (creds.hasApiKey && creds.apiKey[0]) {
-    if (!core::secrets::setApiKey(creds.apiKey)) {
+    if (!core::secrets::linkAccountIfUnlinked(creds.apiKey)) {
       Serial.println("[wifi_provision] API key save failed");
     }
   }

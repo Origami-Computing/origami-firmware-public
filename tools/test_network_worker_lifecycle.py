@@ -103,12 +103,13 @@ namespace uploads {Queue* readyQueue(){return queueReady?&queue:nullptr;}}
  code=code.replace('assert(queries==0);','assert(queries==0);if(testRestartAdmission())return 0;')
  # This harness deliberately keeps Wi-Fi offline. Network admission must never run;
  # production ownership/contention is covered by test_background_network.py.
- code+='\nnamespace services {namespace background_network {struct PeriodicWork {static bool hasMemoryReserve(){assert(false);return false;}bool tryEnter(bool=false,bool=true){assert(false);return false;}bool yieldIfNeeded(){assert(false);return false;}void release(){assert(false);}};}}\n'
+ code+='\nnamespace services {namespace background_network {struct PeriodicWork {static bool hasMemoryReserve(){assert(false);return false;}static bool retainedStackReserve(){assert(false);return false;}static bool shouldYieldRetainedStack(){assert(false);return false;}bool tryEnterRetainedStack(){assert(false);return false;}bool tryEnter(bool=false,bool=true){assert(false);return false;}bool yieldIfNeeded(){assert(false);return false;}void release(){assert(false);}};}}\n'
  # Registration admission (phone setup) reads the account; also unreachable offline.
  code+='namespace core {namespace secrets {struct BackendConfig {char url[8];char apiKey[8];};inline bool hasDeviceToken(){assert(false);return false;}inline BackendConfig backendConfig(){assert(false);return {};}}}\n'
  code+='namespace services {namespace net_poll {void phase(const char*){} void publishRegistrationPriority(bool){} bool onboardingRequestPending(){assert(false);return false;}}}\n'
  code+='#include "registration_retry.h"\nnamespace services {namespace net_poll {RegistrationRetry s_registrationRetry;}}\n'
  code+='namespace services {namespace account_info {void poll(){assert(false);}}}\n'
+ code+='namespace services {namespace video_upload_accounts {bool identityKnown(){return true;}}}\n'
  code+= '\nnamespace services {namespace net_poll {\n'
  code+=re.search(r'^constexpr uint32_t kTickMs[^\n]+',source,re.M)[0]+'\n'
  code+=function('void lifecycle::run(void*)')+'\n}}\n'

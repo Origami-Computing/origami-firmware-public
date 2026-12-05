@@ -10,7 +10,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'src/upload_queue.cpp').read_text()
 guard = source[source.index('struct MutexGuard {'):source.index('}  // namespace')]
-methods = source[source.index('UploadQueue::Counts UploadQueue::counts()'):source.index('void UploadQueue::setUploadPaused')]
+methods = source[source.index('static bool isGalleryMedia('):source.index('bool UploadQueue::processOnePending(')]
+methods += source[source.index('UploadQueue::Counts UploadQueue::counts()'):source.index('void UploadQueue::setUploadPaused')]
 
 methods += source[source.index('bool UploadQueue::workerRunning()'):source.index('void UploadQueue::notifyWorker()')]
 

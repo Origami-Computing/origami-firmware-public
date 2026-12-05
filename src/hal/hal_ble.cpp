@@ -435,6 +435,11 @@ void reserveControllerBlock() {
   Serial.printf("[ble] controller block %s at boot\n", s_controllerHold ? "reserved" : "NOT reserved");
 }
 
+bool controllerReserved() {
+  LifecycleGuard guard(portMAX_DELAY);
+  return s_controllerHold != nullptr;
+}
+
 void setReserveWhileStopped(bool reserve) {
   s_reserveWhileStopped.store(reserve);
   if (reserve) return;

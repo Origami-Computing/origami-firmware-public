@@ -69,6 +69,12 @@ void end();
 // storage is unavailable.
 bool exists(const char* path);
 
+// Like exists(), but tells "not there" apart from "could not look" (card or bus
+// error, not mounted). Only Absent means the path is known not to exist.
+// bytes (optional) receives a regular file's size.
+enum class PathState : uint8_t { Present, Absent, Error };
+PathState pathState(const char* path, size_t* bytes = nullptr);
+
 // Write binary data to file; returns true if written length == len
 bool writeFile(const char* path, const uint8_t* data, size_t len);
 
