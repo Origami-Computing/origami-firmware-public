@@ -10,6 +10,7 @@ code=r'''
 #include <stdint.h>
 #include <initializer_list>
 #include <cassert>
+#include <cstring>
 bool s_active=false,s_talkPending=false,s_agentStarted=false,s_bootChecked=false;
 uint32_t now=0;
 unsigned pushed=0,popped=0,saved=0,stopped=0,suppressed=0,marks=0;
@@ -17,8 +18,8 @@ int app;
 struct Flow {static constexpr unsigned kPowerResume=165;};
 namespace ui {namespace kami_motion {bool playing=false;bool active(unsigned){return playing;}}}
 namespace services {namespace automation {bool capture=false;bool wantsInputCapture(){return capture;}}}
-unsigned returned=0,landed=0,phases=0;bool s_phoneLessons=false;
-struct {bool wifiOnly=false;void agentReturned(){++returned;}}s_flow;
+unsigned returned=0,landed=0,phases=0;bool s_phoneLessons=false,s_phoneLessonsDone=false;
+struct {bool wifiOnly=false;unsigned page=0;void agentReturned(){++returned;}void setPage(unsigned p){page=p;}}s_flow;
 void showLanded(){++landed;}void publishTalkPhase(){++phases;}
 unsigned doneSent=0;
 char s_talkReply[8]="hi";const char* s_lastLesson=nullptr;
@@ -32,7 +33,7 @@ Progress load(){return progress;}
 bool save(unsigned p,bool,unsigned,bool,bool,bool,bool){if(writeOk)progress.page=p;return writeOk;}
 bool markOffered(){++marks;if(writeOk)progress.offered=true;return writeOk;}
 }}
-namespace apps {namespace agent {bool home=true;bool isAtHomescreen(){return home;}}}
+namespace apps {namespace agent {bool home=true;bool isAtHomescreen(){return home;}void setOnboardingTalkMode(bool){}}}
 struct NavHandler {
  int levels=1;bool overlay=false;
  static NavHandler& instance(){static NavHandler nav;return nav;}
@@ -63,7 +64,7 @@ int main(){
  // Talk lesson: the agent's turn is mirrored, then the return goes to the
  // device outro, or back to the phone when the phone started the lessons.
  for(int phone=0;phone<2;++phone){
-  nav.levels=1;s_talkPending=true;s_agentStarted=false;s_phoneLessons=phone;apps::agent::home=false;
+  nav.levels=1;s_talkPending=true;s_agentStarted=false;s_phoneLessons=phone;s_phoneLessonsDone=false;s_lastLesson="reply";apps::agent::home=false;
   const unsigned p0=pushed,ph0=phases,r0=returned,l0=landed,d0=doneSent;serviceBootOffer();assert(s_agentStarted&&s_talkPending&&phases==ph0+1&&pushed==p0);
   apps::agent::home=true;serviceBootOffer();
   assert(!s_talkPending&&pushed==p0+1&&!s_phoneLessons&&returned==r0+(phone?0u:1u)&&landed==l0+(phone?1u:0u)&&doneSent==d0+(phone?1u:0u));
