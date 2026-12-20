@@ -92,6 +92,7 @@ struct RadioPause {
 const char* resultName(RadioPause::Result){return "test";}
 }}
 namespace services {namespace automation{void prepareForBatterySleep(){note("lan-stop");}bool nextScheduledFire(time_t* out){*out=fireAt;return alarmScheduled;}bool wallClockSynced(){return true;}bool shouldExitBatterySleepLoop(){return false;}}}
+namespace services {namespace phone_link{void prepareForSleep(){}}}
 namespace services {namespace vibration{void stopAll(){}}}
 namespace services {namespace sys_hw{void pauseForSleep(){note("sys-hw-pause");}void resumeAfterSleep(){note("sys-hw-resume");}}}
 namespace services {namespace storage_actor{bool flush(uint32_t){note("storage-flush");return true;}}}
@@ -103,7 +104,7 @@ namespace watchdog{bool subscribed=true;int subscribes=0;void feed(){}void subsc
 namespace hal {
 namespace power {using Status=int;int reads=0;int read(){++reads;return 1;}
 struct FuelGaugeTelemetry{int16_t current_ma;};int16_t gaugeMa=-15;bool readFuelGauge(FuelGaugeTelemetry& t){t.current_ma=gaugeMa;return true;}bool externalPowerPresent(int){return onExternalPower;}void saveFuelWorkaroundBeforeSleep(){}}
-namespace ble {void shutdownForSleep(bool reserve){note(reserve?"ble-off-hold":"ble-off");}void restoreAfterSleep(){note("ble-on");}}
+namespace ble {void suspend(){note("ble-suspend");}void shutdownForSleep(bool reserve){note(reserve?"ble-off-hold":"ble-off");}void restoreAfterSleep(){note("ble-on");}}
 namespace wifi {bool powerSave=false;void setScreenOffPowerSave(bool on){powerSave=on;note(on?"modem-save":"modem-normal");}bool connected(){return wifiConnected;}void stop(){note("wifi-off");}void restore(){note("wifi-on");}}
 namespace display {void clearContentArea(int){}int tft(){return 0;}void setBacklight(bool on){note(on?"display-on":"display-off");}void setPanelSleep(bool on){assert(!hal::sleep_pins::lightSleepPinsHeld);note(on?"panel-sleep":"panel-awake");}}
 namespace audio {void invalidateForWake(){note("audio-invalidate");}void powerDownForSleep(){note("codec-off");}}
@@ -117,6 +118,7 @@ struct NavHandler {
 };
 namespace sfx {constexpr int kSfxBoot=0;void play(int){note("chime");}}
 bool wakeButtonHeld(){return false;}
+bool s_sleepDrainForTest=true,s_sleepReserveForTest=true;uint32_t s_wakeAt=0,s_wakeBleAt=0,s_wakeWifiAt=0,s_wakeReportAt=0;
 unsigned s_shallowTestMs=0;uint32_t s_sleepTestWakeAt=0;void notifyUserActivity(){note("activity");}
 void enterDeepSleep(long long wake){assert(!hal::sleep_pins::lightSleepPinsHeld);armedWake=wake;note("deep-sleep");pressNow=true;}
 '''+helpers+'\n'+region+r'''
