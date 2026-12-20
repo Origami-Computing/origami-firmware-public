@@ -136,10 +136,10 @@ int main(){
  assert(hal::audio::retirementPending());
  assert((events==std::vector<std::string>{"nvs-flush","prepare-root","acquire","root","block","suppress","activity"}));
  retiring.release();retireOnExit=false;
- // USB: radio paused before Wi-Fi off; Wi-Fi off before BLE hold; BLE restored before Wi-Fi on.
+ // USB: radio paused before Wi-Fi off; Wi-Fi off before BLE suspend; BLE restored before Wi-Fi on.
  reset();s_sleepTestWakeAt=clockMs+5000;
  doBatterySleep();
- assert(at("acquire")<at("wifi-off")&&at("wifi-off")<at("ble-off-hold")&&at("display-off")<at("panel-sleep"));
+ assert(at("acquire")<at("wifi-off")&&at("wifi-off")<at("ble-suspend")&&at("display-off")<at("panel-sleep"));
  assert(ran("codec-off")==1&&ran("imu-low")==1&&ran("imu-awake")==1&&ran("panel-awake")==1);
  assert(at("panel-awake")<at("display-on")&&at("ble-on")<at("wifi-on")&&at("wifi-on")<at("release")&&at("root")<at("release"));
  assert(at("release")<at("chime")&&at("chime")<at("activity"));
@@ -149,7 +149,7 @@ int main(){
  // Battery: waits on the interrupt with a 60 s backstop, never a fixed 150 ms poll.
  reset();onExternalPower=false;pressAfterSleeps=5;
  hal::power::reads=0;doBatterySleep();
- assert(ran("deep-sleep")==0&&ran("wifi-on")==1&&lightSleeps==5&&ext0Armed==false);
+ assert(ran("deep-sleep")==0&&ran("wifi-on")==1&&ran("ble-off-hold")==1&&lightSleeps==5&&ext0Armed==false);
  assert(hal::sleep_pins::lightSleepHoldCalls==5&&hal::sleep_pins::lightSleepReleaseCalls==5&&!hal::sleep_pins::lightSleepPinsHeld);
  for(auto us:naps)assert(us==60000000ull);
  assert(hal::power::reads<=1+5);
