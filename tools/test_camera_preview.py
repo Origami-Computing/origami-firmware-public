@@ -8,6 +8,7 @@ struct CameraCanvas {
  uint16_t* pixels;
  uint16_t at(int x,int y)const {uint16_t p=pixels[(279-x)*240+y];return (p>>8)|(p<<8);}
  uint16_t readPixel(int x,int y)const{return x>=0&&x<280&&y>=0&&y<240?at(x,y):0;}
+ void drawPixel(int x,int y,uint16_t ink){if(x>=0&&x<280&&y>=0&&y<240)pixels[(279-x)*240+y]=(ink>>8)|(ink<<8);}
  void fillRect(int x,int y,int w,int h,uint16_t ink){
   uint16_t p=(ink>>8)|(ink<<8);
   for(int xx=x;xx<x+w;xx++)for(int yy=y;yy<y+h;yy++)
@@ -59,11 +60,35 @@ void pushImageOutput(int,int,int,int,uint16_t*);
 };
 namespace hal {namespace display {Panel& directTft();void beginDirectDraw();void endDirectDraw();bool waitForVSync();void markAllDirty();uint16_t* prepareNativeOutput(uint16_t*);}}
 ''')
-    write('JPEGDecoder.h',r'''#pragma once
+    write('esp_jpeg_dec.h',r'''#pragma once
 #include <stdint.h>
 #include <stddef.h>
-struct Decoder {unsigned MCUWidth=16,MCUHeight=16,MCUx=0,MCUy=0;uint16_t* pImage=nullptr;bool decodeArray(uint8_t*,size_t);bool readSwappedBytes();};
-extern Decoder JpegDec;
+typedef int jpeg_error_t;
+constexpr jpeg_error_t JPEG_ERR_OK = 0;
+constexpr jpeg_error_t JPEG_ERR_FAIL = -1;
+typedef int jpeg_pixel_format_t;
+constexpr jpeg_pixel_format_t JPEG_PIXEL_FORMAT_RGB565_BE = 1;
+typedef void* jpeg_dec_handle_t;
+struct jpeg_dec_config_t {
+  jpeg_pixel_format_t output_type;
+  bool block_enable;
+};
+struct jpeg_dec_io_t {
+  uint8_t* inbuf;
+  int inbuf_len;
+  uint8_t* outbuf;
+  int out_size;
+};
+struct jpeg_dec_header_info_t {
+  int width;
+  int height;
+};
+jpeg_error_t jpeg_dec_open(jpeg_dec_config_t*, jpeg_dec_handle_t*);
+jpeg_error_t jpeg_dec_parse_header(jpeg_dec_handle_t, jpeg_dec_io_t*, jpeg_dec_header_info_t*);
+jpeg_error_t jpeg_dec_get_outbuf_len(jpeg_dec_handle_t, int*);
+jpeg_error_t jpeg_dec_get_process_count(jpeg_dec_handle_t, int*);
+jpeg_error_t jpeg_dec_process(jpeg_dec_handle_t, jpeg_dec_io_t*);
+jpeg_error_t jpeg_dec_close(jpeg_dec_handle_t);
 ''')
     write('esp_heap_caps.h','#include <stddef.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\nvoid* heap_caps_malloc(size_t,int);void heap_caps_free(void*);void* heap_caps_aligned_calloc(size_t,size_t,size_t,int);')
     write('esp_timer.h','#include <stdint.h>\nint64_t esp_timer_get_time();')
@@ -72,7 +97,7 @@ extern Decoder JpegDec;
 #include "ui/camera_photographer_view.h"
 #include "ui/music_kami_view.h"
 #include "hal/hal_display.h"
-#include "JPEGDecoder.h"
+#include "esp_jpeg_dec.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
@@ -84,15 +109,51 @@ extern Decoder JpegDec;
 #endif
 bool outputPrepared=false,syncSeen=false;
 bool fallback=false,viewport=false,decodeOk=true;int dirty=0,block=0;
+int openDecoders=0,fallbackBlocks=16,failFallbackBlock=-1;
+bool failOpen=false;
 std::vector<int> positions;
-uint16_t mcu[256]={1,2,3};Decoder JpegDec;
-bool Decoder::decodeArray(uint8_t*,size_t){block=0;pImage=mcu;return decodeOk;}
-bool Decoder::readSwappedBytes(){const unsigned xs[]={0,17,18,0,0};const unsigned ys[]={0,0,0,14,15};if(block==5)return false;MCUx=xs[block];MCUy=ys[block++];return true;}
+jpeg_error_t jpeg_dec_open(jpeg_dec_config_t* cfg, jpeg_dec_handle_t* out){
+ if(failOpen || !cfg || !out) return JPEG_ERR_FAIL;
+ assert(cfg->output_type==JPEG_PIXEL_FORMAT_RGB565_BE && cfg->block_enable);
+ ++openDecoders;
+ *out=reinterpret_cast<jpeg_dec_handle_t>(0x1234);
+ block=0;
+ return JPEG_ERR_OK;
+}
+jpeg_error_t jpeg_dec_parse_header(jpeg_dec_handle_t h, jpeg_dec_io_t* io, jpeg_dec_header_info_t* hdr){
+ assert(h && io && hdr);
+ if(!decodeOk) return JPEG_ERR_FAIL;
+ hdr->width=280; hdr->height=240;
+ return JPEG_ERR_OK;
+}
+jpeg_error_t jpeg_dec_get_outbuf_len(jpeg_dec_handle_t h, int* bytes){
+ assert(h && bytes);
+ *bytes=280*16*2;
+ return JPEG_ERR_OK;
+}
+jpeg_error_t jpeg_dec_get_process_count(jpeg_dec_handle_t h, int* count){
+ assert(h && count);
+ *count=fallbackBlocks;
+ return JPEG_ERR_OK;
+}
+jpeg_error_t jpeg_dec_process(jpeg_dec_handle_t h, jpeg_dec_io_t* io){
+ assert(h && io && io->outbuf);
+ if(block==failFallbackBlock) return JPEG_ERR_FAIL;
+ io->out_size=280*16*2;
+ memset(io->outbuf, block+1, size_t(io->out_size));
+ ++block;
+ return JPEG_ERR_OK;
+}
+jpeg_error_t jpeg_dec_close(jpeg_dec_handle_t h){
+ assert(h && openDecoders>0);
+ --openDecoders;
+ return JPEG_ERR_OK;
+}
 Panel panel;bool nativePrepared=false;bool drawing=false,syncOk=true,prepareOk=true,nativeOk=true;int legacyPrepares=0;int pushes=0,call=0,failAt=0;
 uint32_t clockMs=1000;uint32_t millis(){return clockMs;}
 int64_t clockUs=0;int64_t esp_timer_get_time(){clockUs+=17;return clockUs;}
 std::set<void*> owned;
-void* heap_caps_malloc(size_t n,int caps){assert(caps==3&&n==280*240*2);if(++call==failAt)return nullptr;auto*p=malloc(n);owned.insert(p);return p;}
+void* heap_caps_malloc(size_t n,int caps){assert(caps==3&&(fallback||n==280*240*2));if(++call==failAt)return nullptr;auto*p=malloc(n);owned.insert(p);return p;}
 void* heap_caps_aligned_calloc(size_t align,size_t count,size_t n,int caps){assert(align==16&&count==1);return heap_caps_malloc(n,caps);}
 void heap_caps_free(void*p){if(p){assert(owned.erase(p)==1);free(p);}}
 std::vector<uint16_t> source(280*240),captured;
@@ -106,7 +167,7 @@ PreviewDecoder::Result PreviewDecoder::decode(const uint8_t*,size_t,uint16_t*out
 void Panel::writecommand(uint8_t cmd){assert(drawing&&cmd==0x21);}
 void Panel::setViewport(int x,int y,int w,int h,bool datum){assert(fallback&&!viewport&&!datum&&x==0&&y==0&&w==280&&h==212);viewport=true;}
 void Panel::resetViewport(){assert(viewport);viewport=false;}
-void Panel::pushImage(int x,int y,int w,int h,uint16_t*p){if(fallback){assert(viewport&&!drawing&&w==16&&h==16&&p==mcu);positions.push_back(x);positions.push_back(y);return;}assert(drawing&&!swap&&rotation==0&&x==0&&y==0&&w==240&&h==280);captured.assign(p,p+w*h);++pushes;}
+void Panel::pushImage(int x,int y,int w,int h,uint16_t*p){if(fallback){assert(viewport&&!drawing&&x==0&&w==280&&h==16&&p);positions.push_back(x);positions.push_back(y);return;}assert(drawing&&!swap&&rotation==0&&x==0&&y==0&&w==240&&h==280);captured.assign(p,p+w*h);++pushes;}
 void Panel::pushImageOutput(int x,int y,int w,int h,uint16_t*p){assert(outputPrepared&&syncSeen);pushImage(x,y,w,h,p);}
 namespace hal {namespace display {
 uint16_t* prepareNativeOutput(uint16_t* pixels){assert(!drawing&&!nativePrepared);nativePrepared=true;syncSeen=false;outputPrepared=syncOk;return outputPrepared?pixels:nullptr;}
@@ -187,23 +248,23 @@ int main(){
  }
  assert(p.decodeVideo(nullptr,0)==ui::CameraPreview::Result::Decoded);
  // Reference starts from a fresh image for each overlay. Production retains
- // the same image while labels shorten, progress rewinds and controls change.
- for(const char* title:{"Video gjpqy 0123456789","V",""})
- for(const char* controls:{"B:PAUSE 00:03/00:08","B:PLAY",""})
- for(unsigned progress:{1000u,500u,0u,1500u}){
-  expected=source;CameraCanvas videoCanvas{expected.data()};
-  videoCanvas.fillRect(0,0,280,15,0);videoCanvas.fillRect(0,225,280,15,0);
-  ui::pixel_text::text(videoCanvas,title,20,4,1,0xFFFF);
-  ui::pixel_text::text(videoCanvas,controls,20,228,1,0xFFFF);
-  videoCanvas.fillRect(20,222,240,2,0x4208);
-  videoCanvas.fillRect(20,222,int(240*std::min(progress,1000u)/1000),2,0xFFFF);
-  p.presentVideo(title,controls,progress);assert(captured==expected);
+ // the same image while card labels change and alpha fades in/out.
+ for(const char* name:{"Video gjpqy 0123456789","V",""})
+ for(const char* meta:{"00:08 • 1/2","00:03",""})
+ for(int alpha:{0,128,255}){
+  ui::photos_view::VideoCard card{name,meta};
+  expected=source;
+  if(alpha>0){
+   CameraCanvas videoCanvas{expected.data()};
+   ui::photos_view::videoCard(videoCanvas,ui::photos_view::Bounds{280,240},card,alpha);
+  }
+  p.presentVideo(card,alpha);assert(captured==expected);
   auto videoCopy=source;assert(p.copyDecoded(videoCopy.data(),true));
   std::fill(videoCopy.begin(),videoCopy.end(),0);
-  p.presentVideo(title,controls,progress);assert(captured==expected);
+  p.presentVideo(card,alpha);assert(captured==expected);
  }
  decodeOk=false;assert(p.decodeVideo(nullptr,0)==ui::CameraPreview::Result::Invalid&&!p.hasFrame());
- int beforePush=pushes;p.presentVideo("Bad","",0);assert(pushes==beforePush);
+ int beforePush=pushes;p.presentVideo({"Bad",""},255);assert(pushes==beforePush);
  decodeOk=true;assert(p.decodeVideo(nullptr,0)==ui::CameraPreview::Result::Decoded&&p.hasFrame());
  assert(p.decode(nullptr,0)==ui::CameraPreview::Result::Decoded);
 
@@ -243,11 +304,21 @@ int main(){
  p.present(0);assert(captured==expected&&raw==originalRaw);p.close();
  assert(p.copyRgb565(raw.data()+1,320*240*2)==ui::CameraPreview::Result::Invalid);
  }assert(owned.empty());
- {ui::CameraPreview p;fallback=true;decodeOk=false;
- assert(!p.presentFallback(nullptr,0)&&!viewport&&dirty==0&&positions.empty());
- decodeOk=true;assert(p.presentFallback(nullptr,0));
- assert((positions==std::vector<int>{0,0,272,0,0,224}));
- assert(dirty==1&&!viewport&&owned.empty()&&panel.rotation==3&&panel.swap);
+ {ui::CameraPreview p;fallback=true;uint8_t dummyJpeg[4]={0xff,0xd8,0xff,0xd9};
+ // Reject null/empty/oversized input before opening esp_new_jpeg decoder.
+ assert(!p.presentFallback(nullptr,4)&&!p.presentFallback(dummyJpeg,0)&&openDecoders==0&&dirty==0);
+ // Reject open failure and header parse failure with clean decoder release.
+ failOpen=true;assert(!p.presentFallback(dummyJpeg,4)&&openDecoders==0&&owned.empty()&&dirty==0);failOpen=false;
+ decodeOk=false;assert(!p.presentFallback(dummyJpeg,4)&&!viewport&&dirty==0&&positions.empty()&&openDecoders==0&&owned.empty());
+ // Reject strip allocation failure cleanly.
+ decodeOk=true;call=0;failAt=1;assert(!p.presentFallback(dummyJpeg,4)&&!viewport&&dirty==0&&openDecoders==0&&owned.empty());failAt=0;
+ // Mid-decode process failure cleans up viewport, strip and decoder without markAllDirty().
+ failFallbackBlock=2;positions.clear();assert(!p.presentFallback(dummyJpeg,4)&&!viewport&&dirty==0&&openDecoders==0&&owned.empty());failFallbackBlock=-1;
+ // Full multi-strip esp_new_jpeg decode pushes strips above 240px and marks dirty.
+ positions.clear();fallbackBlocks=16;assert(p.presentFallback(dummyJpeg,4));
+ std::vector<int> expectedPos;for(int y=0;y<240;y+=16){expectedPos.push_back(0);expectedPos.push_back(y);}
+ assert(positions==expectedPos);
+ assert(dirty==1&&!viewport&&owned.empty()&&openDecoders==0&&panel.rotation==3&&panel.swap);
  }
 }
 ''')

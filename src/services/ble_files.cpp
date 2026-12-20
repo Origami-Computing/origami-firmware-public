@@ -1,10 +1,10 @@
 #include "services/ble_files.h"
 #include <Arduino.h>
-#include <SD.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include "hal/hal_bus.h"
+#include "hal/hal_sd.h"
 
 #ifndef BLE_FILE_IDLE_CLOSE_MS
 #define BLE_FILE_IDLE_CLOSE_MS 5000u
@@ -108,7 +108,7 @@ void processFileTransfer(uint32_t now) {
   switch (state) {
     case FileState::OpenPending: {
       hal::bus::lockSpi();
-      s_file = SD.open(s_filePath, FILE_WRITE);
+      s_file = hal::sd::openLocked(s_filePath, FILE_WRITE);
       hal::bus::unlockSpi();
 
       xSemaphoreTake(s_fileMtx, portMAX_DELAY);

@@ -90,6 +90,9 @@ bool connect();
 void tickJoinBackoff();
 void disconnect();        // Disconnect from AP
 bool connected();         // Check if connected to AP
+int8_t rssi();            // Current STA RSSI (dBm; 0 when disconnected)
+int statusCode();         // Raw Arduino wl_status_t code for diagnostics
+bool currentSsid(char* out, size_t outCap); // Live associated STA SSID
 // Read-only join activity for shared UI. False during deliberate suspension or retry backoff.
 bool connecting();
 bool suspended();         // True while WiFi is deliberately down for camera/photos
@@ -98,6 +101,23 @@ bool suspended();         // True while WiFi is deliberately down for camera/pho
  *  setPreferBle(true) is ignored and clears the persisted setting. */
 void setPreferBle(bool on);
 bool preferBle();
+
+/**
+ * D3: Wi-Fi off while the phone carries Kami. phone_link reports a healthy
+ * phone (linked, encrypted, relay usable with upstream); then the STA is
+ * parked (the existing BLE-radio path: Wi-Fi down, BLE up) unless something
+ * needs Wi-Fi. Each reason is set and cleared by its owner; any task, applied
+ * on the wifi_mgr reconcile. The hotspot, camera and BLE recovery keep their
+ * own suspend/restore paths.
+ */
+enum class WifiNeed : uint8_t {
+  VideoUpload = 1u << 0,   // services::uploads: videos waiting (never over BLE)
+  Ota         = 1u << 1,   // the OTA update workflow
+  Setup       = 1u << 2,   // phone wifi.join: one provisional join + verify
+};
+void setPhoneCarries(bool carries);
+void setWifiNeeded(WifiNeed reason, bool needed);
+bool parkedForPhone();   // true while Wi-Fi is off because the phone carries Kami
 esp_ip4_addr_t getSTAIP(); // Get station IP address
 
 // Access Point (AP) mode functions
@@ -143,6 +163,14 @@ void powerDown();
 // 5 s once BLE is no longer retained (phone session/QR hold over, not BLE radio
 // mode), releasing BLE first. stop()/powerDown() cancel that retry.
 bool restore();
+
+/** Video hotspot (services::video_hotspot): after stop(), bring up a soft AP
+ *  with these credentials for one client (WPA2/WPA3 mixed when the driver
+ *  accepts it, else WPA2). The radio stays Suspended for reconcile; the caller
+ *  ends it with stopHotspot() and then restore()/scheduleRestore(). UI task.
+ *  Never persisted. */
+bool startHotspot(const char* ssid, const char* pass, bool wpa3 = true);
+void stopHotspot();
 
 /** After stop(), restore should usually happen asynchronously so UI (menu/scroll) isn't blocked on STA join. */
 void scheduleRestore();
@@ -216,6 +244,21 @@ void pausePhoneBle(bool paused);
 // True while setup or a paused phone link wants BLE back (workers that only
 // run for the phone exit when idle so BLE can return). Any task.
 bool phoneBleWanted();
+// ---- BLE + Wi-Fi coexistence switches (A/B testable) ----------------------
+// bleWithWifi: BLE advertising (and a connected phone's link) stays up while
+// Wi-Fi STA is connected, as during a phone session; camera/QR ownership,
+// sleep and shipping still stop it. Off restores "BLE only while Wi-Fi is
+// down". Default KAMI_COEX_BLE_WITH_WIFI (1 when undefined).
+// keepBleForWork: Kami voice turns and pausePhoneBle() keep BLE running and
+// only log internal/DMA headroom; the existing DMA/TLS memory gates still
+// decide admission. Default KAMI_COEX_KEEP_BLE (1 when undefined).
+// Any task; reconcile applies a change on its next tick.
+void setBleWithWifi(bool enabled);
+bool bleWithWifi();
+void setKeepBleForWork(bool enabled);
+bool keepBleForWork();
+// One "[coex-heap] <where>" line: internal free/largest and DMA largest.
+void logCoexHeap(const char* where);
 bool taskBooted();
 
 // QR setup owns the radio from scanner preparation through result dismissal.

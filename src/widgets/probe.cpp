@@ -1,5 +1,7 @@
 #include "widgets/probe.h"
 
+#if defined(LUA_PROBE) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 
@@ -116,3 +118,5 @@ void probeRun() {
 }
 
 }  // namespace widgets
+
+#endif  // defined(LUA_PROBE) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)

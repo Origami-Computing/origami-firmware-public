@@ -1,162 +1,125 @@
 #include "net_poll_lifecycle.h"
 #include "services/net_poll.h"
-#include "hal/hal_tasks.h"
+#include "services/net_actor.h"
 #include "core/telemetry.h"
 #include <Arduino.h>
 #include <atomic>
+#include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
+#include <freertos/task.h>
 
 namespace services { namespace net_poll {
 namespace {
-enum class Phase { Idle, Starting, Running, Retiring };
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-Phase phase = Phase::Idle;
-TaskHandle_t handle = nullptr;
-std::atomic<bool> stopIntent{false};
-uint32_t notifications = 0;
-bool restartPending = false;
+bool s_enabled = false;
+bool s_restartPending = false;
+std::atomic<bool> s_stopIntent{false};
+std::atomic<bool> s_inStep{false};
+std::atomic<TaskHandle_t> s_stepHandle{nullptr};
 
-bool tryStart(bool requestedOnly) {
+bool tryEnable(bool requestedOnly) {
+  bool wake = false;
   portENTER_CRITICAL(&mux);
-  if (requestedOnly && !restartPending) {
+  if (requestedOnly && !s_restartPending) {
     portEXIT_CRITICAL(&mux);
     return false;
   }
-  if (phase == Phase::Running) {
-    restartPending = false;
-    stopIntent.store(false);
-    portEXIT_CRITICAL(&mux);
-    return true;
+  s_restartPending = false;
+  s_stopIntent.store(false);
+  if (!s_enabled) {
+    s_enabled = true;
+    wake = true;
   }
-  if (phase != Phase::Idle) {
-    portEXIT_CRITICAL(&mux);
-    return false; // Creation/irreversible retirement is still in progress. Retry.
-  }
-  const bool restoreOnFailure = restartPending;
-  restartPending = false; // Consume intent atomically with task admission.
-  phase = Phase::Starting;
-  stopIntent.store(false);
   portEXIT_CRITICAL(&mux);
-
-#ifdef AUDIO_UPLOAD_DISABLE_NET_POLL_DIAGNOSTIC
-  static bool logged = false;
-  if (!logged) {
-    Serial.println("[net_poll] disabled for audio-upload diagnostic build");
-    logged = true;
-  }
-  portENTER_CRITICAL(&mux);
-  phase = Phase::Idle;
-  portEXIT_CRITICAL(&mux);
-  return true;
-#endif
-
-  TaskHandle_t created = hal::tasks::spawn(hal::tasks::Id::NetPoll, lifecycle::run);
-  portENTER_CRITICAL(&mux);
-  handle = created;
-  phase = created ? Phase::Running : Phase::Idle;
-  // Retry allocation failure unless a later stop cancelled this admission.
-  if (!created && restoreOnFailure && !stopIntent.load()) restartPending = true;
-  portEXIT_CRITICAL(&mux);
-  if (!created) {
-    Serial.println("[net_poll] FAILED to start");
-    return false;
-  }
-  LOGI("net_poll", "Started on Core 0");
+  if (wake) services::net_actor::wake();
   return true;
 }
 
 } // namespace
 
-bool start() { return tryStart(false); }
-bool startRequested() { return tryStart(true); }
+bool start() { return tryEnable(false); }
+bool startRequested() { return tryEnable(true); }
+
 bool isCurrentWorker() {
-  portENTER_CRITICAL(&mux);
-  const bool current = phase == Phase::Running && handle == xTaskGetCurrentTaskHandle();
-  portEXIT_CRITICAL(&mux);
-  return current;
+  if (!s_inStep.load(std::memory_order_acquire)) return false;
+  const TaskHandle_t h = s_stepHandle.load(std::memory_order_acquire);
+  return h != nullptr && h == xTaskGetCurrentTaskHandle();
 }
+
 bool cancelHandshakeForCurrentTask() {
-  portENTER_CRITICAL(&mux);
-  const bool cancel = phase == Phase::Running && handle == xTaskGetCurrentTaskHandle()
-                      && stopIntent.load();
-  portEXIT_CRITICAL(&mux);
-  return cancel;
+  return isCurrentWorker() && stopRequested();
 }
+
 void requestStart() {
   portENTER_CRITICAL(&mux);
-  restartPending = true;
+  s_restartPending = true;
   portEXIT_CRITICAL(&mux);
+  services::net_actor::wake();
 }
 
 void requestStop() {
   portENTER_CRITICAL(&mux);
-  restartPending = false;
-  stopIntent.store(true);
-  if (phase == Phase::Idle) {
-    portEXIT_CRITICAL(&mux);
-    return;
-  }
-  TaskHandle_t notified = phase == Phase::Running ? handle : nullptr;
-  if (notified) ++notifications;
+  s_restartPending = false;
+  s_enabled = false;
+  s_stopIntent.store(true);
   portEXIT_CRITICAL(&mux);
-  if (notified) {
-    xTaskNotifyGive(notified); // Borrow remains valid through this RTOS call.
-    portENTER_CRITICAL(&mux);
-    --notifications;
-    portEXIT_CRITICAL(&mux);
-  }
+  services::net_actor::wake();
 }
 
 bool stop(uint32_t timeoutMs) {
   requestStop();
+  if (services::net_actor::isActorTask()) {
+    return !running();
+  }
   const uint32_t startedMs = millis();
-  while (running() && uint32_t(millis() - startedMs) < timeoutMs)
+  while (running() && uint32_t(millis() - startedMs) < timeoutMs) {
     vTaskDelay(pdMS_TO_TICKS(10));
+  }
   if (running()) {
     Serial.printf("[net_poll] stop timed out after %lu ms\n", (unsigned long)(millis() - startedMs));
     return false;
   }
-  Serial.printf("[net_poll] stopped in %lu ms\n", (unsigned long)(millis() - startedMs));
+  if (uint32_t(millis() - startedMs) > 0u) {
+    Serial.printf("[net_poll] stopped in %lu ms\n", (unsigned long)(millis() - startedMs));
+  }
   return true;
 }
 
 bool running() {
-  portENTER_CRITICAL(&mux);
-  const bool active = phase != Phase::Idle;
-  portEXIT_CRITICAL(&mux);
-  return active;
+  return s_inStep.load(std::memory_order_acquire);
 }
-bool stopRequested() { return stopIntent.load(); }
+
+bool stopRequested() {
+  return s_stopIntent.load(std::memory_order_acquire) ||
+         services::net_actor::backgroundPauseRequested();
+}
 
 namespace lifecycle {
-void awaitPublication() {
-  for (;;) {
-    portENTER_CRITICAL(&mux);
-    const bool pending = phase == Phase::Starting;
-    portEXIT_CRITICAL(&mux);
-    if (!pending) return;
-    vTaskDelay(pdMS_TO_TICKS(1));
-  }
-}
-bool claimRetirement() {
+
+bool enabled() {
   portENTER_CRITICAL(&mux);
-  const bool retire = phase == Phase::Running && stopIntent.load();
-  if (retire) phase = Phase::Retiring;
+  const bool ok = s_enabled && !s_stopIntent.load(std::memory_order_relaxed);
   portEXIT_CRITICAL(&mux);
-  return retire;
+  return ok;
 }
-void publishQuiescence() {
-  for (;;) {
-    portENTER_CRITICAL(&mux);
-    if (!notifications) {
-      handle = nullptr;
-      phase = Phase::Idle;
-      portEXIT_CRITICAL(&mux);
-      return; // No owner state access after this; only vTaskDelete(nullptr).
-    }
-    portEXIT_CRITICAL(&mux);
-    vTaskDelay(pdMS_TO_TICKS(1));
+
+StepScope::StepScope() {
+  portENTER_CRITICAL(&mux);
+  if (s_enabled && !s_stopIntent.load(std::memory_order_relaxed)) {
+    s_stepHandle.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
+    s_inStep.store(true, std::memory_order_release);
+    entered_ = true;
   }
+  portEXIT_CRITICAL(&mux);
 }
+
+StepScope::~StepScope() {
+  if (!entered_) return;
+  portENTER_CRITICAL(&mux);
+  s_inStep.store(false, std::memory_order_release);
+  s_stepHandle.store(nullptr, std::memory_order_release);
+  portEXIT_CRITICAL(&mux);
+}
+
 } // namespace lifecycle
 } }

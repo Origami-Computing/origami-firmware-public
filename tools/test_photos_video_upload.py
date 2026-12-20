@@ -22,17 +22,15 @@ flow::Model s_m;
 unsigned s_noticeUntil=0;constexpr unsigned kNoticeMs=1800;
 const char* s_notice=nullptr;bool s_overlayFull=false;
 unsigned millis(){return 100;}
-enum {QSTATUS_FAILED=3};
-struct UploadQueue {enum class ForceResult { Scheduled, Busy }; enum class VideoEnqueue {Queued,AlreadyQueued,Busy,Full,Invalid,AccountRequired,AccountChanged,StorageUnavailable};};
+struct UploadQueue {enum class VideoEnqueue {Queued,AlreadyQueued,Busy,Full,Invalid,AccountRequired,AccountChanged,StorageUnavailable};};
 using E=UploadQueue::VideoEnqueue;
 struct File {bool video=true;const char* path="/videos/fixture.avi";};
 struct Library {bool ready=true;File file;bool browsing(){return ready;}File& operator[](int){return file;}} s_library;
 int enqueued=0,notices=0;bool initialized=true,s_needRender=false;const char* s_uploadError=nullptr;E result=E::Queued;
-int photos=0,forced=0;bool existing=false,failed=false,forceOk=true,enqueueOk=true;
+int photos=0;bool existing=false,enqueueOk=true;
 struct Queue {
  struct View {int count;struct {const char* filePath;int status;const char* id;} item;};
- View view(const char*){return {existing?1:0,{"/videos/fixture.avi",failed?QSTATUS_FAILED:0,"fixture.avi"}};}
- UploadQueue::ForceResult forceSend(const char*){++forced;return forceOk?UploadQueue::ForceResult::Scheduled:UploadQueue::ForceResult::Busy;}
+ View view(const char*){return {existing?1:0,{"/videos/fixture.avi",0,"fixture.avi"}};}
  bool enqueue(const char*,const char*,const char*,bool temporary){assert(!temporary);++photos;return enqueueOk;}
  E enqueueVideo(const char* path){assert(!strcmp(path,"/videos/fixture.avi"));++enqueued;return result;}} queue;
 namespace services {namespace uploads {bool ensureInit(){return initialized;}Queue& queue(){return ::queue;}}}
@@ -55,10 +53,10 @@ int main(){
  assert(enqueued==before+6);
  initialized=false;s_uploadError=nullptr;exercise();assert(enqueued==before+6&&s_uploadError);
  initialized=true;s_library.file.video=false;exercise();assert(photos==1&&notices==3&&enqueued==before+6);
- existing=true;failed=true;exercise();assert(forced==1&&notices==4);
- forceOk=false;s_uploadError=nullptr;exercise();assert(forced==2&&notices==4&&s_uploadError);
- failed=false;exercise();assert(forced==2&&notices==5);
- existing=false;enqueueOk=false;s_uploadError=nullptr;exercise();assert(notices==5&&s_uploadError);
+ existing=true;exercise();assert(photos==1&&notices==4);   // waiting already
+ // A failed photo is no longer in the queue, so Upload sends it like any other.
+ existing=false;exercise();assert(photos==2&&notices==5);
+ enqueueOk=false;s_uploadError=nullptr;exercise();assert(notices==5&&s_uploadError);
  s_library.file.video=true;s_library.ready=false;exercise();assert(enqueued==before+6);
  s_library.ready=true;s_m.index=-1;exercise();s_m.index=1;exercise();assert(enqueued==before+6);
 }

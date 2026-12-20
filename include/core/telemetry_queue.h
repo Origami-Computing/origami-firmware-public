@@ -61,5 +61,14 @@ void ack(int n);
 struct Stats { uint32_t queued, droppedVerbose, droppedDurable, journalFailures; };
 Stats stats();
 
+/** Downward hook installed by storage_actor so SD journal appends/rewrites execute
+ *  strictly on storage_task instead of blocking ui_task on SPI. Before registration,
+ *  journal persistence runs inline (boot and host tests). */
+using AsyncJournalScheduleFn = void (*)();
+void registerAsyncJournalFlusher(AsyncJournalScheduleFn scheduleFn);
+
+/** Called exclusively by storage_task (or flush barrier) to commit pending journal work. */
+void flushJournalFromStorageActor();
+
 }  // namespace telemetry_queue
 }  // namespace core

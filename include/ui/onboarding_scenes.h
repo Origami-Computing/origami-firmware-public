@@ -1,4 +1,6 @@
 #pragma once
+#include "assets/kami_dialogue.h"
+#include "ui/agent_conversation.h"
 #include "ui/onboarding_power_view.h"
 #include "apps/onboarding_demo.h"
 #include "ui/onboarding_flow_view.h"
@@ -92,7 +94,19 @@ template<class C> void render(C& c,unsigned page,unsigned ms,unsigned selection,
  ui::scene::Scene scene;navigation_existing::buildMenuScene(scene,280,240);scene.render(c);
  backPrompt(c);
  }
- else if(page==137||page==139){agent_transition_preview::render(c,ms,page==137?2:3,0);}
+ else if(page==137){agent_transition_preview::render(c,ms,2,0);}
+ else if(page==139){
+  if(detail&&!strcmp(detail,"transition"))agent_transition_preview::render(c,ms,3,0);
+  else if(detail&&!strcmp(detail,"long"))ui::agent_conversation::onboardingTalkReplyScene(c,"Start with one small step. Pick something you can finish today, and give yourself time to notice how it feels. Keep going gently.",int(selection),0,1);
+  else ui::agent_conversation::onboardingTalkReplyScene(c,"Nice to meet you!",0,0,1);
+ }
+ else if(page==144){
+  c.fillRect(0,0,280,240,kUiBg);
+  onboarding_navigation::chrome(c,true);
+  ui::raster::mask(c,assets::kami_dialogue::kBody,26,40,24,26,ui::agent_conversation::kLive,kUiBg);
+  ui::raster::mask(c,assets::kami_dialogue::kEyes,30,47,16,10,kUiFg,ui::agent_conversation::kLive);
+  ui::agent_conversation::onboardingTalkNoticeBox(c,detail&&detail[0]?detail:"I need Wi-Fi to chat. Let's connect.");
+ }
  else if(page==138){agent_transition_preview::render(c,800,3,0);c.fillRect(112,120,60,32,0xffff);loading(c,ms,136);}
 
 #endif
@@ -261,6 +275,176 @@ template<class C> void render(C& c,unsigned page,unsigned ms,unsigned selection,
  }} edge{c};
  ui::onboarding_flow::wheel(edge,0,false,kUiBg);
  ui::pixel_dialogue::draw(c,{24,164,232,60},0,0xffff);ui::onboarding_approved::wheelText(c,120000);}
+ else if(page==30){
+  // Seamless handoff into cine_camera View::Opening while agent transport pauses.
+  c.fillRect(0,0,280,240,kUiBg);
+  ui::design::center(c,"Opening camera",104,24,kUiFg,kUiBg);
+  for(int i=0;i<3;++i){
+   const unsigned phase=(ms/50u+24u-unsigned(i)*5u)%24u;
+   const int rise=phase<6?int(phase):phase<12?int(12-phase):0;
+   circle(c,120.f+i*20.f,161.f-float(rise),4.f,kUiFg,kUiBg);
+  }
+ }
+ else if(page==34){
+  // Celebratory onboarding completion screen: happy Kami eyes + copy drawn first,
+  // then full-screen transparent-blended geometric confetti & starburst bursts on top.
+  c.fillRect(0,0,280,240,kUiBg);
+  // Happy Kami eyes with a snappy celebratory pop-in bounce.
+  const float introT=std::min(1.f,float(ms)/420.f);
+  const float bounce=introT<1.f?std::exp(-float(ms)/170.f)*std::cos(float(ms)*6.2831853f/320.f):0.f;
+  const float nominal=72.f*(1.f+0.09f*bounce);
+  const auto* happy=ui::eye_rig::preset("happy");
+  const auto pose=happy?happy->pose:ui::eye_rig::kPresets[0].pose;
+  float closure=(1.f-0.13f*bounce);
+  if(ms>=1100u)closure*=ui::eye_rig::blink(uint32_t(ms-1100u)%4200u);
+  ui::eye_rig::RectSurface<C> eyes{c,kUiBg};
+  ui::eye_rig::drawRaster(eyes,0,28,280,124,pose,closure,kUiBg,nominal,0.f,0.f,false,255,0,-1,ui::eye_rig::kHomeSpacing,1.f);
+  ui::design::center(c,"Congrats, you're",162,20,kUiFg,kUiBg);
+  ui::design::center(c,"all done!",188,20,kUiFg,kUiBg);
+  // True transparent alpha-compositing over the existing framebuffer pixel so
+  // confetti overlapping black eyes or text has zero white halos or artifacts.
+  const auto opening=ui::safe_area::opening(display_safe_area::kProfile);
+  auto putBlend=[&](int x,int y,uint16_t color,float alpha){
+   if(alpha<=0.02f||!ui::safe_area::contains(opening,x,y))return;
+   const uint8_t a=uint8_t(std::min(255.f,alpha*255.f));
+   if(a>=250){c.fillRect(x,y,1,1,color);return;}
+   const uint16_t under=c.readPixel(x,y);
+   c.fillRect(x,y,1,1,ui::proportional::blend(color,under,a));
+  };
+  auto drawCapsule=[&](float ax,float ay,float bx,float by,float r,uint16_t color,float opacity){
+   if(opacity<=0.02f||r<=0.25f)return;
+   const float vx=bx-ax,vy=by-ay,len2=vx*vx+vy*vy;
+   const int x0=std::max(0,int(std::floor(std::min(ax,bx)-r-1.5f)));
+   const int x1=std::min(279,int(std::ceil(std::max(ax,bx)+r+1.5f)));
+   const int y0=std::max(0,int(std::floor(std::min(ay,by)-r-1.5f)));
+   const int y1=std::min(239,int(std::ceil(std::max(ay,by)+r+1.5f)));
+   for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+    const float px=x+0.5f,py=y+0.5f;
+    const float t=len2>1e-4f?std::max(0.f,std::min(1.f,((px-ax)*vx+(py-ay)*vy)/len2)):0.f;
+    const float d=std::hypot(px-ax-t*vx,py-ay-t*vy)-r;
+    if(d<0.75f)putBlend(x,y,color,std::max(0.f,std::min(1.f,0.65f-d))*opacity);
+   }
+  };
+  auto drawDot=[&](float cx,float cy,float r,uint16_t color,float opacity){
+   if(opacity<=0.02f||r<=0.25f)return;
+   const int x0=std::max(0,int(std::floor(cx-r-1.5f))),x1=std::min(279,int(std::ceil(cx+r+1.5f)));
+   const int y0=std::max(0,int(std::floor(cy-r-1.5f))),y1=std::min(239,int(std::ceil(cy+r+1.5f)));
+   for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+    const float d=std::hypot(x+0.5f-cx,y+0.5f-cy)-r;
+    if(d<0.75f)putBlend(x,y,color,std::max(0.f,std::min(1.f,0.65f-d))*opacity);
+   }
+  };
+  auto drawTriangle=[&](float cx,float cy,float r,float ang,uint16_t color,float opacity){
+   if(opacity<=0.02f||r<=0.5f)return;
+   float vx[3],vy[3];
+   for(int i=0;i<3;++i){const float a=ang+i*2.0943951f;vx[i]=cx+r*std::cos(a);vy[i]=cy+r*std::sin(a);}
+   const int x0=std::max(0,int(std::floor(cx-r-1.5f))),x1=std::min(279,int(std::ceil(cx+r+1.5f)));
+   const int y0=std::max(0,int(std::floor(cy-r-1.5f))),y1=std::min(239,int(std::ceil(cy+r+1.5f)));
+   for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+    const float px=x+0.5f,py=y+0.5f;
+    float maxSigned=-1e6f;
+    for(int i=0;i<3;++i){
+     const int j=(i+1)%3;
+     const float ex=vx[j]-vx[i],ey=vy[j]-vy[i],el=std::hypot(ex,ey);
+     const float sd=((px-vx[i])*ey-(py-vy[i])*ex)/el;
+     if(sd>maxSigned)maxSigned=sd;
+    }
+    if(maxSigned<0.75f)putBlend(x,y,color,std::max(0.f,std::min(1.f,0.65f-maxSigned))*opacity);
+   }
+  };
+  // Reference confetti palette (RGB565).
+  constexpr uint16_t kMint=0x1F11,kCoral=0xFAA9,kOrange=0xFBC5,kYellow=0xFE42,
+                     kMagenta=0xC1D9,kNavy=0x314B,kPurple=0x6235;
+  // Celebratory radial starburst pops across the full screen (above eyes & text).
+  struct Burst{float cx,cy;int rays;float startAng,spanAng,maxR,thick;unsigned startMs,durMs;uint16_t color;};
+  static constexpr Burst kBursts[]={
+   {258.f,172.f,7,1.85f,2.85f,40.f,2.2f,60u,900u,kMint},
+   {22.f,74.f,7,-1.15f,2.65f,36.f,2.0f,260u,850u,kOrange},
+   {148.f,44.f,8,0.15f,5.45f,30.f,1.9f,760u,820u,kYellow},
+   {242.f,62.f,7,1.95f,2.75f,34.f,1.9f,1420u,850u,kMagenta},
+   {32.f,176.f,7,-1.25f,2.65f,36.f,2.0f,1700u,880u,kMint},
+  };
+  for(const auto& b:kBursts){
+   if(ms<b.startMs||ms>b.startMs+b.durMs)continue;
+   const float u=float(ms-b.startMs)/float(b.durMs);
+   const float easeOut=1.f-(1.f-u)*(1.f-u)*(1.f-u);
+   const float easeIn=u*u;
+   const float r0=8.f+b.maxR*0.62f*easeIn;
+   const float r1=10.f+b.maxR*easeOut;
+   const float opacity=u<0.72f?1.f:std::max(0.f,1.f-(u-0.72f)/0.28f);
+   const float thick=b.thick*(1.f-0.35f*u);
+   if(r1<=r0+1.f)continue;
+   for(int i=0;i<b.rays;++i){
+    const float ang=b.startAng+(b.rays>1?b.spanAng*float(i)/float(b.rays-1):0.f);
+    const float ca=std::cos(ang),sa=std::sin(ang);
+    drawCapsule(b.cx+ca*r0,b.cy+sa*r0,b.cx+ca*r1,b.cy+sa*r1,thick,b.color,opacity);
+   }
+  }
+  // Full-screen geometric confetti bursting & raining cleanly over eyes and text.
+  enum Shape:uint8_t{Stick=0,Tri=1,Dot=2};
+  struct Piece{float x0,y0,vx,vy,size,ang0,spin;unsigned startMs,durMs;uint16_t color;Shape shape;};
+  static constexpr Piece kConfetti[]={
+   // Full-screen burst from left, right, and top (wave 1: 0..240ms)
+   {10.f,78.f,96.f,-72.f,6.5f,0.7f,2.4f,0u,2200u,kNavy,Stick},
+   {14.f,92.f,155.f,-86.f,7.0f,-1.1f,-2.8f,20u,2300u,kCoral,Stick},
+   {22.f,60.f,195.f,-52.f,4.4f,0.4f,3.1f,40u,2400u,kYellow,Tri},
+   {12.f,118.f,130.f,-42.f,2.3f,0.f,0.f,50u,2100u,kYellow,Dot},
+   {18.f,128.f,175.f,-22.f,4.2f,1.3f,-3.4f,30u,2200u,kMagenta,Tri},
+   {14.f,144.f,220.f,-34.f,2.4f,0.f,0.f,70u,2300u,kCoral,Dot},
+   {12.f,152.f,145.f,14.f,7.5f,1.0f,2.6f,50u,2350u,kOrange,Stick},
+   {16.f,164.f,110.f,32.f,6.2f,-0.8f,-2.2f,90u,2200u,kNavy,Stick},
+   {10.f,176.f,185.f,36.f,7.2f,0.45f,1.9f,110u,2400u,kOrange,Stick},
+   {20.f,136.f,260.f,-68.f,4.1f,2.1f,3.6f,60u,2200u,kMint,Tri},
+   {18.f,148.f,190.f,10.f,2.3f,0.f,0.f,100u,2150u,kPurple,Dot},
+   // Right emitter arcing across center & left
+   {270.f,140.f,-145.f,-118.f,7.0f,0.12f,-2.1f,30u,2350u,kMint,Stick},
+   {266.f,128.f,-195.f,-86.f,4.4f,0.9f,3.2f,50u,2300u,kMint,Tri},
+   {268.f,108.f,-125.f,-58.f,4.2f,-0.5f,-2.9f,80u,2200u,kYellow,Tri},
+   {266.f,122.f,-240.f,-38.f,4.2f,1.7f,3.5f,60u,2300u,kMagenta,Tri},
+   {264.f,138.f,-175.f,-26.f,2.4f,0.f,0.f,100u,2200u,kMagenta,Dot},
+   {270.f,152.f,-110.f,-40.f,2.2f,0.f,0.f,120u,2100u,kYellow,Dot},
+   {266.f,160.f,-160.f,-16.f,4.3f,0.3f,-3.0f,70u,2250u,kCoral,Tri},
+   {268.f,170.f,-195.f,12.f,6.8f,-0.75f,2.3f,40u,2350u,kNavy,Stick},
+   {270.f,156.f,-95.f,26.f,6.2f,1.1f,-2.6f,90u,2200u,kOrange,Stick},
+   {266.f,184.f,-140.f,34.f,2.3f,0.f,0.f,110u,2250u,kPurple,Dot},
+   // Upper-center shower drifting straight across eyes & text
+   {92.f,12.f,28.f,72.f,6.6f,0.5f,2.7f,80u,2300u,kCoral,Stick},
+   {136.f,10.f,-16.f,86.f,4.3f,-0.7f,-3.1f,120u,2350u,kMint,Tri},
+   {176.f,12.f,22.f,78.f,6.8f,1.2f,2.2f,150u,2300u,kYellow,Stick},
+   {208.f,14.f,-34.f,82.f,2.4f,0.f,0.f,180u,2200u,kMagenta,Dot},
+   {64.f,14.f,38.f,68.f,4.2f,1.6f,-2.9f,200u,2250u,kPurple,Tri},
+   // Second staggered full-screen wave (t=900..1650ms)
+   {12.f,166.f,170.f,-102.f,6.8f,-0.6f,2.5f,950u,2350u,kCoral,Stick},
+   {18.f,120.f,210.f,-54.f,4.3f,0.5f,-3.2f,1080u,2250u,kMint,Tri},
+   {118.f,10.f,34.f,94.f,6.6f,-0.4f,2.9f,1150u,2300u,kOrange,Stick},
+   {162.f,10.f,-26.f,98.f,4.3f,0.9f,-2.6f,1220u,2250u,kYellow,Tri},
+   {268.f,82.f,-180.f,-24.f,6.8f,0.8f,-2.4f,1280u,2250u,kNavy,Stick},
+   {266.f,102.f,-225.f,8.f,4.3f,-1.0f,3.1f,1360u,2150u,kMagenta,Tri},
+   {264.f,150.f,-155.f,-38.f,6.6f,-0.4f,2.7f,1440u,2050u,kCoral,Stick},
+   {84.f,14.f,46.f,88.f,2.4f,0.f,0.f,1520u,2000u,kMint,Dot},
+   {196.f,14.f,-42.f,92.f,6.5f,0.6f,-2.5f,1580u,1950u,kPurple,Stick},
+  };
+  for(const auto& p:kConfetti){
+   if(ms<p.startMs||ms>p.startMs+p.durMs)continue;
+   const float dt=float(ms-p.startMs)/1000.f;
+   const float u=float(ms-p.startMs)/float(p.durMs);
+   // Snappy burst with aerodynamic drag + gentle gravity drift across the full screen.
+   const float drag=(1.f-std::exp(-dt*2.1f))/2.1f;
+   const float cx=p.x0+p.vx*drag;
+   const float cy=p.y0+p.vy*drag+26.f*dt*dt;
+   const float pop=u<0.08f?u/0.08f:1.f;
+   const float fade=u>0.78f?std::max(0.f,1.f-(u-0.78f)/0.22f):1.f;
+   const float ang=p.ang0+p.spin*dt;
+   if(p.shape==Stick){
+    const float hl=p.size*pop,dx=hl*std::cos(ang),dy=hl*std::sin(ang);
+    drawCapsule(cx-dx,cy-dy,cx+dx,cy+dy,1.3f,p.color,fade);
+   }else if(p.shape==Tri){
+    drawTriangle(cx,cy,p.size*pop,ang,p.color,fade);
+   }else{
+    drawDot(cx,cy,p.size*pop,p.color,fade);
+   }
+  }
+ }
  else if(page==25)ui::onboarding_approved::navigation(c,25,120000,selection);
  else if(page==21||page==22){
   ui::onboarding_approved::background(c,page,120000,88,120,page==22,true);

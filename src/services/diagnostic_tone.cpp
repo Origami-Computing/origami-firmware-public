@@ -10,17 +10,32 @@ void Tone::start() {
     delay(50);
     (void)hal::audio::initCodec(0x18);
     (void)hal::audio::configureForPlayback();
+#ifdef ARDUINO
+    const uint16_t probeBp = hal::audio::getEffectiveOutputRoute() == hal::audio::OutputRoute::HeadphonesOnly
+        ? 5000u : audio::media_volume::kSpeakerMaxGainBasisPoints;
+    hal::audio::setFixedProbeScaleBasisPoints(probeBp);
+#endif
     (void)hal::audio::txBegin(44100);
     phase_ = 0.0f;
 }
 void Tone::writeBlock() {
     if (!hal::audio::txReady()) return;
     int16_t samples[256];
-    const float peakGain = hal::audio::getEffectiveOutputRoute() == hal::audio::OutputRoute::HeadphonesOnly
+    const bool hpOnly = hal::audio::getEffectiveOutputRoute() == hal::audio::OutputRoute::HeadphonesOnly;
+#ifdef ARDUINO
+    hal::audio::setFixedProbeScaleBasisPoints(
+        hpOnly ? 5000u : audio::media_volume::kSpeakerMaxGainBasisPoints);
+#endif
+    const float peakGain = hpOnly
         ? 0.5f : audio::media_volume::kSpeakerMaxGainBasisPoints / 10000.0f;
     core::dsp::generateSine(samples, 256, phase_, 440.0f, 44100.0f, peakGain);
     size_t written = 0;
     (void)hal::audio::txWrite(samples, 256, &written, portMAX_DELAY);
 }
-void Tone::stop() { hal::audio::txEnd(); }
+void Tone::stop() {
+    hal::audio::txEnd();
+#ifdef ARDUINO
+    hal::audio::setFixedProbeScaleBasisPoints(0);
+#endif
+}
 } }

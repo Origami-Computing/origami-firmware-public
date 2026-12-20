@@ -16,6 +16,13 @@ constexpr int kLowOutputs[] = {
 };
 // Driven by the unpowered parts; leave them high-impedance, no pull.
 constexpr int kInputs[] = { SPI_MISO, I2S_DIN_PIN };
+// Active-low SPI/panel control lines that remain powered during light sleep
+// (DISP.EN and VSYS stay ON). Latching them HIGH prevents GPIO45 (~RST) from
+// floating LOW through its external 100 kOhm pulldown when the digital GPIO
+// domain powers down in light sleep, and keeps both chip selects deselected.
+constexpr int kLightSleepHighOutputs[] = {
+  LCD_RESET_PIN, LCD_CS_PIN, SD_CS,
+};
 }  // namespace
 
 void parkForRailsOff() {
@@ -43,6 +50,31 @@ void releaseAfterDeepSleep() {
   digitalWrite(LCD_CS_PIN, HIGH);
   pinMode(SD_CS, OUTPUT);
   digitalWrite(SD_CS, HIGH);
+}
+
+void holdForLightSleep() {
+  for (int pin : kLightSleepHighOutputs) {
+    const gpio_num_t gpio = (gpio_num_t)pin;
+    gpio_set_level(gpio, 1);
+    // Keep fun_ie enabled (matching Arduino OUTPUT = INPUT_OUTPUT) so
+    // digitalRead(LCD_RESET_PIN) and hal::display::chipSelectLevel() keep
+    // reading back the driven HIGH level.
+    gpio_set_direction(gpio, GPIO_MODE_INPUT_OUTPUT);
+    gpio_hold_en(gpio);
+  }
+}
+
+void releaseAfterLightSleep() {
+  for (int pin : kLightSleepHighOutputs) {
+    const gpio_num_t gpio = (gpio_num_t)pin;
+    // Per ESP-IDF driver/gpio.h: restore digital output level and direction
+    // BEFORE releasing pad hold so the pin cannot glitch LOW to the 100 kOhm
+    // pulldown on unhold. Keep input buffer enabled (GPIO_MODE_INPUT_OUTPUT)
+    // so digitalRead() readback remains accurate after wake.
+    gpio_set_level(gpio, 1);
+    gpio_set_direction(gpio, GPIO_MODE_INPUT_OUTPUT);
+    gpio_hold_dis(gpio);
+  }
 }
 
 esp_err_t armExpanderWake() {

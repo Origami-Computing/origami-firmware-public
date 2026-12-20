@@ -8,15 +8,18 @@ inline float ramp(unsigned ms,unsigned start,unsigned length){return ease((float
 struct Frame {
  float avatar=0,body=0,menu=0,glow=0,listening=0,dots=0,bubble=0,eyes=1;
  float offsetX=0,offsetY=0;
+ float bar=1; // Status bar, when the previous screen had none: never ahead of the content.
  unsigned letters=0;
 };
-inline Frame menuHome(unsigned ms){Frame f;f.menu=1-ramp(ms,100,200);f.eyes=ramp(ms,300,300);return f;}
+inline Frame menuHome(unsigned ms){Frame f;f.menu=1-ramp(ms,100,200);f.eyes=f.bar=ramp(ms,300,300);return f;}
+// The eyes are already up; the bar replaces the conversation as it fades.
+inline Frame centeredHome(unsigned ms){Frame f;f.bar=ramp(ms,0,220);f.menu=1-f.bar;return f;}
 // Acknowledge capture on the first frame; decorative movement must not hide it.
 inline Frame homeListen(unsigned ms){Frame f;f.glow=1;f.listening=1;return f;}
 inline Frame listenReply(unsigned ms){Frame f;f.avatar=f.body=1;f.listening=1-ramp(ms,150,330);f.glow=1-ramp(ms,150,550);f.dots=ramp(ms,440,180)*(1-ramp(ms,960,200));f.bubble=ramp(ms,1030,420);f.letters=ms>1450?(ms-1450)/56:0;return f;}
 constexpr unsigned kReplyHomeDurationMs=520;
 inline Frame replyHome(unsigned ms){
- Frame f;f.bubble=1-ramp(ms,0,120);f.body=1-ramp(ms,40,90);f.letters=200;
+ Frame f;f.bubble=1-ramp(ms,0,120);f.body=1-ramp(ms,40,90);f.bar=ramp(ms,40,480);f.letters=200;
  const float t=std::max(0.f,std::min(1.f,(float(ms)-40)/480));
  const float q=t-1;
  // Fast departure, gentle positional overshoot, then a zero-velocity settle.

@@ -2,6 +2,9 @@
 #include <esp_heap_caps.h>
 #include <new>
 #include "ui/onboarding_scenes.h"
+#include "ui/home_lessons_view.h"
+#include "ui/list_view.h"
+#include "ui/menu_list.h"
 #include "ui/native_frame.h"
 #include "apps/app_store_app.h"
 #include "widgets/storage.h"
@@ -15,6 +18,7 @@
 #include "ui/onboarding_exit_prompt.h"
 #include "services/uploads.h"
 #include "services/agent_coordination.h"
+#include "services/agent_transport.h"
 #include "services/vibration.h"
 #include "services/onboarding_progress.h"
 #include "apps/menu_app.h"
@@ -39,6 +43,7 @@
 #include "ui/kami_motion.h"
 #include "services/automation.h"
 #include "ui/onboarding_phone_view.h"
+#include "services/video_upload_accounts.h"
 #include "services/phone_link.h"
 #include "hal/hal_ble.h"
 #include "sfx/sfx_lib.h"
@@ -53,7 +58,12 @@ using onboarding::Flow;
 Flow s_flow;
 enum class ExitChoice { Closed, Resume, Exit };
 ExitChoice s_exitChoice=ExitChoice::Closed;
+enum class PhoneRecovery { Closed, Action, Wait };
+PhoneRecovery s_phoneRecovery=PhoneRecovery::Closed;
 uint32_t s_promptOpenedAt=0;
+bool phoneLinkedAndWifi(){
+ return core::secrets::backendConfig().apiKey[0]&&(hal::wifi::connected()||core::secrets::wifiNetworkCount()>0);
+}
 services::custom_apps::Catalog* s_apps=nullptr;uint32_t s_catalogJob=0;bool s_catalogRequested=false;
 onboarding::Controls s_controls;
 bool s_audioSelected=false;
@@ -61,22 +71,52 @@ unsigned s_backCount=0;uint32_t s_usbSuccessAt=0;
 // Phone-led setup (services::phone_link hooks). The leap timeline is relative
 // to s_landAt; flags make its sound/haptic/event one-shot.
 uint32_t s_landAt=0;bool s_leapLanded=false,s_leapHappy=false,s_phoneCached=false;
-bool s_phoneLessons=false,s_phonePhoto=false;const char* s_lastLesson=nullptr;
+bool s_phoneLessons=false,s_phoneLessonsDone=false,s_phonePhoto=false;const char* s_lastLesson=nullptr;
+ui::ListView s_homeMenuList;
+ui::menu_list::State s_homeMenuState;
+uint32_t s_homeMenuMotionStart=0;
+uint8_t s_homeMenuMotionFrame=0;
+bool s_homeMenuDirty=true,s_homeMenuIconDirty=false;
+void resetHomeMenu(){
+ s_homeMenuList=ui::ListView{};
+ s_homeMenuList.totalItems=apps::menu::mainEntryCount();
+ s_homeMenuList.visibleRows=ui::home_lessons::kVisibleRows;
+ s_homeMenuList.selected=0;
+ s_homeMenuList.scrollFirst=0;
+ s_homeMenuState=ui::menu_list::State{};
+ s_homeMenuMotionStart=millis();
+ s_homeMenuMotionFrame=0;
+ s_homeMenuDirty=true;
+ s_homeMenuIconDirty=false;
+}
 // The landed page ignores device buttons, so a phone that leaves would strand
 // Kami there. After this long without a phone it shows the setup QR again; a
 // phone reconnecting from that QR page lands Kami back where it was.
 constexpr uint32_t kPhoneGoneMs=180000;
 uint32_t s_phoneGoneAt=0;bool s_phoneReturnable=false;
 const char* lessonName(unsigned p){
- switch(p){case 3:return "press_a";case 4:return "press_b";case 6:return "spin_c";case 5:return "press_c";case 36:case 18:case 19:return "menu";case 25:return "talk";default:return nullptr;}
+ switch(p){case 3:return "press_a";case 4:return "press_b";case 6:return "spin_c";case 5:return "press_c";case 36:case 18:case 19:return "menu";case Flow::kHome:return "home";case Flow::kOpenMenu:return "open_menu";case Flow::kMenuBack:return "menu_back";case 25:return "talk";default:return nullptr;}
+}
+unsigned pageForLessonName(const char* name){
+ if(!name||!name[0])return 0;
+ if(!strcmp(name,"press_a"))return 3;
+ if(!strcmp(name,"press_b"))return 4;
+ if(!strcmp(name,"spin_c"))return 6;
+ if(!strcmp(name,"press_c"))return 5;
+ if(!strcmp(name,"menu"))return Flow::kSelect;
+ if(!strcmp(name,"home"))return Flow::kHome;
+ if(!strcmp(name,"open_menu"))return Flow::kOpenMenu;
+ if(!strcmp(name,"menu_back"))return Flow::kMenuBack;
+ if(!strcmp(name,"talk")||!strcmp(name,"listening")||!strcmp(name,"thinking")||!strcmp(name,"reply")||!strcmp(name,"talk_error"))return 25;
+ return 0;
 }
 void publishLessonName(const char* name,const char* text=nullptr){
  if(name){if(name!=s_lastLesson)services::phone_link::publishLesson(name,text);s_lastLesson=name;}
  else if(s_lastLesson){services::phone_link::publishLesson("done");s_lastLesson=nullptr;}
 }
 void publishLessonPage(){publishLessonName(lessonName(s_flow.page));}
-// Phone lessons: the live talk lesson needs a linked account and Wi-Fi.
-bool phoneCanTalk(){return core::secrets::backendConfig().apiKey[0]&&hal::wifi::connected();}
+// Phone lessons: the live talk lesson needs a linked account and either Wi-Fi or the BLE phone relay.
+bool phoneCanTalk(){return core::secrets::backendConfig().apiKey[0]&&(hal::wifi::connected()||services::agent_transport::relayAvailable());}
 // While the home agent owns the screen during the phone talk lesson, mirror
 // its turn to the phone. Between phases the last one stays published.
 // The reply carries Kami's words so the phone can show the exchange; `done`
@@ -147,16 +187,7 @@ int s_cachePage=-1,s_cacheLetters=-1,s_cacheScroll=-1;
 void releaseDialogue(){s_dialogueCache.deleteSprite();s_cachePage=s_cacheLetters=-1;}
 void prepareMotion(){
  s_motion.close();s_motionReady=false;
- // Open-menu animation is owned by the shared approved scene painter.
- if(s_flow.page==34){
-  s_motionReady=s_motion.prepareOutro();s_dialogueCache.setColorDepth(16);
-  if(!s_dialogueCache.created())s_dialogueCache.createSprite(280,240);
-  if(s_dialogueCache.created()){
-   const auto wrapped=ui::onboarding_approved::wrap(ui::onboarding_approved::copy(22));
-   const unsigned n=ui::onboarding_intro::lineCount(wrapped.c_str());
-   ui::onboarding_approved::proposal(s_dialogueCache,22,120000,n>3?n-3:0,88,120,ui::onboarding_approved::copy(22),false,true);
-  }else s_motionReady=false;
- }
+ // Open-menu and completion animations are owned by the shared onboarding_scenes painter.
  if(s_flow.page==18||s_flow.page==33||s_flow.page==34)Serial.printf("[tutorial-motion] page=%u ready=%u\n",s_flow.page,s_motionReady);
 }
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -192,15 +223,18 @@ void serviceSpeech(unsigned ms){
 
 void save(){
  if(s_flow.wifiOnly)return;
- if(!services::onboarding_progress::save(s_flow.page,s_completed,s_flow.interest,s_flow.account,s_flow.joinWifi,s_flow.setupPublished,s_flow.connected)) Serial.println("[tutorial] progress save failed");
+ const unsigned persistPage=s_phoneLessons?0u:s_flow.page;
+ if(!services::onboarding_progress::save(persistPage,s_completed,s_flow.interest,s_flow.account,s_flow.joinWifi,s_flow.setupPublished,s_flow.connected)) Serial.println("[tutorial] progress save failed");
 }
 bool load(){
  const auto p=services::onboarding_progress::load();s_flow.reset();s_flow.interest=p.interest;s_flow.account=p.account;s_flow.joinWifi=p.joinWifi;s_flow.setupPublished=p.setupPublished;s_flow.connected=p.connected||hal::wifi::connected();s_flow.origin=p.account?40:(p.joinWifi?41:39);s_flow.setPage(p.page);s_completed=p.completed;return !s_completed;
 }
 void enterView(){
  s_exitChoice=ExitChoice::Closed;
+ s_phoneRecovery=PhoneRecovery::Closed;
  publishLessonPage();s_phoneCached=false;
  s_controls.reset(s_flow.page);s_controlSuccessDrawn=false;s_usbSuccessAt=0;s_catalogRequested=false;
+ if(s_flow.page==Flow::kMenuBack){s_homeMenuDirty=true;if(s_homeMenuList.totalItems<=0)resetHomeMenu();}
  refreshCopy();s_reviewCached=false;
  stopSpeech();s_speechLetters=s_speechBlips=0;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -210,14 +244,14 @@ void enterView(){
  s_started=millis();s_lastDraw=0;s_dirty=true;
 }
 void changed(){
- // Phone-started lessons hand back to the phone after the menu lesson.
- // With a linked account on Wi-Fi they first try talking to Kami (hold A+B).
+ s_phoneRecovery=PhoneRecovery::Closed;
+ // Phone-started lessons continue into the home-screen lessons after the menu lesson.
  if(s_phoneLessons&&s_flow.page==Flow::kInterest){
-  if(phoneCanTalk()){s_flow.account=s_flow.connected=true;s_flow.setPage(25);}
-  else{s_phoneLessons=false;showLanded();}
+  s_flow.setPage(Flow::kHome);
  }
  publishLessonPage();s_phoneCached=false;
  s_controls.reset(s_flow.page);s_controlSuccessDrawn=false;s_usbSuccessAt=0;s_catalogRequested=false;
+ if(s_flow.page==Flow::kMenuBack)resetHomeMenu();
  refreshCopy();s_reviewCached=false;
  stopSpeech();s_speechLetters=s_speechBlips=0;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -251,7 +285,7 @@ void prepareWorkflow(){
  refreshCopy();
  save();
 }
-void exitApp(){ui::setNativeFrameOverlay(nullptr);if(s_catalogJob)widgets::storage::abandon(s_catalogJob);s_catalogJob=0;if(s_apps){s_apps->~Catalog();heap_caps_free(s_apps);s_apps=nullptr;}s_photoTransport.release();stopSpeech();s_active=false;releaseDialogue();s_motion.close();s_navHint.deleteSprite();s_hintStyle=-1;if(s_photo.valid()&&!s_photoQueued)hal::sd::removeFile(s_photo.path);s_photo={};s_photoQueued=false;
+void exitApp(){ui::setNativeFrameOverlay(nullptr);if(s_catalogJob)widgets::storage::abandon(s_catalogJob);s_catalogJob=0;if(s_apps){s_apps->~Catalog();heap_caps_free(s_apps);s_apps=nullptr;}s_photoTransport.release();stopSpeech();s_active=false;s_phoneLessons=s_phoneLessonsDone=s_phonePhoto=false;s_lastLesson=nullptr;services::phone_link::clearLesson();releaseDialogue();s_motion.close();s_navHint.deleteSprite();s_hintStyle=-1;if(s_photo.valid()&&!s_photoQueued)hal::sd::removeFile(s_photo.path);s_photo={};s_photoQueued=false;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  s_frozen=false;s_preview=false;
 #endif
@@ -262,6 +296,12 @@ void startScanner(){
 void finish();
 void tick(uint32_t now){
  if(s_exitChoice!=ExitChoice::Closed)return;
+ if(s_phoneRecovery!=PhoneRecovery::Closed){
+  if(s_phoneReturnable && services::phone_link::connected()){
+   s_phoneRecovery=PhoneRecovery::Closed;s_phoneReturnable=false;showLanded();changed();return;
+  }
+  return;
+ }
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  if(s_frozen){if(now-s_lastDraw>=40)s_dirty=true;return;}
 #endif
@@ -296,23 +336,37 @@ void tick(uint32_t now){
  }
  if(s_flow.wifiOnly && s_flow.page==Flow::kFinished){NavHandler::instance().pop();return;}
  if(now-s_lastDraw>=40)s_dirty=true;
+ if(s_flow.page==Flow::kMenuBack){
+  const uint8_t frame=apps::menu::mainMotionFrame(now-s_homeMenuMotionStart);
+  if(frame!=s_homeMenuMotionFrame){s_homeMenuMotionFrame=frame;s_homeMenuIconDirty=true;s_dirty=true;}
+ }
  if(s_flow.page==Flow::kLeap&&s_landAt){
   const int32_t t=int32_t(now-s_landAt);
   if(t>=0&&!s_leapLanded){s_leapLanded=true;sfx::play(sfx::kSfxBootEyeLand);services::vibration::navigationFeedback(services::vibration::Cue::Select);services::phone_link::leapLanded();}
   if(t>=ui::onboarding_phone::kHappyAt&&!s_leapHappy){s_leapHappy=true;sfx::play(sfx::kSfxBootPresents);}
  }
  const bool phone=services::phone_link::connected();
- if(s_flow.page==Flow::kLeap&&s_leapLanded){
+ // Never auto-finish from server `onboarding_status=completed` while BLE is paused
+ // (account.verify, Talk to Kami voice turn, or photo upload): phone-led onboarding
+ // only completes and plays page 34 when the phone sends `setup.sync(done)` /
+ // `setup.finish`, or when the user explicitly selects Finish in recovery.
+ if((s_flow.page==Flow::kPhone||s_flow.page==Flow::kLeap)&&!s_flow.wifiOnly){
+  if(hal::input::chordDown()&&hal::input::chordHeldMs()>=3000u){
+   Serial.println("[tutorial] 3s A+B hold; opening recovery prompt");
+   s_phoneGoneAt=0;s_phoneRecovery=PhoneRecovery::Action;s_promptOpenedAt=now;s_phoneCached=false;
+   hal::input::suppressUntilButtonsReleased();s_dirty=true;return;
+  }
   if(phone)s_phoneGoneAt=0;
   else if(!s_phoneGoneAt)s_phoneGoneAt=now|1;
   else if(now-s_phoneGoneAt>=kPhoneGoneMs){
-   Serial.println("[tutorial] phone gone; showing the setup QR again");
-   s_phoneGoneAt=0;s_phoneReturnable=true;s_flow.setPage(Flow::kPhone);s_landAt=0;changed();
+   Serial.println("[tutorial] phone gone; opening recovery prompt");
+   s_phoneGoneAt=0;s_phoneReturnable=(s_flow.page==Flow::kLeap);
+   s_phoneRecovery=PhoneRecovery::Action;s_promptOpenedAt=now;s_phoneCached=false;s_dirty=true;return;
   }
+  if(s_flow.page==Flow::kPhone&&s_phoneReturnable&&phone){s_phoneReturnable=false;showLanded();changed();return;}
  }else{
   s_phoneGoneAt=0;
-  if(s_flow.page!=Flow::kPhone)s_phoneReturnable=false;
-  else if(s_phoneReturnable&&phone){s_phoneReturnable=false;showLanded();changed();}
+  s_phoneReturnable=false;
  }
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
  if(s_frozen)return;
@@ -335,7 +389,7 @@ void tick(uint32_t now){
   services::custom_apps::Result result;
   if(s_catalogJob&&widgets::storage::take(s_catalogJob,result,nullptr,s_apps)){s_catalogJob=0;s_dirty=true;}
  }
- if(s_flow.page==34){if(elapsed()>=6500){s_flow.outroFinished();finish();}return;}
+ if(s_flow.page==34){if(elapsed()>=3500){s_flow.outroFinished();finish();}return;}
  if(s_flow.page==30){if(s_photoTransport.pollAcquire())apps::cine_camera::beginTutorialCapture();return;}
  if(s_flow.page==Flow::kSending){
   auto* queue=services::uploads::readyQueue();
@@ -358,6 +412,31 @@ void tick(uint32_t now){
 void finish(){s_completed=true;save();NavHandler::instance().popToRoot();}
 void onInput(hal::input::InputEvent ev){
  using ET=hal::input::EventType;Input input;
+ if(s_phoneRecovery!=PhoneRecovery::Closed){
+  if(ev.type==ET::Scroll && ev.delta){
+   s_phoneRecovery=ev.delta<0?PhoneRecovery::Action:PhoneRecovery::Wait;
+   s_dirty=true;
+  }else if(ev.type==ET::ButtonA_Tap){
+   s_phoneRecovery=PhoneRecovery::Closed;
+   s_phoneCached=false;
+   s_dirty=true;
+  }else if(ev.type==ET::ButtonC_Tap || ev.type==ET::ButtonB_Tap){
+   const auto choice=s_phoneRecovery;
+   s_phoneRecovery=PhoneRecovery::Closed;
+   s_phoneCached=false;
+   if(choice==PhoneRecovery::Action){
+    if(phoneLinkedAndWifi()){
+     phoneFinish();
+    }else{
+     s_phoneLessons=s_phonePhoto=false;
+     s_flow.reset();s_flow.setPage(0);changed();
+    }
+   }else{
+    s_dirty=true;
+   }
+  }
+  return;
+ }
  if(s_exitChoice!=ExitChoice::Closed){
   if(ev.type==ET::Scroll && ev.delta){
    s_exitChoice=ev.delta<0?ExitChoice::Exit:ExitChoice::Resume;
@@ -403,6 +482,24 @@ void onInput(hal::input::InputEvent ev){
   default:return;
  }
  if(s_flow.page==Flow::kSending){if(input==Input::A)s_photoStop=PhotoStop::Review;return;}
+ if(s_flow.page==Flow::kMenuBack){
+  if(input==Input::Rotate){
+   s_homeMenuList.totalItems=apps::menu::mainEntryCount();
+   s_homeMenuList.visibleRows=ui::home_lessons::kVisibleRows;
+   const int before=s_homeMenuList.selected;
+   s_homeMenuList.scroll(ev.delta);
+   s_flow.selection=unsigned(s_homeMenuList.selected);
+   if(s_homeMenuList.selected!=before){
+    s_homeMenuMotionStart=millis();
+    s_homeMenuMotionFrame=0;
+    s_homeMenuIconDirty=false;
+    s_dirty=true;
+   }
+   return;
+  }
+  services::vibration::suppressInputFeedback();
+  return;
+ }
  if(input==Input::Rotate){
   if(s_flow.turn(ev.delta)){services::vibration::navigationFeedback(services::vibration::Cue::Select);changed();
    if(s_flow.page==19){s_backCount=0;NavHandler::instance().push(&apps::menu::app);}
@@ -410,6 +507,7 @@ void onInput(hal::input::InputEvent ev){
   }
   if(s_flow.page==22){s_text.turn(ev.delta,ui::onboarding_intro::lineCount(dialogueCopy()),textRows(),0);s_dirty=true;}return;
  }
+ if(s_phoneLessons&&s_flow.page==25){services::vibration::suppressInputFeedback();return;}
  if(s_flow.page==31||s_flow.page==Flow::kPhotoError){
   const bool retry=s_flow.page==31?input==Input::B:input==Input::C&&s_flow.selection==0;
   const bool retake=input==Input::A||(s_flow.page==Flow::kPhotoError&&input==Input::C&&s_flow.selection==1);
@@ -450,13 +548,38 @@ bool onChord(){
   return true;
  }
  if(s_flow.page==123){s_flow.setPage(124);changed();return true;}
+ if(s_flow.page==Flow::kHome||s_flow.page==Flow::kOpenMenu){return true;}
+ if(s_flow.page==Flow::kMenuBack){
+  hal::input::suppressUntilButtonsReleased();
+  services::vibration::navigationFeedback(services::vibration::Cue::Back);
+  if(phoneCanTalk()){s_flow.account=s_flow.connected=true;s_flow.setPage(25);}
+  else{s_phoneLessons=false;s_phoneLessonsDone=true;showLanded();}
+  changed();
+  return true;
+ }
  if(elapsed()+s_text.offset<readyAt()||!s_flow.beginTalk())return true;
  stopSpeech();save();releaseDialogue();
+ const bool phoneLessons=s_phoneLessons;
+ const char* lastLesson=s_lastLesson;
  auto& nav=NavHandler::instance();nav.popToRoot();
  // Hand the same physical chord to the normal home agent, preserving release-to-send.
- s_active=true;s_talkPending=true;s_agentStarted=false;
+ // nav.popToRoot() ran exitApp(), so restore phone-lesson ownership for the talk handoff.
+ s_active=true;s_phoneLessons=phoneLessons;s_lastLesson=lastLesson;
+ s_talkPending=true;s_agentStarted=false;
  nav.setWorkflowPolicy({true,false,false,false,false});
- hal::input::InputEvent chord;chord.type=hal::input::EventType::Chord_AB;nav.dispatch(chord);s_agentStarted=!apps::agent::isAtHomescreen();
+ if(s_phoneLessons)apps::agent::setOnboardingTalkMode(true);
+ s_talkReply[0]='\0';
+ hal::input::InputEvent chord;chord.type=hal::input::EventType::Chord_AB;nav.dispatch(chord);
+ s_agentStarted=!apps::agent::isAtHomescreen();
+ if(!s_agentStarted){
+  s_talkPending=false;
+  apps::agent::setOnboardingTalkMode(false);
+  nav.setWorkflowPolicy({});
+  s_flow.setPage(25);
+  nav.push(&app);
+ }else{
+  publishTalkPhase();
+ }
  return true;
 }
 void clock(TFT_eSprite& c){char time[8]={0};core::time::formatClockHHMM(time,sizeof(time));ui::pixel_text::centered(c,time[0]?time:"--:--",15,2);}
@@ -503,9 +626,28 @@ void draw(TFT_eSprite& c){
  if(s_preview){ui::onboarding_scenes::render(c,s_flow.page,ms,s_previewSelection,s_previewDetail);s_drawUs=micros()-started;hal::display::markAllDirty();return;}
 #endif
  if(s_flow.page==Flow::kPhone){
-  if(!s_phoneCached){ui::onboarding_phone::waiting(c);s_phoneCached=true;}
+  if(!s_phoneCached||s_phoneRecovery!=PhoneRecovery::Closed){ui::onboarding_phone::waiting(c,core::secrets::isStagingServerActive());s_phoneCached=(s_phoneRecovery==PhoneRecovery::Closed);}
  }else if(s_flow.page==Flow::kLeap){
   ui::onboarding_phone::leap(c,s_landAt?int(int32_t(millis()-s_landAt)):-100000);
+ }else if(s_flow.page==Flow::kMenuBack){
+  const uint32_t now=millis();
+  s_homeMenuList.totalItems=apps::menu::mainEntryCount();
+  s_homeMenuList.visibleRows=ui::home_lessons::kVisibleRows;
+  if(s_homeMenuDirty)c.fillSprite(kUiBg);
+  const uint32_t focusedMs=now-s_homeMenuMotionStart;
+  const auto itemAt=[&](int i){return apps::menu::mainListItem(i,i==s_homeMenuList.selected,focusedMs);};
+  s_homeMenuState.draw(c,s_homeMenuList,itemAt,now,s_homeMenuDirty,s_homeMenuIconDirty,
+                       ui::home_lessons::kVisibleRows,ui::home_lessons::menuLayout());
+  s_homeMenuDirty=s_homeMenuIconDirty=false;
+  ui::home_lessons::drawMenuFooter(c,ms);
+ }else if(s_flow.page==Flow::kHome||s_flow.page==Flow::kOpenMenu||(s_flow.page==25&&s_phoneLessons)){
+  c.fillSprite(kUiBg);
+  auto& chrome=NavHandler::instance().chrome();
+  chrome.service(millis());
+  chrome.paintGlyphOverlay(hal::display::tft(),kUiBg);
+  if(s_flow.page==Flow::kHome)ui::home_lessons::drawHomeContent(c,ms);
+  else if(s_flow.page==Flow::kOpenMenu)ui::home_lessons::drawOpenMenuContent(c,ms);
+  else ui::home_lessons::drawTalkContent(c,ms);
  }else if(s_flow.page==31){
   if(!s_reviewCached){
    c.fillSprite(kUiBg);
@@ -518,20 +660,26 @@ void draw(TFT_eSprite& c){
   unsigned selection=s_flow.selection;char detail[80]={};
   if(onboarding::Controls::accepts(s_flow.page))snprintf(detail,sizeof(detail),"%.1f,%u,%u",s_controls.angleDegrees(),s_controls.held,s_controls.success);
   if(s_flow.page==Flow::kBuildConnect)selection=s_usbSuccessAt?1:0;
-  if(s_flow.page>=40&&s_flow.page<=42||s_flow.page==128)selection=ORIGAMI_STAGING_BUILD?0:1;
+  if(s_flow.page>=40&&s_flow.page<=42||s_flow.page==128)selection=core::secrets::isStagingServerActive()?0:1;
   if(s_flow.page==Flow::kPhotoError)snprintf(detail,sizeof(detail),"%s",s_photoError);
   if(s_flow.page==Flow::kPhotoSent)snprintf(detail,sizeof(detail),"Available in your account");
   if(s_flow.page==132)snprintf(detail,sizeof(detail),"%s",apps::app_store::lastInstalledName());
   if(s_flow.page==133||s_flow.page==134)selection=s_flow.installed?1:0;
   if(s_flow.page==133||s_flow.page==134){
    const char* names[services::custom_apps::kCatalogEntries];
-   const unsigned count=s_apps?s_apps->count:0;
+   const unsigned count=s_apps?unsigned(std::min(s_apps->count,services::custom_apps::kCatalogEntries)):0u;
    for(unsigned i=0;i<count;++i)names[i]=s_apps->entries[i].name;
    ui::onboarding_scenes::customMenu(c,s_flow.installed,s_flow.page==134,ms,names,count);
   }else ui::onboarding_scenes::render(c,s_flow.page,ms,selection,detail);
  }
  if(s_exitChoice!=ExitChoice::Closed){
   ui::onboarding_flow::exitPrompt(c,s_exitChoice==ExitChoice::Exit);
+  s_drawUs=micros()-started;
+  hal::display::markAllDirty();
+  return;
+ }
+ if(s_phoneRecovery!=PhoneRecovery::Closed){
+  ui::onboarding_flow::phoneRecoveryPrompt(c,phoneLinkedAndWifi(),s_phoneRecovery==PhoneRecovery::Action);
   s_drawUs=micros()-started;
   hal::display::markAllDirty();
   return;
@@ -602,14 +750,16 @@ static void drawNavigationHint(TFT_eSprite& c){
 
 void replay(){
  s_audioSelected=false;
+ s_phoneLessons=s_phoneLessonsDone=s_phonePhoto=false;
  NavHandler::instance().setWorkflowPolicy({});
- s_talkPending=s_agentStarted=false;
+ s_talkPending=s_agentStarted=false;apps::agent::setOnboardingTalkMode(false);
  auto& nav=NavHandler::instance();nav.popToRoot();load();s_flow.reset();s_active=true;s_bootChecked=true;
  services::notifyUserActivity();nav.push(&app);
 }
 void beginWifiSetup(){
  s_audioSelected=false;
- s_talkPending=s_agentStarted=false;
+ s_phoneLessons=s_phoneLessonsDone=s_phonePhoto=false;
+ s_talkPending=s_agentStarted=false;apps::agent::setOnboardingTalkMode(false);
  s_flow.beginWifiSetup();s_active=true;
  services::notifyUserActivity();NavHandler::instance().push(&app);
 }
@@ -623,10 +773,17 @@ void serviceBootOffer(){
   publishTalkPhase();
   if(s_agentStarted&&nav.depth()==1&&!nav.systemScreenActive()&&apps::agent::isAtHomescreen()){
    s_talkPending=false;
+   apps::agent::setOnboardingTalkMode(false);
    if(s_phoneLessons){
-    s_phoneLessons=false;showLanded();
-    // `done` with the reply; enterView must not republish a bare `done`.
-    services::phone_link::publishLesson("done",s_talkReply);s_lastLesson=nullptr;
+    const bool finishedTurn=s_lastLesson&&(!strcmp(s_lastLesson,"reply")||!strcmp(s_lastLesson,"talk_error"));
+    if(finishedTurn){
+     s_phoneLessons=false;s_phoneLessonsDone=true;showLanded();
+     // `done` with the reply; enterView must not republish a bare `done`.
+     services::phone_link::publishLesson("done",s_talkReply);s_lastLesson=nullptr;
+    }else{
+     // Cancelled or silent release without reply/error: return cleanly to talk Waiting.
+     s_flow.setPage(25);s_lastLesson=nullptr;
+    }
    }else s_flow.agentReturned();
    nav.push(&app);nav.setWorkflowPolicy({});
   }
@@ -646,9 +803,6 @@ void serviceBootOffer(){
  if(!progress.completed){
   if(!progress.offered && !services::onboarding_progress::markOffered()){Serial.println("[tutorial] first-boot marker save failed");return;}
   offerPhoneSetup();
-  // Kami restarted mid phone setup so BLE could start (after the talk
-  // lesson): land back on the phone-led page; the phone continues.
-  if(services::phone_link::takeSetupRestart()){showLanded();services::phone_link::publishLesson("done");}
   s_active=true;services::notifyUserActivity();nav.push(&app);
  }
 }
@@ -657,7 +811,11 @@ void serviceBootOffer(){
 // covering camera/menu/agent keeps ownership and the phone gets `unavailable`.
 static bool phoneTarget(){
  auto& nav=NavHandler::instance();
- if(isActive())return s_exitChoice==ExitChoice::Closed;
+ if(isActive()){
+  if(s_exitChoice!=ExitChoice::Closed)return false;
+  s_phoneRecovery=PhoneRecovery::Closed;s_phoneCached=false;
+  return true;
+ }
  if(s_active||nav.depth()!=1||nav.systemScreenActive())return false;
  if(services::onboarding_progress::load().completed)return false;
  s_bootChecked=true;load();s_active=true;services::notifyUserActivity();nav.push(&app);
@@ -665,17 +823,34 @@ static bool phoneTarget(){
 }
 bool phoneLeap(uint32_t landInMs){
  if(!phoneTarget()||s_flow.wifiOnly)return false;
+ s_phoneLessons=s_phoneLessonsDone=false;
  s_flow.setPage(Flow::kLeap);changed();
  s_landAt=millis()+landInMs;s_leapLanded=s_leapHappy=false;
  return true;
 }
-bool phoneLessons(){
+static bool phoneLessonsAt(const char* resumeLesson){
  if(!phoneTarget()||s_flow.wifiOnly)return false;
- s_phoneLessons=true;s_flow.setPage(3);changed();return true;
+ unsigned startPage=3;
+ if(resumeLesson&&resumeLesson[0]){
+  const unsigned target=pageForLessonName(resumeLesson);
+  if(target==25){
+   if(phoneCanTalk()||phoneLinkedAndWifi()){s_flow.account=s_flow.connected=true;startPage=25;}
+   else{s_phoneLessons=false;s_phoneLessonsDone=true;showLanded();s_lastLesson=nullptr;services::phone_link::publishLesson("done");changed();return true;}
+  }else if(target){
+   startPage=target;
+  }
+ }
+ s_phoneLessonsDone=false;
+ s_phoneLessons=true;
+ s_lastLesson=nullptr;
+ s_flow.setPage(startPage);changed();return true;
+}
+bool phoneLessons(){
+ return phoneLessonsAt(nullptr);
 }
 bool phonePhoto(){
  if(!phoneTarget()||s_flow.wifiOnly)return false;
- s_phoneLessons=false;s_phonePhoto=true;s_flow.setPage(30);changed();return true;
+ s_phoneLessons=s_phoneLessonsDone=false;s_phonePhoto=true;s_flow.setPage(30);changed();return true;
 }
 bool phoneFinish(){
  if(!s_active){
@@ -683,26 +858,163 @@ bool phoneFinish(){
   s_completed=true;return services::onboarding_progress::save(0,true);
  }
  if(!isActive()||s_flow.wifiOnly)return false;
- s_phoneLessons=s_phonePhoto=false;s_flow.setPage(34);changed();return true;
+ if(s_flow.page==34)return true;
+ s_phoneLessons=s_phoneLessonsDone=s_phonePhoto=false;s_flow.setPage(34);changed();
+ sfx::play(sfx::kSfxOnboardingComplete);
+ services::vibration::navigationFeedback(services::vibration::Cue::Select);
+ return true;
 }
 bool phoneSetupDone(){return services::onboarding_progress::load().completed;}
 // Keep BLE beside Wi-Fi only for the onboarding workflow itself, not the
 // Settings Wi-Fi reuse of these pages.
 bool phoneSetupActive(){return s_active&&!s_flow.wifiOnly;}
 bool phoneSetupVisible(){return isActive()&&!s_flow.wifiOnly;}
+const char* phoneSetupPhase(){
+ if(phoneSetupDone()||(s_active&&!s_flow.wifiOnly&&(s_flow.page==34||s_flow.page==23)))return "done";
+ if(!s_active||s_flow.wifiOnly)return "waiting_phone";
+ if(s_flow.page==Flow::kPhone)return "waiting_phone";
+ if(s_talkPending||lessonName(s_flow.page)!=nullptr||s_flow.page==Flow::kSelect||
+    (s_flow.page>=122&&s_flow.page<=124))return "controls";
+ if(s_flow.page==30||s_flow.page==31||s_flow.page==Flow::kSending||
+    s_flow.page==Flow::kPhotoError||s_flow.page==Flow::kPhotoSent)return "photo";
+ return "leap_idle";
+}
+const char* phoneCoveredBy(){
+ if(phoneSetupDone()||!s_active||s_flow.wifiOnly)return "none";
+ App* top=NavHandler::instance().top();
+ if(top==&apps::menu::app)return "menu";
+ if(top==&apps::cine_camera::app)return "camera";
+ if(top==&apps::agent::app||s_talkPending)return "agent";
+ return "none";
+}
+const char* phoneLesson(){
+ if(phoneSetupDone()||s_phoneLessonsDone||(s_active&&!s_flow.wifiOnly&&(s_flow.page==34||s_flow.page==23)))return "done";
+ if(!s_phoneLessons)return "none";
+ if(s_talkPending){
+  if(apps::agent::isRecording())return "listening";
+  if(apps::agent::isSending())return "thinking";
+  if(apps::agent::isShowingError())return "talk_error";
+  if(apps::agent::isOnReplyScreen())return "reply";
+  if(s_lastLesson&&(!strcmp(s_lastLesson,"listening")||!strcmp(s_lastLesson,"thinking")||
+                    !strcmp(s_lastLesson,"talk_error")||!strcmp(s_lastLesson,"reply")))return s_lastLesson;
+  return "talk";
+ }
+ if(s_active&&!s_flow.wifiOnly){
+  if(const char* name=lessonName(s_flow.page))return name;
+ }
+ return "none";
+}
+static bool unwindToTutorial(bool keepPhoto){
+ auto& nav=NavHandler::instance();
+ s_exitChoice=ExitChoice::Closed;
+ s_phoneRecovery=PhoneRecovery::Closed;
+ s_phoneCached=false;
+ if(s_talkPending||nav.top()==&apps::agent::app){
+  apps::agent::setOnboardingTalkMode(false);
+  if(nav.depth()>1)nav.popToRoot();
+  apps::agent::returnToHomescreen();
+  nav.setWorkflowPolicy({});
+  s_talkPending=false;
+  s_agentStarted=false;
+ }
+ if(!keepPhoto)s_phonePhoto=false;
+ if(s_active){
+  while(nav.depth()>1&&nav.top()!=&app)nav.pop();
+ }else if(nav.depth()>1){
+  nav.popToRoot();
+ }
+ if(!keepPhoto){
+  s_photoTransport.release();
+  (void)releasePhotoQueue();
+  s_photoStop=PhotoStop::None;
+  if(s_photo.valid()&&!s_photoQueued)hal::sd::removeFile(s_photo.path);
+  s_photo={};
+ }
+ if(s_active&&!isActive()&&nav.depth()==1&&!nav.systemScreenActive())nav.push(&app);
+ return isActive()||phoneTarget();
+}
+services::phone_link::SyncOutcome phoneSync(const char* phase,bool completed,const char* lesson){
+ using S=services::phone_link::SyncStatus;
+ auto& nav=NavHandler::instance();
+ const bool wantDone=completed||(phase&&!strcmp(phase,"done"));
+ if(wantDone){
+  if(phoneSetupDone()){
+   services::phone_link::clearLesson();
+   if(s_active&&!s_flow.wifiOnly){
+    s_phoneLessons=s_phoneLessonsDone=s_phonePhoto=false;s_lastLesson=nullptr;s_talkReply[0]=0;
+    apps::agent::setOnboardingTalkMode(false);
+    s_talkPending=s_agentStarted=false;
+    nav.setWorkflowPolicy({});
+    nav.popToRoot();
+   }
+   return {S::Ok,nullptr};
+  }
+  if(s_flow.wifiOnly)return {S::Unavailable,"wifi setup active"};
+  if(s_active&&s_flow.page==34){services::phone_link::clearLesson();return {S::Ok,nullptr};}
+  if(s_active||s_talkPending||nav.top()==&apps::agent::app){
+   s_phoneLessons=s_phoneLessonsDone=false;s_lastLesson=nullptr;s_talkReply[0]=0;
+   if(!unwindToTutorial(false)&&s_active)return {S::Unavailable,"setup not active"};
+  }
+  services::phone_link::clearLesson();
+  return phoneFinish()?services::phone_link::SyncOutcome{S::Ok,nullptr}
+                      :services::phone_link::SyncOutcome{S::Unavailable,"setup not active"};
+ }
+ if(phoneSetupDone()||s_flow.wifiOnly||nav.systemScreenActive())return {S::Unavailable,"setup not active"};
+ if(!phase)return {S::Failed,"invalid phase"};
+ if(!strcmp(phase,"leap_idle")){
+  s_phoneLessons=s_phoneLessonsDone=false;s_lastLesson=nullptr;s_talkReply[0]=0;
+  services::phone_link::clearLesson();
+  if(!unwindToTutorial(false))return {S::Unavailable,"setup not active"};
+  showLanded();changed();
+  return {S::Ok,nullptr};
+ }
+ if(!strcmp(phase,"controls")){
+  if(s_phoneLessons&&(s_talkPending||(s_active&&s_flow.page==19))){
+   while(nav.depth()>1&&nav.top()!=&apps::menu::app&&nav.top()!=&app)nav.pop();
+   return {S::Ok,nullptr};
+  }
+  if(s_phoneLessons&&isActive()&&(lessonName(s_flow.page)!=nullptr||s_flow.page==Flow::kSelect)){
+   return {S::Ok,nullptr};
+  }
+  if(s_phoneLessonsDone&&lesson&&lesson[0]){
+   return {S::Ok,nullptr};
+  }
+  if(!unwindToTutorial(false))return {S::Unavailable,"setup not active"};
+  return phoneLessonsAt(lesson)?services::phone_link::SyncOutcome{S::Ok,nullptr}
+                               :services::phone_link::SyncOutcome{S::Unavailable,"setup not active"};
+ }
+ if(!strcmp(phase,"photo")){
+  if(!services::video_upload_accounts::identityKnown()||!core::time::isSynced()){
+   return {S::Unavailable,"account verification or clock sync required"};
+  }
+  if(s_active&&(s_flow.page==30||s_flow.page==31||s_flow.page==Flow::kSending||
+                s_flow.page==Flow::kPhotoError||s_flow.page==Flow::kPhotoSent)){
+   if(s_flow.page==30)while(nav.depth()>1&&nav.top()!=&apps::cine_camera::app&&nav.top()!=&app)nav.pop();
+   services::phone_link::clearLesson();
+   return {S::Ok,nullptr};
+  }
+  s_phoneLessons=s_phoneLessonsDone=false;s_lastLesson=nullptr;s_talkReply[0]=0;
+  services::phone_link::clearLesson();
+  if(!unwindToTutorial(false))return {S::Unavailable,"setup not active"};
+  return phonePhoto()?services::phone_link::SyncOutcome{S::Ok,nullptr}
+                     :services::phone_link::SyncOutcome{S::Unavailable,"setup not active"};
+ }
+ return {S::Failed,"invalid phase"};
+}
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 bool restartForTesting(){
  // Keep "offered": a development board without a passed factory checklist
  // otherwise boots into the factory test if it restarts before this reopens.
  if(!services::onboarding_progress::resetForDevelopment()||!services::onboarding_progress::markOffered())return false;
+ s_phoneLessons=s_phoneLessonsDone=s_phonePhoto=false;s_lastLesson=nullptr;
  NavHandler::instance().setWorkflowPolicy({});
- s_talkPending=s_agentStarted=false;NavHandler::instance().popToRoot();s_bootChecked=false;return true;
+ s_talkPending=s_agentStarted=false;apps::agent::setOnboardingTalkMode(false);NavHandler::instance().popToRoot();s_bootChecked=false;return true;
 }
 void printStatus(){Serial.printf("[tutorial] compositedHints=%u\n",s_compositedHints);Serial.printf("[tutorial-route] interest=%u account=%u wifi=%u selection=%u\n",s_flow.interest,s_flow.account,s_flow.joinWifi,s_flow.selection);const auto audio=sfx::typewriterStats();Serial.printf("[tutorial] page=%u elapsed=%u ready=%u active=%u practiced=%u completed=%u reveal=%u scroll=%u agent=%u recording=%u thinking=%u reply=%u error=%u drawUs=%lu fps=%.1f saved=%08lx speechOpen=%u speechBlips=%u audioBlips=%lu audioAvgGap=%lu audioMaxGap=%lu motion=%u\n",s_flow.page,elapsed(),readyAt(),isActive(),s_flow.practiced,s_completed,s_text.offset,s_text.scroll,s_talkPending,apps::agent::isRecording(),apps::agent::isSending(),apps::agent::isOnReplyScreen(),apps::agent::isShowingError(),(unsigned long)s_drawUs,hal::display::currentFps(),(unsigned long)services::onboarding_progress::savedRecordForDevelopment(),s_speechOpen,s_speechBlips,(unsigned long)audio.played,(unsigned long)(audio.played>1?audio.totalGapMs/(audio.played-1):0),(unsigned long)audio.maxGapMs,s_motionReady);}
 bool debugSeek(unsigned page,unsigned ms){
  if(!isActive()||(page>143&&(page<160||page>162))||(page>=12&&page<=15)||page==19||page==20||page==23||page==27||page==30||page==31)return false;
- s_preview=false;stopSpeech();s_speechLetters=s_speechBlips=0;releaseDialogue();s_text.reset();s_scrollFrom=s_scrollTarget=0;s_scrollAt=millis();s_flow.setPage(page==26?25:page);s_controls.reset(s_flow.page);s_controlSuccessDrawn=false;refreshCopy();s_scanAfter=readyAt()+kScanReadingPauseMs;s_text.scroll=0;s_frozen=true;s_frozenMs=ms;prepareMotion();s_dirty=true;return true;
+ s_preview=false;stopSpeech();s_speechLetters=s_speechBlips=0;releaseDialogue();s_text.reset();s_scrollFrom=s_scrollTarget=0;s_scrollAt=millis();s_flow.setPage(page==26?25:page);if(s_flow.page==Flow::kMenuBack)resetHomeMenu();s_controls.reset(s_flow.page);s_controlSuccessDrawn=false;refreshCopy();s_scanAfter=readyAt()+kScanReadingPauseMs;s_text.scroll=0;s_frozen=true;s_frozenMs=ms;prepareMotion();s_dirty=true;return true;
 }
 bool debugPreview(unsigned page,unsigned ms,unsigned selection,const char* detail){
  if(ms>120000||selection>8||!debugSeek(page,ms))return false;

@@ -1,5 +1,5 @@
 #include "services/ota_access.h"
-#include <Preferences.h>
+#include "core/store.h"
 #include <cstring>
 namespace services { namespace ota_access {
 namespace {
@@ -14,25 +14,19 @@ bool valid(const char* key) {
 }
 bool read(char (&key)[kKeySize]) {
     key[0] = 0;
-    Preferences prefs;
     // Shares the factory-reset namespace; no baked fallback or persisted role.
-    if (!prefs.begin("secrets", true)) return false;
-    // Unprovisioned devices are normal. Avoid Preferences' error log on every
+    // Unprovisioned devices are normal. Avoid NVS error logs on every
     // menu availability query without caching credentials or changing NVS.
-    if (!prefs.isKey("ota_access")) { prefs.end(); return false; }
-    const auto value = prefs.getString("ota_access", "");
-    prefs.end();
-    if (!valid(value.c_str())) return false;
-    memcpy(key, value.c_str(), kKeySize);
+    char value[kKeySize] = {};
+    if (!core::store::getString("secrets", "ota_access", value, sizeof(value), /*readOnly=*/true)) return false;
+    if (!valid(value)) return false;
+    memcpy(key, value, kKeySize);
     return true;
 }
 bool store(const char* key) {
     if (!key || (*key && !valid(key))) return false;
-    Preferences prefs;
-    if (!prefs.begin("secrets", false)) return false;
-    const bool ok = *key ? prefs.putString("ota_access", key) == kKeySize - 1
-                        : !prefs.isKey("ota_access") || prefs.remove("ota_access");
-    prefs.end();
+    const bool ok = *key ? core::store::putString("secrets", "ota_access", key)
+                         : core::store::removeKeyIfPresent("secrets", "ota_access");
     if (ok) { memset(confirmedKey, 0, sizeof(confirmedKey)); confirmedRole = Role::Unknown; }
     return ok;
 }

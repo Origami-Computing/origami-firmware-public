@@ -60,6 +60,20 @@ bool getBool(const char*k,bool d){return isKey(k)?store[k]=="1":d;}
 size_t putBool(const char*k,bool v){if(failKey==k)return 0;store[k]=v?"1":"0";return 1;}
 };
 ''')
+    write('core/store.h','''#pragma once
+#include "Preferences.h"
+#include <cstring>
+namespace core { namespace store {
+inline bool ensureNamespace(const char* ns){Preferences p;if(!p.begin(ns,false))return false;p.end();return true;}
+inline bool hasKey(const char* ns,const char* k,bool ro=true){Preferences p;if(!p.begin(ns,ro))return false;bool ok=p.isKey(k);p.end();return ok;}
+inline bool getBool(const char* ns,const char* k,bool d=false){Preferences p;if(!p.begin(ns,false))return d;bool v=p.getBool(k,d);p.end();return v;}
+inline bool getString(const char* ns,const char* k,char* out,size_t cap,bool ro=true){if(!out||!cap)return false;out[0]=0;Preferences p;if(!p.begin(ns,ro))return false;if(!p.isKey(k)){p.end();return false;}String v=p.getString(k,"");p.end();strncpy(out,v.c_str(),cap-1);out[cap-1]=0;return true;}
+inline bool putString(const char* ns,const char* k,const char* v){if(!v)return false;Preferences p;if(!p.begin(ns,false))return false;bool ok=v[0]?p.putString(k,v)==strlen(v):(p.putString(k,""),p.isKey(k)&&p.getString(k,"x").empty());p.end();return ok;}
+inline bool removeKeyIfPresent(const char* ns,const char* k){Preferences p;if(!p.begin(ns,false))return false;bool ok=!p.isKey(k)||p.remove(k);p.end();return ok;}
+inline bool clearNamespace(const char* ns){Preferences p;if(!p.begin(ns,false))return false;bool ok=p.clear();p.end();return ok;}
+inline bool flushSync(uint32_t=0){return true;}
+}}
+''')
     write('core/menu_config.h','''#pragma once
 #define WIFI_SSID ""
 #define WIFI_PASS ""
@@ -105,8 +119,10 @@ assert(!setBackendUrl("http://failed.invalid"));
 assert(!store.count("dev_token")); // Token clear precedes the failed URL write.
 assert(!strcmp(backendConfig().url,"http://test.invalid"));
 failKey.clear();assert(setBackendUrl("http://saved.invalid"));
-assert(setDevMode(false));assert(!strcmp(backendConfig().url,"http://prod.invalid"));
-assert(setDevMode(true));assert(!strcmp(backendConfig().url,"http://saved.invalid"));
+assert(setDevMode(false));assert(!strcmp(backendConfig().url,"http://prod.invalid")&&!backendConfig().apiKey[0]);
+assert(setApiKey("recovered-key"));
+assert(setDevMode(true));assert(!strcmp(backendConfig().url,"http://saved.invalid")&&!backendConfig().apiKey[0]);
+assert(setApiKey("recovered-key"));
 const auto saved=backendConfig();const auto revision=apiKeyRevision();
 assert(factoryReset());const auto reset=backendConfig();
 assert(!strcmp(saved.url,"http://saved.invalid")&&!strcmp(saved.apiKey,"recovered-key"));
@@ -188,21 +204,23 @@ int main(){using namespace core::secrets;
  init();assert(serverMode()==ServerMode::Staging);
  assert(!strcmp(backendConfig().url,"http://staging.invalid"));
  for(auto mode:{ServerMode::Prod,ServerMode::Staging,ServerMode::Dev}){
+  assert(setApiKey("prior-environment-key"));
   assert(setDeviceToken("prior-environment-token"));auto old=backendRequest();
-  assert(setServerMode(mode));assert(!hasDeviceToken());
+  assert(setServerMode(mode));assert(!hasDeviceToken()&&!backendConfig().apiKey[0]);
   assert(!setDeviceTokenFor(old,"stale-response"));
   const char* expected=mode==ServerMode::Prod?"http://prod.invalid":mode==ServerMode::Staging?"http://staging.invalid":"http://test.invalid";
   assert(serverMode()==mode&&!strcmp(backendConfig().url,expected));
-  assert(setDeviceToken("current-token"));init();
-  assert(serverMode()==mode&&!strcmp(backendConfig().url,expected));assert(hasDeviceToken());
-  assert(setServerMode(mode)&&hasDeviceToken());
+  assert(setApiKey("current-key"));assert(setDeviceToken("current-token"));init();
+  assert(serverMode()==mode&&!strcmp(backendConfig().url,expected));assert(hasDeviceToken()&&!strcmp(backendConfig().apiKey,"current-key"));
+  assert(setServerMode(mode)&&hasDeviceToken()&&!strcmp(backendConfig().apiKey,"current-key"));
  }
  assert(!setServerMode(static_cast<ServerMode>(99)));
- assert(setServerMode(ServerMode::Staging));assert(setDeviceToken("current"));
- for(const char* failure:{"dev_token","server_mode"}){
+ assert(setServerMode(ServerMode::Staging));assert(setApiKey("current-key"));assert(setDeviceToken("current"));
+ for(const char* failure:{"api_key","dev_token","server_mode"}){
   failKey=failure;assert(!setServerMode(ServerMode::Prod));
   assert(serverMode()==ServerMode::Staging&&!strcmp(backendConfig().url,"http://staging.invalid"));
   failKey.clear();
+  assert(setApiKey("current-key"));assert(setDeviceToken("current"));
  }
  // Legacy developer choice migrates; otherwise staging defaults to its hosted API.
  store.clear();store["dev_mode"]="1";init();assert(serverMode()==ServerMode::Dev);
@@ -212,7 +230,7 @@ int main(){using namespace core::secrets;
         # Actual setters and snapshot reader. The negative control synchronizes
         # a setter after borrowing, deterministically exposing unstable lifetime.
         read='const auto request=backendRequest(); assert(!request.token[0]); const auto config=request.backend; const char* key=config.apiKey;'
-        validate='''assert(strlen(key)==191); for(int j=1;j<191;++j)assert(key[j]==key[0]);
+        validate='''const size_t klen=strlen(key); assert(klen==0||klen==191); for(size_t j=1;j<klen;++j)assert(key[j]==key[0]);
   assert(!strcmp(config.url,"http://prod.invalid")||!strcmp(config.url,"http://test.invalid")||
          !strcmp(config.url,"http://one.invalid/base")||!strcmp(config.url,"https://two.invalid/"));'''
         if args.negative_control:

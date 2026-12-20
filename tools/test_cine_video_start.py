@@ -4,6 +4,9 @@ import tempfile,subprocess
 R=Path(__file__).resolve().parents[1]
 s=(R/'src/services/cine_camera_video.cpp').read_text()
 body=s[s.index('bool Session::beginClip('):s.index('bool Session::previewClip(')]
+a=s.index('bool Session::restoreStillFromClip(');b=s.index('{',a)+1;d=1
+while d:d+=(s[b]=='{')-(s[b]=='}');b+=1
+restore_body=s[a:b]
 code=r'''
 #include <cassert>
 #include <cstdint>
@@ -17,6 +20,7 @@ bool configured=false,postBad=false;bool noisy=false,readFail=false,badDimension
 unsigned samples=0;
 namespace hal{namespace camera{
 struct Tuning{bool allowNightMode=true,lenc=true;int wb_mode=0;};
+struct CineIspRequest{unsigned colorMode=2;bool autoExposure=true;};
 struct CameraFrame{uint64_t dmaStartUs=0;int format=4;unsigned width=640,height=480;uint8_t*buf=nullptr;size_t len=0;};
 struct ShutterInfo{bool valid=true;unsigned actualUs=10000,gainQ4=16;};
 bool readJpegShutter(ShutterInfo*v){++samples;v->actualUs=noisy?(samples%2?10000:20000):10000;return !shutterFail;}
@@ -24,8 +28,9 @@ bool readJpegShutter(ShutterInfo*v){++samples;v->actualUs=noisy?(samples%2?10000
 namespace services{namespace camera{struct VideoRecording{
  bool ok=true;template<class T>bool beginCamera(T&,unsigned w,unsigned h,bool mic){assert((w==640&&h==480)||(w==1280&&h==720));trace+="record;";return ok;}
 };}namespace cine_camera{
-struct Camera{bool warm=true,startOk=true,active=true,hd=false,held=false;
+struct Camera{bool warm=true,stillWarm=true,startOk=true,active=true,hd=false,held=false;
  bool setVideoPreviewSize(bool value){hd=value;trace+="resize;";return warm;}
+ bool setStillPreviewSize(bool full){assert(!full);trace+="still-resize;";return stillWarm;}
  void returnFrame(){held=false;trace+="return;";}void stop(){trace+="stop;";active=false;}
  bool running(){return active;}bool start(int size,int fmt,hal::camera::Tuning*t,int q){assert(fmt==4&&((size==11&&q==16)||(size==8&&q==12)));assert(!t->allowNightMode&&!t->lenc&&t->wb_mode==1);trace+="start;";return active=startOk;}
  void settle(unsigned n){assert(n==700);clockUs+=n*1000;trace+="settle;";}
@@ -35,13 +40,16 @@ struct Camera{bool warm=true,startOk=true,active=true,hd=false,held=false;
   f->buf=jpg;f->len=sizeof(jpg);f->width=w;f->height=h;f->dmaStartUs=oldFrames?1:clockUs;return true;}
 };
 struct Session{Camera camera_;unsigned autoFrameVts_=0;bool restoreOk=true;uint64_t shutterReadyUs_=0;
- struct Selected{unsigned colorMode=2;bool autoExposure=true;}selected;
+ struct{bool open=true;}status_;uint16_t previewBuf[1]{};uint16_t* preview_=previewBuf;
+ using Selected = hal::camera::CineIspRequest;
+ Selected selected;
  struct{unsigned manual=0,actualUs=10000,frameUs=40000;}shutter_;
  Selected captureSettings(){return selected;}void releaseIspPreview(){trace+="decoder;";}
- bool restoreSettings(Selected s){assert(s.colorMode==2);trace+="restore;";configured=true;shutterReadyUs_=clockUs+80000;return restoreOk;}
+ bool restoreSettings(const Selected& s){assert(s.colorMode==2);trace+="restore;";configured=true;shutterReadyUs_=clockUs+80000;return restoreOk;}
  bool beginClip(camera::VideoRecording&,bool,bool);
+ bool restoreStillFromClip(const hal::camera::CineIspRequest&);
 };
-'''+body+r'''
+'''+body+restore_body+r'''
 }}
 void reset(){trace.clear();clockUs=0;samples=0;configured=postBad=noisy=readFail=badDimensions=oldFrames=shutterFail=false;}
 int main(){using namespace services;
@@ -51,17 +59,23 @@ int main(){using namespace services;
   assert(trace.find(std::string("decoder;return;resize;")+(warm?"":"stop;start;settle;restore;"))==0);
   assert(trace.find("restore;")<trace.find("record;"));
   assert(trace.rfind("record;")==trace.size()-7);
-  if(warm){assert(clockUs>=40000&&clockUs<700000);assert(samples==(automatic?4u:0u));}else assert(clockUs==700000);
+  if(warm){assert(clockUs>=40000&&clockUs<500000);assert(samples==(automatic?3u:0u));}else assert(clockUs==700000);
  }
  for(int fault=0;fault<5;++fault){reset();cine_camera::Session s;camera::VideoRecording r;
   if(fault==0)readFail=true;if(fault==1)badDimensions=true;if(fault==2)oldFrames=true;if(fault==3)noisy=true;if(fault==4)shutterFail=true;
   assert(s.beginClip(r,false,true)==(fault>=3));assert(!s.camera_.held);
-  if(fault>=1)assert(clockUs>=1100000&&clockUs<=1220000);if(fault<3)assert(trace.find("record;")==std::string::npos);
+  if(fault>=1)assert(clockUs>=450000&&clockUs<=600000);if(fault<3)assert(trace.find("record;")==std::string::npos);
  }
  reset();cine_camera::Session s;camera::VideoRecording r;s.camera_.warm=false;s.camera_.startOk=false;assert(!s.beginClip(r,false,true)&&trace=="decoder;return;resize;stop;start;");
  s.camera_.startOk=true;s.restoreOk=false;trace.clear();assert(!s.beginClip(r,false,true)&&trace.find("record;")==std::string::npos);
  reset();cine_camera::Session stale;postBad=true;assert(!stale.beginClip(r,false,true)&&!stale.camera_.held&&trace.find("record;")==std::string::npos);
  reset();cine_camera::Session failed; r.ok=false;assert(!failed.beginClip(r,false,true)&&!failed.camera_.held);
+ // Warm still restore reuses the running OV3660 without sensor stop/start; fails cleanly when closed or cold.
+ reset();{cine_camera::Session w;w.autoFrameVts_=99;assert(w.restoreStillFromClip(w.selected));
+  assert(w.autoFrameVts_==0&&trace=="decoder;return;still-resize;restore;");}
+ reset();{cine_camera::Session w;w.camera_.active=false;assert(!w.restoreStillFromClip(w.selected)&&trace.empty());}
+ reset();{cine_camera::Session w;w.camera_.stillWarm=false;assert(!w.restoreStillFromClip(w.selected)&&trace=="decoder;return;still-resize;");}
+ reset();{cine_camera::Session w;w.status_.open=false;assert(!w.restoreStillFromClip(w.selected)&&trace.empty());}
 }
 '''
 with tempfile.TemporaryDirectory() as td:

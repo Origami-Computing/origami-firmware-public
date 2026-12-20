@@ -14,6 +14,8 @@ enum class Setting : uint8_t {
 struct Settings {
   Mode mode = Mode::Default;
   bool autofocus = true;
+  // Video capture is locked to 480p VGA 4:3 (full sensor FOV parity with still photos);
+  // load() and save(Setting::Capture) clamp to CaptureResolution::Vga.
   CaptureResolution capture = CaptureResolution::Vga;
   hal::camera::Tuning manual{};
 

@@ -432,6 +432,92 @@ bool removeFile(const char* path) {
   return ok;
 }
 
+bool mkdir(const char* path) {
+  if (!s_mounted || !path) return false;
+  hal::bus::lockSpi();
+  const bool ok = SD.mkdir(path);
+  hal::bus::unlockSpi();
+  return ok;
+}
+
+bool removeDir(const char* path) {
+  if (!s_mounted || !path) return false;
+  hal::bus::lockSpi();
+  const bool ok = SD.rmdir(path);
+  hal::bus::unlockSpi();
+  return ok;
+}
+
+bool renameFile(const char* from, const char* to) {
+  if (!s_mounted || !from || !to) return false;
+  hal::bus::lockSpi();
+  const bool ok = SD.rename(from, to);
+  hal::bus::unlockSpi();
+  return ok;
+}
+
+uint8_t cardType() {
+  if (!s_mounted) return 0;
+  hal::bus::lockSpi();
+  const uint8_t type = SD.cardType();
+  hal::bus::unlockSpi();
+  return type;
+}
+
+uint64_t cardSize() {
+  if (!s_mounted) return 0;
+  hal::bus::lockSpi();
+  const uint64_t size = SD.cardSize();
+  hal::bus::unlockSpi();
+  return size;
+}
+
+uint64_t totalBytes() {
+  if (!s_mounted) return 0;
+  hal::bus::lockSpi();
+  const uint64_t total = SD.totalBytes();
+  hal::bus::unlockSpi();
+  return total;
+}
+
+uint64_t usedBytes() {
+  if (!s_mounted) return 0;
+  hal::bus::lockSpi();
+  const uint64_t used = SD.usedBytes();
+  hal::bus::unlockSpi();
+  return used;
+}
+
+fs::File openLocked(const char* path, const char* mode) {
+  if (!s_mounted || !path) return fs::File();
+  return mode ? SD.open(path, mode) : SD.open(path);
+}
+
+bool existsLocked(const char* path) {
+  if (!s_mounted || !path) return false;
+  return SD.exists(path);
+}
+
+bool mkdirLocked(const char* path) {
+  if (!s_mounted || !path) return false;
+  return SD.mkdir(path);
+}
+
+bool removeLocked(const char* path) {
+  if (!s_mounted || !path) return false;
+  return SD.remove(path);
+}
+
+bool rmdirLocked(const char* path) {
+  if (!s_mounted || !path) return false;
+  return SD.rmdir(path);
+}
+
+bool renameLocked(const char* from, const char* to) {
+  if (!s_mounted || !from || !to) return false;
+  return SD.rename(from, to);
+}
+
 bool readBmpHeader(const char* path, int32_t* outWidth, int32_t* outHeight) {
   if (!s_mounted || !path || !outWidth || !outHeight) return false;
   for (int attempt = 0; attempt < 3; attempt++) {

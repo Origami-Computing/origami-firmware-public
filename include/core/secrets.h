@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Runtime-mutable configuration backed by NVS (Preferences namespace "secrets").
@@ -103,6 +104,25 @@ BackendRequest backendRequest();
 // publication serialize with backend setters; no spinlock is held across NVS.
 bool setDeviceTokenFor(const BackendRequest& request, const char* token);
 bool hasDeviceToken();
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+// Development builds: route backendConfig()/backendRequest() to a RAM-only
+// backend (url + account key); the device token it issues stays in RAM too.
+// Nothing is written to NVS and a reset restores the stored configuration.
+// url == nullptr clears it. Bumps the backend and API-key revisions so
+// workers reconnect. Any task; never logs the key.
+bool setDevBackendOverride(const char* url, const char* apiKey);
+bool devBackendOverrideActive();
+#endif
+// True while a development backend override is active; always false in builds
+// without one. Owners that would write the test account's data into the
+// user's device (uploads, widget sync) hold while it is true. Any task.
+inline bool testBackendOverrideOn() {
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+  return devBackendOverrideActive();
+#else
+  return false;
+#endif
+}
 
 /** Set the active backend URL; persist it only when development mode is enabled.
  * In production mode a reboot restores the compile-time production origin.
@@ -118,6 +138,15 @@ uint32_t apiKeyRevision();
 
 /** Persist a new API key. Returns false on NVS error. */
 bool setApiKey(const char* key);
+// Video hotspot WPA2 password, stable per pairing so iOS asks to join only
+// once. NVS only; never logged. Owner of generation/rotation policy:
+// services::video_hotspot. Cleared by an account change (setApiKey/signOut
+// with a different key) and by factoryReset(). bondSet: fingerprint of the
+// bonded peer set it was created for (hal::ble::bondSetFingerprint); empty if
+// unknown or stored by an older firmware. A different set rotates it.
+bool hotspotPassword(char* out, size_t cap, char (&bondSet)[17]);
+bool setHotspotPassword(const char* password, const char* bondSet);
+bool clearHotspotPassword();
 
 // Provisioning never replaces an existing account (including token-only state).
 // Serialized with backend setters. A different existing account is preserved;
@@ -149,13 +178,23 @@ bool setDeviceToken(const char* token);
 enum class ServerMode : uint8_t { Prod, Staging, Dev };
 ServerMode serverMode();
 const char* serverModeName(ServerMode mode);
-// Staging permits all modes; production permits only Prod. Custom builds retain
-// Prod/Dev. Persists selection, invalidates old registration before a changed
-// destination, and publishes a new request revision. API keys are not translated.
+// Staging-capable builds permit Prod/Staging/Dev; production-locked builds
+// permit only Prod. Custom builds without allowStagingServer retain Prod/Dev.
+// Persists selection, clears both api_key and dev_token before a changed
+// destination to prevent cross-environment credential leakage, and publishes a
+// new request revision.
 bool setServerMode(ServerMode mode);
 // Legacy tooling: false selects the build's default hosted destination.
 bool isDevMode();
 bool setDevMode(bool dev);
+
+// Active environment endpoints. Production-locked builds fold these to
+// compile-time Production constants so Staging URLs are never reachable.
+bool isStagingServerActive();
+const char* onboardingWebUrl();
+const char* onboardingHostLabel();
+const char* phoneSetupUrl();
+const char* appStoreUrl();
 
 }  // namespace secrets
 }  // namespace core

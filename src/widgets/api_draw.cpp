@@ -13,6 +13,7 @@
 #include "widgets/api_registry.h"
 
 #include "ui/scene.h"
+#include <cstdio>
 #include <cstring>
 
 namespace widgets {
@@ -61,23 +62,130 @@ int l_rect(lua_State* L) {
                (uint8_t)luaL_optinteger(L, 7, 0)));
 }
 
-// kami.draw.label(id, x, y, w, h, text[, fg[, bg[, size[, align]]]])
-// align: 0 top-left, 1 top-center, 2 middle-center
+inline ui::scene::TextAlign parseAlign(lua_State* L, int idx, ui::scene::TextAlign fallback = ui::scene::TextAlign::TopLeft) {
+    const int t = lua_type(L, idx);
+    if (t == LUA_TNONE || t == LUA_TNIL) return fallback;
+    if (t == LUA_TNUMBER) {
+        const lua_Integer v = lua_tointeger(L, idx);
+        if (v >= 0 && v <= 2) return (ui::scene::TextAlign)v;
+        return fallback;
+    }
+    if (t == LUA_TSTRING) {
+        const char* s = lua_tostring(L, idx);
+        if (strcmp(s, "center") == 0 || strcmp(s, "top_center") == 0) return ui::scene::TextAlign::TopCenter;
+        if (strcmp(s, "middle") == 0 || strcmp(s, "middle_center") == 0) return ui::scene::TextAlign::MiddleCenter;
+        return ui::scene::TextAlign::TopLeft;
+    }
+    return fallback;
+}
+
+struct FontSpec {
+    ui::scene::TextFont kind = ui::scene::TextFont::Default;
+    uint8_t bitmapFont = 1;
+    uint8_t sizeOrPx = 1;
+};
+
+// Resolve font + size spec. When `preferSmooth` is true (text / textBlock / measureText),
+// omitted font defaults to Smooth (18 px, or requested size if >= 12) and small sizes 1..6
+// select Default bitmap font unless "smooth" is explicitly specified.
+bool parseFontSpec(lua_State* L, int fontIdx, int sizeIdx, bool preferSmooth, FontSpec& out) {
+    const int ft = lua_type(L, fontIdx);
+    const int st = lua_type(L, sizeIdx);
+    const bool hasSize = (st != LUA_TNONE && st != LUA_TNIL);
+    const lua_Integer rawSize = hasSize ? luaL_checkinteger(L, sizeIdx) : 0;
+
+    if (ft == LUA_TSTRING) {
+        const char* name = lua_tostring(L, fontIdx);
+        if (strcmp(name, "smooth") == 0 || strcmp(name, "proportional") == 0) {
+            out.kind = ui::scene::TextFont::Smooth;
+            const int px = hasSize ? (int)rawSize : 18;
+            if (px < 12 || px > 60) {
+                luaL_error(L, "smooth font size must be between 12 and 60");
+                return false;
+            }
+            out.sizeOrPx = ui::scene::normalizeSmoothSize(px);
+            return true;
+        }
+        if (strcmp(name, "default") == 0 || strcmp(name, "bitmap") == 0 || strcmp(name, "mono") == 0) {
+            out.kind = ui::scene::TextFont::Default;
+            out.bitmapFont = 1;
+            const int sz = hasSize ? (int)rawSize : 1;
+            out.sizeOrPx = (uint8_t)(sz < 1 ? 1 : (sz > 6 ? 6 : sz));
+            return true;
+        }
+        luaL_error(L, "unknown font '%s' (expected 'smooth', 'default', 1, 2 or 4)", name);
+        return false;
+    }
+
+    if (ft == LUA_TNUMBER) {
+        const lua_Integer fnum = lua_tointeger(L, fontIdx);
+        if (fnum != 1 && fnum != 2 && fnum != 4) {
+            luaL_error(L, "label font must be 1, 2 or 4");
+            return false;
+        }
+        out.kind = ui::scene::TextFont::Default;
+        out.bitmapFont = (uint8_t)fnum;
+        const int sz = hasSize ? (int)rawSize : 1;
+        out.sizeOrPx = (uint8_t)(sz < 1 ? 1 : (sz > 6 ? 6 : sz));
+        return true;
+    }
+
+    if (ft != LUA_TNONE && ft != LUA_TNIL) {
+        luaL_error(L, "font must be a string or integer");
+        return false;
+    }
+
+    if (preferSmooth) {
+        if (!hasSize) {
+            out.kind = ui::scene::TextFont::Smooth;
+            out.sizeOrPx = 18;
+            return true;
+        }
+        if (rawSize >= 12) {
+            out.kind = ui::scene::TextFont::Smooth;
+            out.sizeOrPx = ui::scene::normalizeSmoothSize((int)rawSize);
+            return true;
+        }
+        out.kind = ui::scene::TextFont::Default;
+        out.bitmapFont = 1;
+        out.sizeOrPx = (uint8_t)(rawSize < 1 ? 1 : (rawSize > 6 ? 6 : rawSize));
+        return true;
+    }
+
+    out.kind = ui::scene::TextFont::Default;
+    out.bitmapFont = 1;
+    const int sz = hasSize ? (int)rawSize : 1;
+    out.sizeOrPx = (uint8_t)(sz < 1 ? 1 : (sz > 6 ? 6 : sz));
+    return true;
+}
+
+void pinBufferForNode(lua_State* L, ui::scene::Scene* scene, int stringIdx) {
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &kBitmapPins);
+    lua_pushvalue(L, stringIdx);
+    lua_rawseti(L, -2, (lua_Integer)scene->count() + 1);
+    lua_pop(L, 1);
+}
+
+// kami.draw.label(id, x, y, w, h, text[, fg[, bg[, size[, align[, font]]]]])
+// align: 0 top-left, 1 top-center, 2 middle-center (or "left"/"center"/"middle")
+// font: 1, 2, 4 (default bitmap) or "smooth" (proportional smooth font, size 12..60)
 int l_label(lua_State* L) {
     ui::scene::Scene* s = curScene(L);
     if (!s) return 0;
     const char* text = luaL_checkstring(L, 6);
     uint16_t fg = color565(luaL_optinteger(L, 7, 0xFFFF));
     uint16_t bg = color565(luaL_optinteger(L, 8, 0x0000));
-    uint8_t  sz = (uint8_t)luaL_optinteger(L, 9, 1);
-    int align   = (int)luaL_optinteger(L, 10, 0);
-    if (align < 0 || align > 2) align = 0;
-    const int font=luaL_optinteger(L,11,1);
-    if(font!=1&&font!=2&&font!=4)return luaL_error(L,"label font must be 1, 2 or 4");
-    auto* node=s->addLabel(luaL_checkstring(L, 1), rectArgs(L, 2), text, fg, bg, sz,
-                (ui::scene::TextAlign)align);
-    if(node)node->font=font;
-    return drawResult(L,node);
+    const ui::scene::TextAlign align = parseAlign(L, 10, ui::scene::TextAlign::TopLeft);
+    FontSpec spec{};
+    if (!parseFontSpec(L, 11, 9, false, spec)) return 0;
+    ui::scene::Node* node = nullptr;
+    if (spec.kind == ui::scene::TextFont::Smooth) {
+        node = s->addSmoothLabel(luaL_checkstring(L, 1), rectArgs(L, 2), text, fg, bg, spec.sizeOrPx, align);
+    } else {
+        node = s->addLabel(luaL_checkstring(L, 1), rectArgs(L, 2), text, fg, bg, spec.sizeOrPx, align);
+        if (node) node->font = spec.bitmapFont;
+    }
+    return drawResult(L, node);
 }
 
 // kami.draw.progress(id, x, y, w, h, value, max[, track[, fill]])
@@ -171,16 +279,424 @@ int l_bitmap(lua_State* L) {
     return drawResult(L,node);
 }
 
+// kami.draw.polyline(points, color[, width[, z]])
+// kami.draw.polyline(id, points, color[, width[, z]])
+// points: {{x0,y0},{x1,y1},...} or {{x=x0,y=y0},...} or flat {x0,y0,x1,y1,...}
+int l_polyline(lua_State* L) {
+    auto* scene = curScene(L);
+    if (!scene) return 0;
+
+    char autoId[32];
+    const char* id = nullptr;
+    int base = 1;
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        id = lua_tostring(L, 1);
+        base = 2;
+    } else {
+        snprintf(autoId, sizeof(autoId), "poly.%u", (unsigned)scene->count());
+        id = autoId;
+    }
+
+    luaL_checktype(L, base, LUA_TTABLE);
+    const uint16_t color = color565(luaL_checkinteger(L, base + 1));
+    const lua_Integer rawWidth = luaL_optinteger(L, base + 2, 1);
+    if (rawWidth < 1 || rawWidth > 8) return luaL_error(L, "polyline width must be 1..8");
+    const uint8_t z = (uint8_t)luaL_optinteger(L, base + 3, 0);
+
+    const lua_Integer tableLen = (lua_Integer)lua_rawlen(L, base);
+    if (tableLen < 2) return luaL_error(L, "polyline requires at least 2 points");
+
+    constexpr uint16_t kMaxCallPoints = 256;
+    ui::scene::Point pts[kMaxCallPoints];
+    uint16_t count = 0;
+
+    lua_rawgeti(L, base, 1);
+    const bool pairTables = (lua_type(L, -1) == LUA_TTABLE);
+    lua_pop(L, 1);
+
+    if (pairTables) {
+        if (tableLen > (lua_Integer)kMaxCallPoints) {
+            return luaL_error(L, "polyline exceeds maximum 256 points");
+        }
+        for (lua_Integer i = 1; i <= tableLen; ++i) {
+            lua_rawgeti(L, base, i);
+            if (lua_type(L, -1) != LUA_TTABLE) {
+                lua_pop(L, 1);
+                return luaL_error(L, "polyline point %d must be a table", (int)i);
+            }
+            int isNumX = 0, isNumY = 0;
+            lua_rawgeti(L, -1, 1);
+            lua_Integer px = lua_tointegerx(L, -1, &isNumX);
+            lua_pop(L, 1);
+            if (!isNumX) {
+                lua_getfield(L, -1, "x");
+                px = lua_tointegerx(L, -1, &isNumX);
+                lua_pop(L, 1);
+            }
+            lua_rawgeti(L, -1, 2);
+            lua_Integer py = lua_tointegerx(L, -1, &isNumY);
+            lua_pop(L, 1);
+            if (!isNumY) {
+                lua_getfield(L, -1, "y");
+                py = lua_tointegerx(L, -1, &isNumY);
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            if (!isNumX || !isNumY) {
+                return luaL_error(L, "polyline point %d requires numeric x,y", (int)i);
+            }
+            pts[count++] = {(int16_t)px, (int16_t)py};
+        }
+    } else {
+        if ((tableLen % 2) != 0 || tableLen < 4) {
+            return luaL_error(L, "flat polyline requires even coordinate count >= 4");
+        }
+        const lua_Integer nPts = tableLen / 2;
+        if (nPts > (lua_Integer)kMaxCallPoints) {
+            return luaL_error(L, "polyline exceeds maximum 256 points");
+        }
+        for (lua_Integer i = 0; i < nPts; ++i) {
+            int isNumX = 0, isNumY = 0;
+            lua_rawgeti(L, base, i * 2 + 1);
+            const lua_Integer px = lua_tointegerx(L, -1, &isNumX);
+            lua_pop(L, 1);
+            lua_rawgeti(L, base, i * 2 + 2);
+            const lua_Integer py = lua_tointegerx(L, -1, &isNumY);
+            lua_pop(L, 1);
+            if (!isNumX || !isNumY) {
+                return luaL_error(L, "polyline coordinates must be integers");
+            }
+            pts[count++] = {(int16_t)px, (int16_t)py};
+        }
+    }
+
+    return drawResult(L, scene->addPolyline(id, pts, count, color, (uint8_t)rawWidth, z));
+}
+
+// kami.draw.image(x, y, w, h, data[, format[, srcW, srcH[, sx, sy, sw, sh]]])
+// kami.draw.image(id, x, y, w, h, data[, format[, srcW, srcH[, sx, sy, sw, sh]]])
+// format: "rgb565" (default), "rgb565le", "rgb565be", "jpeg" / "jpg"
+int l_image(lua_State* L) {
+    auto* scene = curScene(L);
+    if (!scene) return 0;
+
+    char autoId[32];
+    const char* id = nullptr;
+    int base = 1;
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        id = lua_tostring(L, 1);
+        base = 2;
+    } else {
+        snprintf(autoId, sizeof(autoId), "img.%u", (unsigned)scene->count());
+        id = autoId;
+    }
+
+    const ui::Rect rect = rectArgs(L, base);
+    if (rect.w < 1 || rect.w > 280 || rect.h < 1 || rect.h > 240) {
+        return luaL_error(L, "image destination exceeds screen bounds");
+    }
+    const int dataIdx = base + 4;
+    if (lua_type(L, dataIdx) != LUA_TSTRING) {
+        return luaL_error(L, "image data must be a packed byte string");
+    }
+    size_t byteLen = 0;
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(lua_tolstring(L, dataIdx, &byteLen));
+
+    ui::scene::ImageFormat fmt = ui::scene::ImageFormat::Rgb565;
+    const int fmtIdx = base + 5;
+    if (lua_type(L, fmtIdx) != LUA_TNONE && lua_type(L, fmtIdx) != LUA_TNIL) {
+        if (lua_type(L, fmtIdx) != LUA_TSTRING) {
+            return luaL_error(L, "image format must be a string");
+        }
+        const char* fstr = lua_tostring(L, fmtIdx);
+        if (strcmp(fstr, "rgb565") == 0 || strcmp(fstr, "rgb565le") == 0) {
+            fmt = ui::scene::ImageFormat::Rgb565;
+        } else if (strcmp(fstr, "rgb565be") == 0) {
+            fmt = ui::scene::ImageFormat::Rgb565Be;
+        } else if (strcmp(fstr, "jpeg") == 0 || strcmp(fstr, "jpg") == 0) {
+            fmt = ui::scene::ImageFormat::Jpeg;
+        } else {
+            return luaL_error(L, "unknown image format '%s'", fstr);
+        }
+    }
+
+    uint16_t srcW = 0, srcH = 0;
+    ui::Rect tile = {0, 0, 0, 0};
+    if (fmt == ui::scene::ImageFormat::Jpeg) {
+        if (byteLen < 4 || byteLen > 256u * 1024u || data[0] != 0xFF || data[1] != 0xD8) {
+            return luaL_error(L, "invalid JPEG image payload");
+        }
+        srcW = (uint16_t)luaL_optinteger(L, base + 6, 0);
+        srcH = (uint16_t)luaL_optinteger(L, base + 7, 0);
+    } else {
+        const lua_Integer sw = luaL_optinteger(L, base + 6, rect.w);
+        const lua_Integer sh = luaL_optinteger(L, base + 7, rect.h);
+        if (sw < 1 || sw > 512 || sh < 1 || sh > 512) {
+            return luaL_error(L, "image source dimensions out of bounds");
+        }
+        srcW = (uint16_t)sw;
+        srcH = (uint16_t)sh;
+        const size_t expectedBytes = (size_t)srcW * (size_t)srcH * 2u;
+        if (byteLen < expectedBytes) {
+            return luaL_error(L, "image byte count does not match RGB565 dimensions");
+        }
+    }
+
+    if (lua_gettop(L) >= base + 11) {
+        tile = rectArgs(L, base + 8);
+        if (fmt != ui::scene::ImageFormat::Jpeg) {
+            if (tile.w <= 0 || tile.h <= 0 || tile.x < 0 || tile.y < 0 ||
+                (int)tile.x + (int)tile.w > (int)srcW || (int)tile.y + (int)tile.h > (int)srcH) {
+                return luaL_error(L, "image tile rect exceeds source bounds");
+            }
+        }
+    }
+
+    // Pin the Lua byte string in registry so GC never frees pixels before render.
+    pinBufferForNode(L, scene, dataIdx);
+    auto* node = scene->addImage(id, rect, data, byteLen, srcW, srcH, fmt, tile);
+    return drawResult(L, node);
+}
+
+// Parse optional options table for text / textBlock / measureText.
+void parseTextOptsTable(lua_State* L, int idx, bool preferSmooth,
+                        FontSpec& fontSpec, uint16_t& fg, uint16_t& bg,
+                        bool& hasBg, bool& clearBg, bool& hasClearBg,
+                        ui::scene::TextAlign& align, uint8_t& linePitch,
+                        int16_t& optW, int16_t& optH, uint8_t& z, const char*& optId) {
+    lua_getfield(L, idx, "fg");
+    if (!lua_isnil(L, -1)) fg = color565(luaL_checkinteger(L, -1));
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "color");
+    if (!lua_isnil(L, -1)) fg = color565(luaL_checkinteger(L, -1));
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "bg");
+    if (!lua_isnil(L, -1)) { bg = color565(luaL_checkinteger(L, -1)); hasBg = true; }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "clearBg");
+    if (!lua_isnil(L, -1)) { clearBg = lua_toboolean(L, -1) != 0; hasClearBg = true; }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "align");
+    align = parseAlign(L, -1, align);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "linePitch");
+    if (!lua_isnil(L, -1)) linePitch = (uint8_t)luaL_checkinteger(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "w");
+    if (!lua_isnil(L, -1)) optW = (int16_t)luaL_checkinteger(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "h");
+    if (!lua_isnil(L, -1)) optH = (int16_t)luaL_checkinteger(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "z");
+    if (!lua_isnil(L, -1)) z = (uint8_t)luaL_checkinteger(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "id");
+    if (lua_type(L, -1) == LUA_TSTRING) optId = lua_tostring(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "font");
+    const int fontSlot = lua_gettop(L);
+    lua_getfield(L, idx, "size");
+    const int sizeSlot = lua_gettop(L);
+    parseFontSpec(L, fontSlot, sizeSlot, preferSmooth, fontSpec);
+    lua_pop(L, 2);
+}
+
+// kami.draw.text(x, y, text, color[, sizeOrOpts[, bg[, align[, font]]]])
+// kami.draw.text(id, x, y, w, h, text[, fg[, bg[, size[, align[, font]]]]])
+int l_text(lua_State* L) {
+    auto* scene = curScene(L);
+    if (!scene) return 0;
+
+    char autoId[32];
+    const char* id = nullptr;
+    ui::Rect rect = {0, 0, 0, 0};
+    const char* text = nullptr;
+    uint16_t fg = 0xFFFF, bg = 0x0000;
+    bool hasBg = false, clearBg = false, hasClearBg = false;
+    ui::scene::TextAlign align = ui::scene::TextAlign::TopLeft;
+    uint8_t linePitch = 0, z = 0;
+    FontSpec spec{};
+
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        // id-first rect form: (id, x, y, w, h, text[, fg[, bg[, size[, align[, font]]]]])
+        id = lua_tostring(L, 1);
+        rect = rectArgs(L, 2);
+        text = luaL_checkstring(L, 6);
+        fg = color565(luaL_optinteger(L, 7, 0xFFFF));
+        bg = color565(luaL_optinteger(L, 8, 0x0000));
+        clearBg = true;
+        align = parseAlign(L, 10, ui::scene::TextAlign::TopLeft);
+        if (!parseFontSpec(L, 11, 9, true, spec)) return 0;
+    } else {
+        // concise coordinate form: (x, y, text, color[, sizeOrOpts[, bg[, align[, font]]]])
+        snprintf(autoId, sizeof(autoId), "text.%u", (unsigned)scene->count());
+        id = autoId;
+        rect.x = (int16_t)luaL_checkinteger(L, 1);
+        rect.y = (int16_t)luaL_checkinteger(L, 2);
+        text = luaL_checkstring(L, 3);
+        fg = color565(luaL_optinteger(L, 4, 0xFFFF));
+        if (lua_type(L, 5) == LUA_TTABLE) {
+            int16_t optW = 0, optH = 0;
+            const char* optId = nullptr;
+            parseTextOptsTable(L, 5, true, spec, fg, bg, hasBg, clearBg, hasClearBg,
+                               align, linePitch, optW, optH, z, optId);
+            if (optId) id = optId;
+            rect.w = optW;
+            rect.h = optH;
+        } else {
+            if (lua_type(L, 6) != LUA_TNONE && lua_type(L, 6) != LUA_TNIL) {
+                bg = color565(luaL_checkinteger(L, 6));
+                hasBg = true;
+            }
+            align = parseAlign(L, 7, ui::scene::TextAlign::TopLeft);
+            if (!parseFontSpec(L, 8, 5, true, spec)) return 0;
+        }
+        const ui::scene::TextMetrics m = ui::scene::measureText(text, spec.kind, spec.sizeOrPx);
+        if (rect.w <= 0) rect.w = m.width > 0 ? m.width : 1;
+        if (rect.h <= 0) rect.h = m.height > 0 ? m.height : 1;
+        if (!hasClearBg) clearBg = hasBg;
+    }
+
+    ui::scene::Node* node = nullptr;
+    if (spec.kind == ui::scene::TextFont::Smooth) {
+        node = scene->addSmoothLabel(id, rect, text, fg, bg, spec.sizeOrPx, align, z);
+    } else {
+        node = scene->addLabel(id, rect, text, fg, bg, spec.sizeOrPx, align, z);
+        if (node) node->font = spec.bitmapFont;
+    }
+    if (node) node->clearTextBg = clearBg;
+    return drawResult(L, node);
+}
+
+// kami.draw.textBlock(x, y, w, h, text[, fg[, bg[, size[, align[, font[, linePitch]]]]]])
+// kami.draw.textBlock(id, x, y, w, h, text[, fg[, bg[, size[, align[, font[, linePitch]]]]]])
+// Also accepts an options table right after `text`: textBlock([id,] x, y, w, h, text, opts)
+// Returns (measuredHeight, lineCount).
+int l_textBlock(lua_State* L) {
+    auto* scene = curScene(L);
+    if (!scene) return 0;
+
+    char autoId[32];
+    const char* id = nullptr;
+    int base = 1;
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        id = lua_tostring(L, 1);
+        base = 2;
+    } else {
+        snprintf(autoId, sizeof(autoId), "tb.%u", (unsigned)scene->count());
+        id = autoId;
+    }
+
+    ui::Rect rect = rectArgs(L, base);
+    if (rect.w <= 0 || rect.w > 280) {
+        return luaL_error(L, "textBlock width must be 1..280");
+    }
+    const char* text = luaL_checkstring(L, base + 4);
+    uint16_t fg = 0xFFFF, bg = 0x0000;
+    bool hasBg = false, clearBg = false, hasClearBg = false;
+    ui::scene::TextAlign align = ui::scene::TextAlign::TopLeft;
+    uint8_t linePitch = 0, z = 0;
+    FontSpec spec{};
+
+    const int optStart = base + 5;
+    if (lua_type(L, optStart) == LUA_TTABLE) {
+        int16_t optW = 0, optH = 0;
+        const char* optId = nullptr;
+        parseTextOptsTable(L, optStart, true, spec, fg, bg, hasBg, clearBg, hasClearBg,
+                           align, linePitch, optW, optH, z, optId);
+        if (optId) id = optId;
+        if (!hasClearBg) clearBg = hasBg;
+    } else {
+        fg = color565(luaL_optinteger(L, optStart, 0xFFFF));
+        if (lua_type(L, optStart + 1) != LUA_TNONE && lua_type(L, optStart + 1) != LUA_TNIL) {
+            bg = color565(luaL_checkinteger(L, optStart + 1));
+            hasBg = true;
+        }
+        align = parseAlign(L, optStart + 3, ui::scene::TextAlign::TopLeft);
+        if (!parseFontSpec(L, optStart + 4, optStart + 2, true, spec)) return 0;
+        linePitch = (uint8_t)luaL_optinteger(L, optStart + 5, 0);
+        clearBg = hasBg;
+    }
+
+    const ui::scene::TextMetrics metrics = ui::scene::measureTextBlock(
+        text, rect.w, spec.kind, spec.sizeOrPx, linePitch);
+    if (rect.h <= 0) rect.h = metrics.height;
+
+    auto* node = scene->addTextBlock(id, rect, text, fg, bg,
+                                     spec.kind, spec.sizeOrPx, align, metrics.linePitch, z);
+    if (!node) return luaL_error(L, "widget scene capacity exceeded");
+    if (spec.kind == ui::scene::TextFont::Default) node->font = spec.bitmapFont;
+    node->clearTextBg = clearBg;
+    lua_pushinteger(L, metrics.height);
+    lua_pushinteger(L, metrics.lineCount);
+    return 2;
+}
+
+// kami.draw.measureText(text[, sizeOrOpts[, font[, maxWidth[, linePitch]]]])
+// Pure measurement; works inside or outside widget.draw().
+// Returns (width, height, lineCount).
+int l_measureText(lua_State* L) {
+    const char* text = luaL_checkstring(L, 1);
+    FontSpec spec{};
+    int16_t maxWidth = 0;
+    uint8_t linePitch = 0;
+
+    if (lua_type(L, 2) == LUA_TTABLE) {
+        lua_getfield(L, 2, "maxWidth");
+        if (!lua_isnil(L, -1)) maxWidth = (int16_t)luaL_checkinteger(L, -1);
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "linePitch");
+        if (!lua_isnil(L, -1)) linePitch = (uint8_t)luaL_checkinteger(L, -1);
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "font");
+        const int fontSlot = lua_gettop(L);
+        lua_getfield(L, 2, "size");
+        const int sizeSlot = lua_gettop(L);
+        if (!parseFontSpec(L, fontSlot, sizeSlot, true, spec)) return 0;
+        lua_pop(L, 2);
+    } else {
+        if (!parseFontSpec(L, 3, 2, true, spec)) return 0;
+        maxWidth = (int16_t)luaL_optinteger(L, 4, 0);
+        linePitch = (uint8_t)luaL_optinteger(L, 5, 0);
+    }
+
+    const ui::scene::TextMetrics m = (maxWidth > 0)
+        ? ui::scene::measureTextBlock(text, maxWidth, spec.kind, spec.sizeOrPx, linePitch)
+        : ui::scene::measureText(text, spec.kind, spec.sizeOrPx);
+    lua_pushinteger(L, m.width);
+    lua_pushinteger(L, m.height);
+    lua_pushinteger(L, m.lineCount);
+    return 3;
+}
+
 const luaL_Reg kDrawFns[] = {
-    { "decodeMask", l_decodeMask },
-    { "bitmap",   l_bitmap },
-    { "rgb",      l_rgb },
-    { "rect",     l_rect },
-    { "label",    l_label },
-    { "progress", l_progress },
-    { "circle",   l_circle },
-    { "line",     l_line },
-    { nullptr,    nullptr },
+    { "decodeMask",  l_decodeMask },
+    { "bitmap",      l_bitmap },
+    { "rgb",         l_rgb },
+    { "rect",        l_rect },
+    { "label",       l_label },
+    { "text",        l_text },
+    { "textBlock",   l_textBlock },
+    { "measureText", l_measureText },
+    { "progress",    l_progress },
+    { "circle",      l_circle },
+    { "line",        l_line },
+    { "polyline",    l_polyline },
+    { "image",       l_image },
+    { nullptr,       nullptr },
 };
 
 // Reset the scene slot when a fresh VM opens.
@@ -190,7 +706,7 @@ void drawOnOpen(lua_State* L) { setKamiScene(L,nullptr); lua_createtable(L,ui::s
 
 // Wired into the registry by api.cpp (explicit accessor → linker-safe).
 const api::Namespace& drawNamespace() {
-    static const api::Namespace ns{ "draw", kDrawFns, drawOnOpen, nullptr };
+    static const api::Namespace ns{ "draw", kDrawFns, drawOnOpen, nullptr, nullptr };
     return ns;
 }
 

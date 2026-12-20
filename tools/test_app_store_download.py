@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess,sys,tempfile
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'src/widgets/sync.cpp').read_text()
-body=source[source.index('class Body :'):source.index('// Fetch the raw manifest')]
+body=source[source.index('class Body :'):source.index('static uint32_t fetchManifestHash()')]
 helper=source[source.index('static services::custom_apps::Result publicGet('):source.index('static bool safeRemoteId')]
 download=source[source.index('services::custom_apps::Result download('):source.index('int syncFromBackend(')]
 with tempfile.TemporaryDirectory() as directory:
@@ -18,6 +18,15 @@ with tempfile.TemporaryDirectory() as directory:
 #include <algorithm>
 #include <vector>
 #include <cstdint>
+#include <new>
+namespace core { namespace watchdog { inline void feed() {} } }
+template<typename T>
+struct PsramScratch {
+ T* ptr = new T();
+ ~PsramScratch() { delete ptr; }
+ T* operator->() { return ptr; }
+ explicit operator bool() const { return ptr != nullptr; }
+};
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 #else
@@ -32,6 +41,7 @@ bool stopped=false,cancelled=false,rootBundle=false;int response=200,declared=-1
 struct {template<class... T>void printf(const char*,T...) {}} Serial;
 constexpr int WL_CONNECTED=1,HTTPC_DISABLE_FOLLOW_REDIRECTS=0;
 struct {int status(){return WL_CONNECTED;}} WiFi;
+namespace hal {namespace wifi {inline bool connected(){return WiFi.status()==WL_CONNECTED;}}}
 int liveSecure=0,yields=0;
 void yieldBetweenRequests(){assert(liveSecure==0);++yields;if(cancelDuringYield)cancelled=true;}
 struct WiFiClientSecure {WiFiClientSecure(){assert(liveSecure==0);++liveSecure;}~WiFiClientSecure(){--liveSecure;}void setHandshakeTimeout(int){}void stop(){stopped=true;}};
@@ -52,12 +62,12 @@ namespace services {
 namespace tls {void useRootBundle(WiFiClientSecure&){rootBundle=true;}}
 namespace custom_apps {
 using Cancel=bool(*)();constexpr size_t kPackageBytes=42000;
-enum class Result{Ok,Invalid,Cancelled,Unavailable,Io,Corrupt,NoMemory,Network};
+enum class Result{Ok,Invalid,Cancelled,Unavailable,Io,Corrupt,NoMemory,Network,Incompatible,Missing};
 struct Package{uint8_t* bytes=nullptr;size_t size=0;void reset(){free(bytes);bytes=nullptr;size=0;}~Package(){reset();}};
-struct View{};
+struct View{bool native=true;};
 Result inspect(const uint8_t* p,size_t n,View&){return n>=4&&!memcmp(p,"KAPP",4)?Result::Ok:Result::Invalid;}
 }}
-int mbedtls_sha256_ret(const uint8_t* p,size_t n,uint8_t* out,int){
+int mbedtls_sha256(const uint8_t* p,size_t n,uint8_t* out,int){
 #ifdef __APPLE__
  CC_SHA256(p,n,out);
 #else
@@ -81,7 +91,7 @@ int main(){
  assert(!core::app_store::identityUrl(nullptr,identity));
 
  core::app_store::Download request;strcpy(request.url,"https://apps.example.com/test.kapp");
- uint8_t hash[32];mbedtls_sha256_ret(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size(),hash,0);
+ uint8_t hash[32];mbedtls_sha256(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size(),hash,0);
  for(size_t i=0;i<32;++i)snprintf(request.sha256+i*2,3,"%02x",hash[i]);
  core::app_store::Download shortCode;
  assert(core::app_store::parse("100012",shortCode)&&!strcmp(shortCode.code,"100012"));

@@ -1,7 +1,6 @@
 #pragma once
 #include "services/camera_session.h"
 #include "core/cine_isp.h"
-class JPEGDEC;
 namespace services {
 namespace camera { class VideoRecording; }
 namespace cine_camera {
@@ -28,11 +27,16 @@ public:
   bool close(bool restoreUi = true);
   bool holdsResources() const { return camera_.backgroundHeld() || camera_.running(); }
   bool preview(bool (*shouldAbort)(void *) = nullptr, void *context = nullptr);
+  // UI task: poll completed async photo writes and return true once if any failed.
+  bool pollAsyncSaveFailure();
   // UI task: notify after validating a fresh sensor frame, before storage.
   // Callback may read status/present feedback, but must not mutate this session.
   // Normal captures queue automatically; tutorial review defers admission.
   bool capture(void (*onFrameReady)() = nullptr, bool enqueueUpload = true);
   bool beginClip(camera::VideoRecording &recorder, bool hd, bool microphone);
+  // Warm switch back from video clip to QVGA still preview without sensor power-cycle.
+  // Returns false if the sensor is not running or cannot switch warmly; caller falls back to open().
+  bool restoreStillFromClip(const hal::camera::CineIspRequest &settings);
   bool previewClip(camera::VideoRecording &recorder);
   void adjustShutter(int delta);
   bool autoExposure() const { return configured_ && exposureMode_ == ExposureMode::Automatic; }
@@ -52,19 +56,22 @@ private:
   camera::Session camera_;
   uint16_t *preview_ = nullptr, *previewWork_ = nullptr;
   void* videoPreviewDecoder_ = nullptr;
-  bool triedVideoDecoder_ = false;
-  JPEGDEC *ispDecoder_ = nullptr;
+  uint16_t previewSrcW_ = 0, previewSrcH_ = 0;
   ColorMode colorMode_ = ColorMode::Sunny;
   ExposureMode exposureMode_ = ExposureMode::Automatic;
   hal::camera::ShutterInfo shutter_;
   uint64_t shutterReadyUs_ = 0;
   uint16_t autoFrameVts_ = 0;
   bool configured_ = false;
+  bool asyncSaveFailed_ = false;
   Status status_;
   hal::camera::CineIspReadback ispReadback_;
+  struct CaptureTiming {
+    uint32_t frameMs = 0, feedbackMs = 0, writeMs = 0;
+  };
   bool configureExposure(ExposureMode mode, uint32_t shutterUs, unsigned gainQ4);
   bool switchStillSize(bool fullResolution, const hal::camera::CineIspRequest& settings);
-  bool saveStill(void (*onFrameReady)(), bool enqueueUpload);
+  bool saveStill(void (*onFrameReady)(), bool enqueueUpload, CaptureTiming* timing = nullptr);
   void releaseIspPreview();
   bool renderIspPreview(const hal::camera::CameraFrame &frame, bool (*shouldAbort)(void *),
                         void *context);

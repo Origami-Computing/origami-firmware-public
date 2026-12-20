@@ -39,7 +39,7 @@ void onExit(AgentState& /*s*/) {
 
 void onTick(AgentState& s, uint32_t nowMs) {
     const uint8_t phase = (uint8_t)((nowMs / cfg::agent::kDotStepMs) % 3u);
-    const char* status = flow::isCommitSent() ? "Thinking" : "Connecting agent";
+    const char* status = (flow::isCommitSent() || flow::waitingForDelegation()) ? "Thinking" : "Connecting agent";
     if (strncmp(s.thinkStatus, status, sizeof(s.thinkStatus)) != 0) {
         snprintf(s.thinkStatus, sizeof(s.thinkStatus), "%s", status);
         s.thinkDotPhase = 255;

@@ -8,8 +8,10 @@
 // Buffers are caller-owned; nothing here is thread-safe or retains pointers.
 namespace core { namespace phone_link {
 
-enum Type : uint8_t { Request = 0x01, Response = 0x02, Event = 0x03, BlobIn = 0x10, BlobOut = 0x11 };
+enum Type : uint8_t { Request = 0x01, Response = 0x02, Event = 0x03, BlobIn = 0x10, BlobOut = 0x11,
+                     Uplink = 0x12, AgentIn = 0x20, AgentOut = 0x21 };
 constexpr uint8_t kMore = 0x01;
+constexpr uint8_t kBinary = 0x02;       // agent relay frames: the message is a binary socket frame
 constexpr size_t kHeaderBytes = 4;      // type, flags, u16 seq LE
 constexpr size_t kOffsetBytes = 4;      // u32 offset LE for blob frames
 constexpr size_t kMaxJson = 2048;       // reassembled JSON message bound

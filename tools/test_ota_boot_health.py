@@ -21,7 +21,10 @@ def function(text, signature):
 
 hook = function(source, 'extern "C" bool verifyRollbackLater()') if 'extern "C" bool verifyRollbackLater()' in source else ''
 weak = sdk[sdk.index('bool verifyOta() __attribute__'):sdk.index('#endif', sdk.index('bool verifyOta() __attribute__'))]
-startup = sdk[sdk.index('void initArduino()'):sdk.index('    //init proper ref tick', sdk.index('void initArduino()'))] + '}\n'
+init_start = sdk.index('void initArduino()')
+rollback_pos = sdk.index('#ifdef CONFIG_APP_ROLLBACK_ENABLE', init_start)
+rollback_endif = sdk.index('#endif', rollback_pos) + len('#endif')
+startup = sdk[init_start:rollback_endif] + '\n}\n'
 common = r'''
 #pragma once
 #include <cstdint>
@@ -52,6 +55,7 @@ int esp_ota_mark_app_invalid_rollback_and_reboot(){++rolledBack;return ESP_OK;}
 unsigned millis(){return ticks;}
 struct {template<class...T>void printf(const char*,T...){} void println(const char*){}} Serial;
 struct Preferences {bool begin(const char*,bool){return true;}void remove(const char*k){assert(!strcmp(k,"github_token"));++removed;}void end(){}};
+namespace core{namespace store{inline bool removeKey(const char*ns,const char*k){assert(!strcmp(ns,"ota_auth")&&!strcmp(k,"github_token"));++removed;return true;}}}
 #define OTA_HARDWARE_ID "fixture"
 #define OTA_LAYOUT_ID "fixture"
 const char* buildKindName(){return "official";}

@@ -275,8 +275,8 @@ void tick() {
     case TEST_SD_CARD:
       if ((uint32_t)(now - s_lastUpdateMs) > 500u) {
         if (hal::sd::mounted()) {
-          uint8_t  ct = SD.cardType();
-          uint64_t sz = SD.cardSize() / (1024*1024);
+          uint8_t  ct = hal::sd::cardType();
+          uint64_t sz = hal::sd::cardSize() / (1024*1024);
           char buf[48];
           snprintf(buf, sizeof(buf), "Type:%d Size:%lluMB", ct, (unsigned long long)sz);
           setResult(buf, true);

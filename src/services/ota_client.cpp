@@ -3,14 +3,17 @@
 #endif
 #include "services/ota_client.h"
 #include "services/ota_access.h"
+#include "services/watchdog_client.h"
 #include "services/manufacturing.h"
 #include "services/firmware_update.h"
 #include "core/menu_config.h"
 #include "core/release_policy.h"
 #include "core/store.h"
 #include "core/board_time.h"
+#include "core/watchdog.h"
 #include "hal/hal_tasks.h"
 #include <esp_heap_caps.h>
+#include <new>
 #include "config/ota_trust.h"
 
 #include <atomic>
@@ -25,8 +28,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
-#include <Preferences.h>
-#include <WiFi.h>
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
@@ -95,8 +97,7 @@ void serviceBootHealth(bool setupHealthy) {
         s_bootHealthHandled = true;
         s_bootPendingVerify = false;
         // Remove only the obsolete GitHub credential, never the new OTA key.
-        Preferences legacy;
-        if (legacy.begin("ota_auth", false)) { legacy.remove("github_token"); legacy.end(); }
+        (void)core::store::removeKey("ota_auth", "github_token");
     } else {
         Serial.printf("[ota] failed to mark running image valid: %d\n", (int)err);
     }
@@ -248,9 +249,9 @@ static const char* channelPath(ReleaseChannel channel) {
 
 static void configureHttp(HTTPClient& http, WiFiClientSecure& client) {
     client.setCACert(ota_trust::kRootCertificates);
-    client.setHandshakeTimeout(12);
-    http.setConnectTimeout(12000);
-    http.setTimeout(15000);
+    client.setHandshakeTimeout(5);
+    http.setConnectTimeout(5000);
+    http.setTimeout(7000);
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     http.useHTTP10(true); // S3/CloudFront returns a bounded Content-Length body.
 }
@@ -262,25 +263,33 @@ static bool refreshAccess() {
     if (!ota_access::read(key)) { setError("Set up OTA access key"); return false; }
     core::time::service(millis());
     if (!core::time::isSynced()) { setError("waiting for network time"); return false; }
-    WiFiClientSecure client;
-    HTTPClient http;
-    configureHttp(http, client);
-    if (!http.begin(client, OTA_BASE_URL "/access")) { setError("access connect failed"); return false; }
-    http.addHeader("Authorization", String("Bearer ") + key);
-    const int code = http.GET();
+    // Keep TLS/HTTP objects off net_task's 10 KiB internal stack.
+    struct AccessIo { WatchdogClient<WiFiClientSecure> client{7000u, 15000u}; HTTPClient http; };
+    void* ioMem = heap_caps_malloc(sizeof(AccessIo), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ioMem) ioMem = malloc(sizeof(AccessIo));
+    if (!ioMem) { setError("access memory"); return false; }
+    struct IoGuard { AccessIo* p; ~IoGuard() { p->~AccessIo(); heap_caps_free(p); } } ioGuard{new (ioMem) AccessIo()};
+    configureHttp(ioGuard.p->http, ioGuard.p->client);
+    if (!ioGuard.p->http.begin(ioGuard.p->client, OTA_BASE_URL "/access")) { setError("access connect failed"); return false; }
+    ioGuard.p->http.addHeader("Authorization", String("Bearer ") + key);
+    core::watchdog::feed();
+    const int code = ioGuard.p->http.GET();
+    core::watchdog::feed();
     // Only two small exact responses are accepted. No unbounded String reads.
     char body[11] = {};
-    const int length = http.getSize();
+    const int length = ioGuard.p->http.getSize();
     WiFiClient* stream = code == 200 && length > 0 && length < (int)sizeof(body)
-        ? http.getStreamPtr() : nullptr;
+        ? ioGuard.p->http.getStreamPtr() : nullptr;
     const size_t got = stream ? stream->readBytes(body, length) : 0;
-    http.end();
+    ioGuard.p->http.end();
+    core::watchdog::feed();
     const auto role = got == 9 && !memcmp(body, "developer", 9) ? ota_access::Role::Developer
                     : got == 10 && !memcmp(body, "production", 10) ? ota_access::Role::Production
                     : ota_access::Role::Unknown;
     if (role == ota_access::Role::Unknown) {
         char error[64];
         if (code == 200) setError("Invalid OTA access response");
+        else if (code < 0) setError("OTA access network error");
         else {
             snprintf(error,sizeof(error),"OTA access HTTP %d; check provisioning",code);
             setError(error);
@@ -333,35 +342,57 @@ bool fetchLatestRelease(ReleaseChannel channel, ReleaseInfo* out) {
     // Never disable certificate validation to work around an unset clock.
     core::time::service(millis());
     if (!core::time::isSynced()) { setError("waiting for network time"); return false; }
-    char url[384];
-    const int urlLen = snprintf(url, sizeof(url), "%s/channels/%s/%s/%s.json",
+    // Keep manifest buffers, TLS client, RSA signature scratch, and ReleaseInfo
+    // in PSRAM so fetchLatestRelease runs comfortably on net_task's 10 KiB stack.
+    struct ManifestScratch {
+        char url[384] = {};
+        char prefix[160] = {};
+        uint8_t sig[256] = {};
+        uint8_t digest[32] = {};
+        ReleaseInfo release{};
+        WatchdogClient<WiFiClientSecure> client{7000u, 15000u};
+        HTTPClient http;
+    };
+    void* scratchMem = heap_caps_malloc(sizeof(ManifestScratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!scratchMem) scratchMem = malloc(sizeof(ManifestScratch));
+    if (!scratchMem) { setError("manifest memory"); return false; }
+    struct ScratchGuard {
+        ManifestScratch* p;
+        ~ScratchGuard() { p->~ManifestScratch(); heap_caps_free(p); }
+    } scratchGuard{new (scratchMem) ManifestScratch()};
+    ManifestScratch& s = *scratchGuard.p;
+
+    const int urlLen = snprintf(s.url, sizeof(s.url), "%s/channels/%s/%s/%s.json",
                                OTA_BASE_URL, channelPath(channel), OTA_HARDWARE_ID, OTA_LAYOUT_ID);
-    if (urlLen < 0 || urlLen >= (int)sizeof(url)) { setError("manifest URL too long"); return false; }
-    WiFiClientSecure client;
-    HTTPClient http;
-    configureHttp(http, client);
-    if (!http.begin(client, url)) { setError("manifest connect failed"); return false; }
+    if (urlLen < 0 || urlLen >= (int)sizeof(s.url)) { setError("manifest URL too long"); return false; }
+    configureHttp(s.http, s.client);
+    if (!s.http.begin(s.client, s.url)) { setError("manifest connect failed"); return false; }
     if (channel != ReleaseChannel::Public) {
         char accessKey[ota_access::kKeySize];
-        if (!ota_access::read(accessKey)) { http.end(); setError("Set up OTA access key"); return false; }
-        http.addHeader("Authorization", String("Bearer ") + accessKey);
+        if (!ota_access::read(accessKey)) { s.http.end(); setError("Set up OTA access key"); return false; }
+        s.http.addHeader("Authorization", String("Bearer ") + accessKey);
         memset(accessKey, 0, sizeof(accessKey));
     }
-    const int code = http.GET();
-    const int length = http.getSize();
+    core::watchdog::feed();
+    const int code = s.http.GET();
+    core::watchdog::feed();
+    const int length = s.http.getSize();
     if (code != HTTP_CODE_OK || length <= 0 || length > 4096) {
         char error[64];
-        snprintf(error, sizeof(error), "manifest HTTP %d / invalid size", code);
-        setError(error); http.end(); return false;
+        if (code < 0) setError("manifest network error");
+        else if (code != HTTP_CODE_OK) { snprintf(error, sizeof(error), "manifest HTTP %d", code); setError(error); }
+        else setError("manifest size invalid");
+        s.http.end(); return false;
     }
     // Read exactly the bounded document; reject truncated/chunked responses.
     std::unique_ptr<char[]> body(new (std::nothrow) char[length + 1]);
-    if (!body) { setError("manifest memory"); http.end(); return false; }
-    WiFiClient* stream = http.getStreamPtr();
-    if (!stream) { setError("manifest disconnected"); http.end(); return false; }
-    stream->setTimeout(15000);
+    if (!body) { setError("manifest memory"); s.http.end(); return false; }
+    WiFiClient* stream = s.http.getStreamPtr();
+    if (!stream) { setError("manifest disconnected"); s.http.end(); return false; }
+    stream->setTimeout(7000);
     const size_t got = stream->readBytes(body.get(), length);
-    http.end();
+    s.http.end();
+    core::watchdog::feed();
     if (got != (size_t)length) { setError("manifest incomplete"); return false; }
     body[length] = '\0';
     JsonDocument envelope;
@@ -371,37 +402,35 @@ bool fetchLatestRelease(ReleaseChannel channel, ReleaseInfo* out) {
     if (!payload[0] || strlen(payload) > 2048 || strlen(signature) != 344) {
         setError("invalid signed manifest"); return false;
     }
-    uint8_t sig[256], digest[32];
     size_t sigLength = 0;
-    if (mbedtls_base64_decode(sig, sizeof(sig), &sigLength,
-            (const uint8_t*)signature, strlen(signature)) || sigLength != sizeof(sig) ||
-        mbedtls_sha256_ret((const uint8_t*)payload, strlen(payload), digest, 0)) {
+    if (mbedtls_base64_decode(s.sig, sizeof(s.sig), &sigLength,
+            (const uint8_t*)signature, strlen(signature)) || sigLength != sizeof(s.sig) ||
+        mbedtls_sha256((const uint8_t*)payload, strlen(payload), s.digest, 0)) {
         setError("manifest signature encoding"); return false;
     }
     mbedtls_pk_context key;
     mbedtls_pk_init(&key);
     const bool signatureOk = mbedtls_pk_parse_public_key(&key,
         (const uint8_t*)ota_trust::kSigningPublicKey, sizeof(ota_trust::kSigningPublicKey)) == 0 &&
-        mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, digest, sizeof(digest), sig, sizeof(sig)) == 0;
+        mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, s.digest, sizeof(s.digest), s.sig, sizeof(s.sig)) == 0;
     mbedtls_pk_free(&key);
+    core::watchdog::feed();
     if (!signatureOk) { setError("manifest signature invalid"); return false; }
     JsonDocument manifest;
     if (deserializeJson(manifest, payload)) { setError("signed payload JSON"); return false; }
     const char* version = manifest["version"] | "";
     const char* path = manifest["path"] | "";
     ParsedVersion parsed{};
-    char prefix[160];
-    snprintf(prefix, sizeof(prefix), "/releases/%s/%s/%s/", channelPath(channel),
+    snprintf(s.prefix, sizeof(s.prefix), "/releases/%s/%s/%s/", channelPath(channel),
              OTA_HARDWARE_ID, OTA_LAYOUT_ID);
-    ReleaseInfo release{};
     if (manifest["schema"].as<int>() != 1 ||
         strcmp(manifest["channel"] | "", channelPath(channel)) ||
         strcmp(manifest["hardware"] | "", OTA_HARDWARE_ID) ||
         strcmp(manifest["layout"] | "", OTA_LAYOUT_ID) ||
-        !parseVersion(version, &parsed) || strlen(version) >= sizeof(release.tag) ||
+        !parseVersion(version, &parsed) || strlen(version) >= sizeof(s.release.tag) ||
         (channel == ReleaseChannel::Staging) != (parsed.stagingRun >= 0) ||
-        strncmp(path, prefix, strlen(prefix)) || strstr(path, "..") ||
-        !manifest["size"].is<int>() || !decodeHash(manifest["sha256"] | "", release.sha256)) {
+        strncmp(path, s.prefix, strlen(s.prefix)) || strstr(path, "..") ||
+        !manifest["size"].is<int>() || !decodeHash(manifest["sha256"] | "", s.release.sha256)) {
         setError("manifest incompatible"); return false;
     }
     for (const char* p = path; *p; ++p) {
@@ -409,18 +438,18 @@ bool fetchLatestRelease(ReleaseChannel channel, ReleaseInfo* out) {
             setError("invalid image path"); return false;
         }
     }
-    release.size = manifest["size"].as<int>();
+    s.release.size = manifest["size"].as<int>();
     const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
-    if (!part || release.size <= 0 || (size_t)release.size > part->size) {
+    if (!part || s.release.size <= 0 || (size_t)s.release.size > part->size) {
         setError("image does not fit"); return false;
     }
-    release.channel = channel;
-    strlcpy(release.tag, version, sizeof(release.tag));
-    const int imageUrlLen = snprintf(release.url, sizeof(release.url), "%s%s", OTA_BASE_URL, path);
-    if (imageUrlLen < 0 || imageUrlLen >= (int)sizeof(release.url)) {
+    s.release.channel = channel;
+    strlcpy(s.release.tag, version, sizeof(s.release.tag));
+    const int imageUrlLen = snprintf(s.release.url, sizeof(s.release.url), "%s%s", OTA_BASE_URL, path);
+    if (imageUrlLen < 0 || imageUrlLen >= (int)sizeof(s.release.url)) {
         setError("image URL too long"); return false;
     }
-    *out = release;
+    *out = s.release;
     return true;
 }
 
@@ -481,7 +510,7 @@ static AttemptResult downloadAttempt() {
     }
     mbedtls_sha256_context sha;
     mbedtls_sha256_init(&sha);
-    bool hashOk = mbedtls_sha256_starts_ret(&sha, 0) == 0;
+    bool hashOk = mbedtls_sha256_starts(&sha, 0) == 0;
     uint32_t lastData = millis();
     const uint32_t start = lastData;
     int written = 0;
@@ -489,7 +518,7 @@ static AttemptResult downloadAttempt() {
     s_written.store(0);
     AttemptResult result = AttemptResult::Retry;
     while (!s_cancel.load() && hashOk && written < s_release.size) {
-        if ((uint32_t)(millis() - start) > 600000u) { setError("download deadline"); break; }
+        if ((uint32_t)(millis() - start) > 600000u) { setError("download deadline"); result = AttemptResult::Failed; break; }
         int available = stream->available();
         if (available <= 0) {
             if (!stream->connected() || (uint32_t)(millis() - lastData) > 15000u) {
@@ -522,7 +551,7 @@ static AttemptResult downloadAttempt() {
         if (esp_ota_write(handle, buffer.get(), count) != ESP_OK) {
             setError("flash write failed"); result = AttemptResult::Failed; break;
         }
-        hashOk = mbedtls_sha256_update_ret(&sha, buffer.get(), count) == 0;
+        hashOk = mbedtls_sha256_update(&sha, buffer.get(), count) == 0;
         written += count;
         s_written.store(written);
         vTaskDelay(1); // Give WiFi and the idle watchdog task time to run.
@@ -531,7 +560,7 @@ static AttemptResult downloadAttempt() {
     if (s_cancel.load()) { setError("download cancelled"); result = AttemptResult::Failed; }
     else if (!hashOk) { setError("hash failed"); result = AttemptResult::Failed; }
     else if (written == s_release.size) {
-        if (mbedtls_sha256_finish_ret(&sha, digest) || memcmp(digest, s_release.sha256, 32)) {
+        if (mbedtls_sha256_finish(&sha, digest) || memcmp(digest, s_release.sha256, 32)) {
             setError("firmware hash mismatch"); result = AttemptResult::Failed;
         } else {
             const esp_err_t end = esp_ota_end(handle);
@@ -621,7 +650,10 @@ bool finishFlash() {
 void abortFlash() {
     s_cancel.store(true);
     // Do not kill a task while it owns an OTA handle or TLS resources.
-    while (s_download.load() == DownloadState::Running) vTaskDelay(pdMS_TO_TICKS(10));
+    while (s_download.load() == DownloadState::Running) {
+        core::watchdog::feed();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     s_download.store(DownloadState::Idle);
     s_candidate = nullptr;
     memset(s_downloadKey, 0, sizeof(s_downloadKey));

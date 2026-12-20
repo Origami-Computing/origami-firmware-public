@@ -7,13 +7,17 @@
 #include <Arduino.h>
 #ifdef ESP32
 #include <esp_heap_caps.h>
+#include <esp_jpeg_dec.h>
 #include <new>
 #endif
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config/ui_layout.h"
 #include "config/ui_theme.h"
+#include "ui/default_font_metrics.h"
+#include "ui/proportional_text.h"
 #include "ui/qr_code.h"
 #include "ui/alpha_bitmap.h"
 #include "ui/screen_chrome.h"
@@ -21,7 +25,7 @@
 #include "ui/toggle_row_layout.h"
 #include "ui/pixel_dialogue_frame.h"
 
-#include <qrcode.h>
+#include <qrcodegen.h>
 
 namespace ui {
 namespace scene {
@@ -43,6 +47,7 @@ struct RuntimeOverride {
 // out of internal RAM reserved for the camera, Wi-Fi and TLS.
 #ifdef ESP32
 static RuntimeOverride* s_overrides=nullptr;
+static bool overridesAllocated(){return s_overrides!=nullptr;}
 static bool ensureOverrides() {
     if(s_overrides)return true;
     auto* mem=static_cast<RuntimeOverride*>(heap_caps_malloc_prefer(sizeof(RuntimeOverride)*kMaxOverrides,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
@@ -52,6 +57,7 @@ static bool ensureOverrides() {
 }
 #else
 static RuntimeOverride s_overrides[kMaxOverrides];
+static bool overridesAllocated(){return true;}
 static bool ensureOverrides(){return true;}
 #endif
 static Scene* s_currentScene = nullptr;
@@ -109,6 +115,9 @@ static const char* kindName(NodeKind kind) {
         case NodeKind::QrCode:      return "qr";
         case NodeKind::TileGrid:    return "tilegrid";
         case NodeKind::Bitmap:      return "bitmap";
+        case NodeKind::Polyline:    return "polyline";
+        case NodeKind::Image:       return "image";
+        case NodeKind::TextBlock:   return "textblock";
     }
     return "unknown";
 }
@@ -122,7 +131,7 @@ static void applyOverride(Node& node, const char* property, const char* value) {
     else if (textEquals(property, "w")) node.rect.w = (int16_t)parseLong(value);
     else if (textEquals(property, "h")) node.rect.h = (int16_t)parseLong(value);
     else if (textEquals(property, "z")) node.z = clampU8(parseLong(value), 0, 255);
-    else if (textEquals(property, "text")) copyText(node.text, sizeof(node.text), value);
+    else if (textEquals(property, "text")) { copyText(node.text, sizeof(node.text), value); node.longText = nullptr; }
     else if (textEquals(property, "fillColor")) {
         if (node.kind == NodeKind::ProgressBar) node.fillValueColor = clampU16(parseLong(value));
         else node.fillColor = clampU16(parseLong(value));
@@ -134,6 +143,7 @@ static void applyOverride(Node& node, const char* property, const char* value) {
     else if (textEquals(property, "fgColor")) node.fgColor = clampU16(parseLong(value));
     else if (textEquals(property, "bgColor")) node.bgColor = clampU16(parseLong(value));
     else if (textEquals(property, "textSize")) node.textSize = clampU8(parseLong(value), 1, 6);
+    else if (textEquals(property, "smoothPx")) node.smoothPx = normalizeSmoothSize((int)parseLong(value));
     else if (textEquals(property, "value")) node.value = clampU32(parseLong(value));
     else if (textEquals(property, "max")) node.max = clampU32(parseLong(value), 1);
     else if (textEquals(property, "trackColor")) node.trackColor = clampU16(parseLong(value));
@@ -162,6 +172,62 @@ static Node nodeWithOverrides(const Node& source) {
     return node;
 }
 
+struct ClipBox {
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    bool empty() const { return x0 >= x1 || y0 >= y1; }
+};
+
+static ClipBox clipForSurface(TFT_eSPI& c, const Node& n) {
+    int x0 = 0, y0 = 0, x1 = c.width(), y1 = c.height();
+    if (n.hasClip) {
+        if (n.clipRect.x > x0) x0 = n.clipRect.x;
+        if (n.clipRect.y > y0) y0 = n.clipRect.y;
+        const int cx1 = (int)n.clipRect.x + (int)n.clipRect.w;
+        const int cy1 = (int)n.clipRect.y + (int)n.clipRect.h;
+        if (cx1 < x1) x1 = cx1;
+        if (cy1 < y1) y1 = cy1;
+    }
+    return {x0, y0, x1, y1};
+}
+
+static void drawSmoothLineClipped(TFT_eSPI& c, const char* s, int x, int baseline,
+                                  uint8_t smoothPx, uint16_t fg, uint16_t bg,
+                                  const ClipBox& clip) {
+    if (!s || !*s || clip.empty()) return;
+    const int px = normalizeSmoothSize(smoothPx);
+    const auto& f = ui::proportional::font(px);
+    unsigned advance = 0;
+    for (; *s; ++s) {
+        const auto& g = ui::proportional::glyph((unsigned char)*s, px);
+        const int left = x + int((advance + 32) / 64) + g.x;
+        const int topY = baseline + g.y;
+        if (left + g.w > clip.x0 && left < clip.x1 &&
+            topY + g.h > clip.y0 && topY < clip.y1) {
+            const int rowStart = topY < clip.y0 ? clip.y0 - topY : 0;
+            const int rowEnd = (topY + g.h > clip.y1) ? (clip.y1 - topY) : g.h;
+            for (int row = rowStart; row < rowEnd; ++row) {
+                const uint8_t* line = f.pixels + g.offset + row * g.w;
+                int col = left < clip.x0 ? clip.x0 - left : 0;
+                const int colEnd = (left + g.w > clip.x1) ? (clip.x1 - left) : g.w;
+                while (col < colEnd) {
+                    const unsigned coverage = line[col];
+                    int end = col + 1;
+                    while (end < colEnd && line[end] == coverage) ++end;
+                    if (coverage) {
+                        c.fillRect(left + col, topY + row, end - col, 1,
+                                   ui::proportional::blend(fg, bg, coverage));
+                    }
+                    col = end;
+                }
+            }
+        }
+        advance += g.advance;
+    }
+}
+
 static void renderRect(TFT_eSPI& c, const Node& n) {
     if (n.frameStyle != FrameStyle::Plain) {
         pixel_dialogue::draw(c,{n.rect.x,n.rect.y,n.rect.w,n.rect.h},n.strokeColor,n.fillColor);
@@ -169,20 +235,90 @@ static void renderRect(TFT_eSPI& c, const Node& n) {
             pixel_dialogue::speechCorner(c,n.rect.x,n.rect.y,n.strokeColor,n.fillColor);
         return;
     }
-    if (n.radius > 0) {
+    Rect r = n.rect;
+    uint8_t radius = n.radius;
+    if (n.hasClip) {
+        const int x0 = r.x > n.clipRect.x ? r.x : n.clipRect.x;
+        const int y0 = r.y > n.clipRect.y ? r.y : n.clipRect.y;
+        const int ax1 = (int)r.x + (int)r.w;
+        const int ay1 = (int)r.y + (int)r.h;
+        const int bx1 = (int)n.clipRect.x + (int)n.clipRect.w;
+        const int by1 = (int)n.clipRect.y + (int)n.clipRect.h;
+        const int x1 = ax1 < bx1 ? ax1 : bx1;
+        const int y1 = ay1 < by1 ? ay1 : by1;
+        if (x0 >= x1 || y0 >= y1) return;
+        const bool clippedEdge = (x0 != r.x || y0 != r.y || x1 != ax1 || y1 != ay1);
+        r = {(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0), (int16_t)(y1 - y0)};
+        if (clippedEdge) {
+            const int maxR = (r.w < r.h ? r.w : r.h) / 2;
+            if (radius > maxR) radius = (uint8_t)(maxR > 0 ? maxR : 0);
+        }
+    }
+    if (radius > 0) {
         if (n.smoothFill) rounded_fill::draw(c,
-            {float(n.rect.x),float(n.rect.y),float(n.rect.w),float(n.rect.h),float(n.radius)},
-            n.fillColor,n.bgColor,{n.rect.x,n.rect.y,n.rect.w,n.rect.h});
-        else c.fillRoundRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.radius, n.fillColor);
-        if (n.strokeWidth > 0) c.drawRoundRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.radius, n.strokeColor);
+            {float(r.x),float(r.y),float(r.w),float(r.h),float(radius)},
+            n.fillColor,n.bgColor,{r.x,r.y,r.w,r.h});
+        else c.fillRoundRect(r.x, r.y, r.w, r.h, radius, n.fillColor);
+        if (n.strokeWidth > 0) c.drawRoundRect(r.x, r.y, r.w, r.h, radius, n.strokeColor);
     } else {
-        c.fillRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.fillColor);
-        if (n.strokeWidth > 0) c.drawRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.strokeColor);
+        c.fillRect(r.x, r.y, r.w, r.h, n.fillColor);
+        if (n.strokeWidth > 0) c.drawRect(r.x, r.y, r.w, r.h, n.strokeColor);
     }
 }
 
 static void renderLabel(TFT_eSPI& c, const Node& n) {
-    if (n.clearTextBg) c.fillRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.bgColor);
+    if (n.textFont == TextFont::Smooth) {
+        const ClipBox clip = clipForSurface(c, n);
+        if (clip.empty()) return;
+        const int px = normalizeSmoothSize(n.smoothPx);
+        if (n.clearTextBg && n.rect.w > 0 && n.rect.h > 0) {
+            const int bx0 = n.rect.x > clip.x0 ? n.rect.x : clip.x0;
+            const int by0 = n.rect.y > clip.y0 ? n.rect.y : clip.y0;
+            const int bx1 = (n.rect.x + n.rect.w) < clip.x1 ? (n.rect.x + n.rect.w) : clip.x1;
+            const int by1 = (n.rect.y + n.rect.h) < clip.y1 ? (n.rect.y + n.rect.h) : clip.y1;
+            if (bx1 > bx0 && by1 > by0) c.fillRect(bx0, by0, bx1 - bx0, by1 - by0, n.bgColor);
+        }
+        const int textW = ui::proportional::width(n.text, px);
+        int x = n.rect.x;
+        if (n.align == TextAlign::TopCenter || n.align == TextAlign::MiddleCenter) {
+            x = n.rect.x + (n.rect.w - textW) / 2;
+        }
+        const int baseline = (n.align == TextAlign::MiddleCenter && n.rect.h > 0)
+            ? ui::proportional::rowBaseline(n.rect.y, n.rect.h, px)
+            : (n.rect.y - ui::proportional::top("Ag", px));
+        ClipBox textClip = clip;
+        if (n.rect.w > 0) {
+            const int rx0 = n.rect.x;
+            const int rx1 = n.rect.x + n.rect.w;
+            if (rx0 > textClip.x0) textClip.x0 = rx0;
+            if (rx1 < textClip.x1) textClip.x1 = rx1;
+        }
+        if (n.rect.h > 0) {
+            const int ry0 = n.rect.y;
+            const int ry1 = n.rect.y + n.rect.h;
+            if (ry0 > textClip.y0) textClip.y0 = ry0;
+            if (ry1 < textClip.y1) textClip.y1 = ry1;
+        }
+        drawSmoothLineClipped(c, n.text, x, baseline, (uint8_t)px, n.fgColor, n.bgColor, textClip);
+        return;
+    }
+
+    if (n.hasClip) {
+        const ClipBox clip = clipForSurface(c, n);
+        if (clip.empty()) return;
+        const int lineH = ui::default_font::height(n.textSize);
+        if (n.rect.y + (n.rect.h > 0 ? n.rect.h : lineH) <= clip.y0 || n.rect.y >= clip.y1) return;
+        if (n.clearTextBg && n.rect.w > 0 && n.rect.h > 0) {
+            const int bx0 = n.rect.x > clip.x0 ? n.rect.x : clip.x0;
+            const int by0 = n.rect.y > clip.y0 ? n.rect.y : clip.y0;
+            const int bx1 = (n.rect.x + n.rect.w) < clip.x1 ? (n.rect.x + n.rect.w) : clip.x1;
+            const int by1 = (n.rect.y + n.rect.h) < clip.y1 ? (n.rect.y + n.rect.h) : clip.y1;
+            if (bx1 > bx0 && by1 > by0) c.fillRect(bx0, by0, bx1 - bx0, by1 - by0, n.bgColor);
+        }
+        if (n.rect.y < clip.y0 || n.rect.y + lineH > clip.y1) return;
+    } else if (n.clearTextBg) {
+        c.fillRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.bgColor);
+    }
 
     c.setTextFont(n.font);
     c.setTextSize(n.textSize);
@@ -203,9 +339,25 @@ static void renderProgressBar(TFT_eSPI& c, const Node& n) {
     if (fillW < 0) fillW = 0;
     if (fillW > n.rect.w) fillW = n.rect.w;
 
-    c.fillRoundRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.radius, n.trackColor);
+    Rect r = n.rect;
+    uint8_t radius = n.radius;
+    if (n.hasClip) {
+        const ClipBox clip = clipForSurface(c, n);
+        const int x0 = r.x > clip.x0 ? r.x : clip.x0;
+        const int y0 = r.y > clip.y0 ? r.y : clip.y0;
+        const int x1 = (r.x + r.w) < clip.x1 ? (r.x + r.w) : clip.x1;
+        const int y1 = (r.y + r.h) < clip.y1 ? (r.y + r.h) : clip.y1;
+        if (x0 >= x1 || y0 >= y1) return;
+        const int fillEnd = (r.x + fillW) < clip.x1 ? (r.x + fillW) : clip.x1;
+        fillW = fillEnd > x0 ? (fillEnd - x0) : 0;
+        r = {(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0), (int16_t)(y1 - y0)};
+        const int maxR = (r.w < r.h ? r.w : r.h) / 2;
+        if (radius > maxR) radius = (uint8_t)(maxR > 0 ? maxR : 0);
+    }
+
+    c.fillRoundRect(r.x, r.y, r.w, r.h, radius, n.trackColor);
     if (fillW > 0) {
-        c.fillRoundRect(n.rect.x, n.rect.y, fillW, n.rect.h, n.radius, n.fillValueColor);
+        c.fillRoundRect(r.x, r.y, fillW, r.h, radius, n.fillValueColor);
     }
 }
 
@@ -226,12 +378,15 @@ static void renderLine(TFT_eSPI& c, const Node& n) {
 }
 
 static void renderQrCode(TFT_eSPI& c, const Node& n) {
-    QRCode qrcode;
-    uint8_t qrcodeData[qrcode_getBufferSize(3)];
-    qrcode_initText(&qrcode, qrcodeData, 3, ECC_LOW, n.text);
+    uint8_t temp[qrcodegen_BUFFER_LEN_FOR_VERSION(3)];
+    uint8_t qrcode[qrcodegen_BUFFER_LEN_FOR_VERSION(3)];
+    if (!qrcodegen_encodeText(n.text ? n.text : "", temp, qrcode,
+                              qrcodegen_Ecc_LOW, 3, 3, qrcodegen_Mask_AUTO, true)) {
+        return;
+    }
 
     const uint8_t moduleSize = n.value > 0 ? (uint8_t)n.value : 1;
-    ui::renderQrCode(c, &qrcode, n.rect.x, n.rect.y, moduleSize, n.fgColor, n.bgColor);
+    ui::renderQrCode(c, qrcode, n.rect.x, n.rect.y, moduleSize, n.fgColor, n.bgColor);
 }
 
 static void renderTileGrid(TFT_eSPI& c, const Node& n) {
@@ -290,15 +445,434 @@ static void renderBitmap(TFT_eSPI& c, const Node& n) {
     }
 }
 
+static uint8_t clipOutCode(int64_t x, int64_t y, const ClipBox& clip) {
+    uint8_t code = 0;
+    if (x < clip.x0) code |= 1;
+    else if (x >= clip.x1) code |= 2;
+    if (y < clip.y0) code |= 4;
+    else if (y >= clip.y1) code |= 8;
+    return code;
+}
+
+static bool clipSegment(int& x0, int& y0, int& x1, int& y1, const ClipBox& clip) {
+    if (clip.empty()) return false;
+    int64_t ax = x0, ay = y0, bx = x1, by = y1;
+    const int64_t minX = clip.x0, maxX = (int64_t)clip.x1 - 1;
+    const int64_t minY = clip.y0, maxY = (int64_t)clip.y1 - 1;
+    uint8_t c0 = clipOutCode(ax, ay, clip);
+    uint8_t c1 = clipOutCode(bx, by, clip);
+    for (int iter = 0; iter < 16; ++iter) {
+        if ((c0 | c1) == 0) {
+            x0 = (int)ax; y0 = (int)ay; x1 = (int)bx; y1 = (int)by;
+            return true;
+        }
+        if ((c0 & c1) != 0) return false;
+        const uint8_t out = c0 ? c0 : c1;
+        int64_t nx = 0, ny = 0;
+        if (out & 8) {
+            if (by == ay) return false;
+            nx = ax + (bx - ax) * (maxY - ay) / (by - ay);
+            ny = maxY;
+        } else if (out & 4) {
+            if (by == ay) return false;
+            nx = ax + (bx - ax) * (minY - ay) / (by - ay);
+            ny = minY;
+        } else if (out & 2) {
+            if (bx == ax) return false;
+            ny = ay + (by - ay) * (maxX - ax) / (bx - ax);
+            nx = maxX;
+        } else {
+            if (bx == ax) return false;
+            ny = ay + (by - ay) * (minX - ax) / (bx - ax);
+            nx = minX;
+        }
+        if (out == c0) { ax = nx; ay = ny; c0 = clipOutCode(ax, ay, clip); }
+        else           { bx = nx; by = ny; c1 = clipOutCode(bx, by, clip); }
+    }
+    return false;
+}
+
+static void renderPolyline(TFT_eSPI& c, const Node& n, int16_t dx, int16_t dy) {
+    if (!n.polyPoints || n.polyCount < 2) return;
+    const ClipBox clip = clipForSurface(c, n);
+    if (clip.empty()) return;
+    const uint8_t sw = n.strokeWidth == 0 ? 1 : (n.strokeWidth > 8 ? 8 : n.strokeWidth);
+    const int half = (int)(sw - 1) / 2;
+    for (uint16_t i = 0; i + 1 < n.polyCount; ++i) {
+        const int sx0 = (int)n.polyPoints[i].x + dx;
+        const int sy0 = (int)n.polyPoints[i].y + dy;
+        const int sx1 = (int)n.polyPoints[i + 1].x + dx;
+        const int sy1 = (int)n.polyPoints[i + 1].y + dy;
+        if (sw == 1) {
+            int cx0 = sx0, cy0 = sy0, cx1 = sx1, cy1 = sy1;
+            if (clipSegment(cx0, cy0, cx1, cy1, clip)) {
+                c.drawLine(cx0, cy0, cx1, cy1, n.strokeColor);
+            }
+        } else {
+            const int adx = sx1 >= sx0 ? (sx1 - sx0) : (sx0 - sx1);
+            const int ady = sy1 >= sy0 ? (sy1 - sy0) : (sy0 - sy1);
+            const bool horizMajor = adx >= ady;
+            for (int k = 0; k < (int)sw; ++k) {
+                const int off = k - half;
+                int cx0 = horizMajor ? sx0 : sx0 + off;
+                int cy0 = horizMajor ? sy0 + off : sy0;
+                int cx1 = horizMajor ? sx1 : sx1 + off;
+                int cy1 = horizMajor ? sy1 + off : sy1;
+                if (clipSegment(cx0, cy0, cx1, cy1, clip)) {
+                    c.drawLine(cx0, cy0, cx1, cy1, n.strokeColor);
+                }
+            }
+        }
+    }
+}
+
+static void blitRgb565(TFT_eSPI& c, const uint8_t* src, uint16_t srcW, uint16_t srcH,
+                       Rect srcTile, Rect dst, bool bigEndian, const ClipBox& clip) {
+    if (!src || !srcW || !srcH || dst.w <= 0 || dst.h <= 0 || clip.empty()) return;
+    if (srcTile.w <= 0 || srcTile.h <= 0) {
+        srcTile = {0, 0, (int16_t)srcW, (int16_t)srcH};
+    }
+    // Clamp tile to source dimensions safely.
+    if (srcTile.x < 0) { srcTile.w = (int16_t)(srcTile.w + srcTile.x); srcTile.x = 0; }
+    if (srcTile.y < 0) { srcTile.h = (int16_t)(srcTile.h + srcTile.y); srcTile.y = 0; }
+    if (srcTile.x >= (int16_t)srcW || srcTile.y >= (int16_t)srcH) return;
+    if ((int)srcTile.x + (int)srcTile.w > (int)srcW) srcTile.w = (int16_t)(srcW - srcTile.x);
+    if ((int)srcTile.y + (int)srcTile.h > (int)srcH) srcTile.h = (int16_t)(srcH - srcTile.y);
+    if (srcTile.w <= 0 || srcTile.h <= 0) return;
+
+    const int visX0 = dst.x > clip.x0 ? dst.x : clip.x0;
+    const int visY0 = dst.y > clip.y0 ? dst.y : clip.y0;
+    const int visX1 = ((int)dst.x + (int)dst.w) < clip.x1 ? ((int)dst.x + (int)dst.w) : clip.x1;
+    const int visY1 = ((int)dst.y + (int)dst.h) < clip.y1 ? ((int)dst.y + (int)dst.h) : clip.y1;
+    if (visX0 >= visX1 || visY0 >= visY1) return;
+
+    constexpr int kLineChunk = 280;
+    uint16_t lineBuf[kLineChunk];
+    const bool prevSwap = c.getSwapBytes();
+    c.setSwapBytes(true);
+
+    for (int py = visY0; py < visY1; ++py) {
+        const uint32_t relY = (uint32_t)(py - dst.y);
+        uint32_t sy = (uint32_t)srcTile.y + (relY * (uint32_t)srcTile.h) / (uint32_t)dst.h;
+        if (sy >= srcH) sy = srcH - 1u;
+        const uint8_t* rowPtr = src + (size_t)sy * (size_t)srcW * 2u;
+
+        for (int chunkX = visX0; chunkX < visX1; chunkX += kLineChunk) {
+            const int chunkW = (visX1 - chunkX) < kLineChunk ? (visX1 - chunkX) : kLineChunk;
+            for (int i = 0; i < chunkW; ++i) {
+                const uint32_t relX = (uint32_t)((chunkX + i) - dst.x);
+                uint32_t sx = (uint32_t)srcTile.x + (relX * (uint32_t)srcTile.w) / (uint32_t)dst.w;
+                if (sx >= srcW) sx = srcW - 1u;
+                const uint8_t* p = rowPtr + (size_t)sx * 2u;
+                lineBuf[i] = bigEndian
+                    ? (uint16_t)((uint16_t(p[0]) << 8) | p[1])
+                    : (uint16_t)(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+            }
+            c.pushImage(chunkX, py, chunkW, 1, lineBuf);
+        }
+    }
+
+    c.setSwapBytes(prevSwap);
+}
+
+static void renderImage(TFT_eSPI& c, const Node& n) {
+    if (!n.imageData || n.imageBytes == 0 || n.rect.w <= 0 || n.rect.h <= 0) return;
+    const ClipBox clip = clipForSurface(c, n);
+    if (clip.empty()) return;
+
+    if (n.imageFormat == ImageFormat::Rgb565 || n.imageFormat == ImageFormat::Rgb565Be) {
+        if (n.imageWidth == 0 || n.imageHeight == 0) return;
+        const size_t need = (size_t)n.imageWidth * (size_t)n.imageHeight * 2u;
+        if (n.imageBytes < need) return;
+        blitRgb565(c, n.imageData, n.imageWidth, n.imageHeight, n.imageTile, n.rect,
+                   n.imageFormat == ImageFormat::Rgb565Be, clip);
+        return;
+    }
+
+#ifdef ESP32
+    if (n.imageFormat == ImageFormat::Jpeg) {
+        jpeg_dec_config_t cfg{};
+        cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        cfg.rotate = JPEG_ROTATE_0D;
+        cfg.block_enable = false;
+        jpeg_dec_handle_t dec = nullptr;
+        if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return;
+
+        jpeg_dec_io_t io{};
+        jpeg_dec_header_info_t hdr{};
+        io.inbuf = const_cast<uint8_t*>(n.imageData);
+        io.inbuf_len = (int)n.imageBytes;
+        int outLen = 0;
+        constexpr int kMaxDecodedBytes = 512 * 1024;
+        if (jpeg_dec_parse_header(dec, &io, &hdr) != JPEG_ERR_OK ||
+            hdr.width == 0 || hdr.height == 0 ||
+            hdr.width > 1024 || hdr.height > 1024 ||
+            jpeg_dec_get_outbuf_len(dec, &outLen) != JPEG_ERR_OK ||
+            outLen <= 0 || outLen > kMaxDecodedBytes) {
+            jpeg_dec_close(dec);
+            return;
+        }
+
+        auto* scratch = static_cast<uint8_t*>(
+            heap_caps_aligned_calloc(16, 1, (size_t)outLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!scratch) {
+            jpeg_dec_close(dec);
+            return;
+        }
+        io.outbuf = scratch;
+        const bool ok = jpeg_dec_process(dec, &io) == JPEG_ERR_OK && io.out_size == outLen;
+        jpeg_dec_close(dec);
+        if (ok) {
+            blitRgb565(c, scratch, hdr.width, hdr.height, n.imageTile, n.rect, false, clip);
+        }
+        heap_caps_free(scratch);
+    }
+#endif
+}
+
+struct WrappedLine {
+    size_t bytes = 0;
+    size_t next  = 0;
+};
+
+static WrappedLine wrapNextLine(const char* s, int maxWidth, TextFont font, uint8_t sizeOrPx) {
+    if (!s || !*s || maxWidth <= 0) return {0, 0};
+    if (font == TextFont::Smooth) {
+        const int px = normalizeSmoothSize(sizeOrPx);
+        const auto l = ui::proportional::line(s, maxWidth, px);
+        return {l.bytes, l.next};
+    }
+    const uint8_t sz = sizeOrPx == 0 ? 1 : sizeOrPx;
+    const auto l = ui::default_font::line(s, maxWidth, sz);
+    if (l.next == 0 && *s) {
+        uint16_t ch = 0;
+        const size_t step = ui::default_font::character(s, ch);
+        return {step, step};
+    }
+    return {l.bytes, l.next};
+}
+
+static void renderTextBlock(TFT_eSPI& c, const Node& n) {
+    if (n.rect.w <= 0) return;
+    const ClipBox baseClip = clipForSurface(c, n);
+    if (baseClip.empty()) return;
+
+    ClipBox clip = baseClip;
+    if (n.rect.x > clip.x0) clip.x0 = n.rect.x;
+    if ((int)n.rect.x + (int)n.rect.w < clip.x1) clip.x1 = (int)n.rect.x + (int)n.rect.w;
+    if (n.rect.h > 0) {
+        if (n.rect.y > clip.y0) clip.y0 = n.rect.y;
+        if ((int)n.rect.y + (int)n.rect.h < clip.y1) clip.y1 = (int)n.rect.y + (int)n.rect.h;
+    }
+    if (clip.empty()) return;
+
+    if (n.clearTextBg && n.rect.h > 0) {
+        c.fillRect(clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0, n.bgColor);
+    }
+
+    const char* p = (n.longText && n.longText[0]) ? n.longText : n.text;
+    if (!p || !*p) return;
+
+    const uint8_t sizeOrPx = (n.textFont == TextFont::Smooth)
+        ? normalizeSmoothSize(n.smoothPx)
+        : (n.textSize == 0 ? 1 : n.textSize);
+    const int pitch = n.linePitch > 0 ? (int)n.linePitch : (int)defaultLinePitch(n.textFont, sizeOrPx);
+    const int lineH = (n.textFont == TextFont::Smooth)
+        ? ui::proportional::height("Ag", sizeOrPx)
+        : ui::default_font::height(sizeOrPx);
+
+    int startY = n.rect.y;
+    if (n.align == TextAlign::MiddleCenter && n.rect.h > 0) {
+        const TextMetrics m = measureTextBlock(p, n.rect.w, n.textFont, sizeOrPx, (uint8_t)pitch);
+        if (m.height < n.rect.h) startY = n.rect.y + (n.rect.h - m.height) / 2;
+    }
+
+    int lineY = startY;
+    char lineBuf[128];
+    while (*p) {
+        const WrappedLine wl = wrapNextLine(p, n.rect.w, n.textFont, sizeOrPx);
+        if (wl.next == 0) break;
+        const size_t copyLen = wl.bytes < (sizeof(lineBuf) - 1) ? wl.bytes : (sizeof(lineBuf) - 1);
+        memcpy(lineBuf, p, copyLen);
+        lineBuf[copyLen] = '\0';
+
+        if (lineY >= clip.y1) break;
+        if (lineY + lineH > clip.y0 && copyLen > 0) {
+            if (n.textFont == TextFont::Smooth) {
+                const int w = ui::proportional::width(lineBuf, sizeOrPx);
+                int x = n.rect.x;
+                if (n.align == TextAlign::TopCenter || n.align == TextAlign::MiddleCenter) {
+                    x = n.rect.x + (n.rect.w - w) / 2;
+                }
+                const int baseline = lineY - ui::proportional::top("Ag", sizeOrPx);
+                drawSmoothLineClipped(c, lineBuf, x, baseline, sizeOrPx, n.fgColor, n.bgColor, clip);
+            } else if (lineY >= clip.y0 && lineY + lineH <= clip.y1) {
+                c.setTextFont(n.font);
+                c.setTextSize(sizeOrPx);
+                c.setTextColor(n.fgColor, n.bgColor);
+                const uint8_t datum = (n.align == TextAlign::TopCenter || n.align == TextAlign::MiddleCenter)
+                    ? TC_DATUM : TL_DATUM;
+                safe_area::drawLabel(c, lineBuf, {n.rect.x, (int16_t)lineY, n.rect.w, (int16_t)lineH}, datum, n.font);
+                c.setTextDatum(TL_DATUM);
+            }
+        }
+        p += wl.next;
+        lineY += pitch;
+    }
+}
+
 }  // namespace
 
 void Scene::clear() {
     count_ = 0;
+    polyPointCount_ = 0;
+    textArenaUsed_ = 0;
     overflowed_ = false;
+}
+
+Scene::~Scene() {
+    releaseStorage();
+}
+
+void Scene::releaseStorage() {
+#ifdef ESP32
+    if (nodes_)      { heap_caps_free(nodes_);      nodes_ = nullptr; }
+    if (polyPoints_) { heap_caps_free(polyPoints_); polyPoints_ = nullptr; }
+    if (textArena_)  { heap_caps_free(textArena_);  textArena_ = nullptr; }
+#else
+    if (nodes_)      { free(nodes_);      nodes_ = nullptr; }
+    if (polyPoints_) { free(polyPoints_); polyPoints_ = nullptr; }
+    if (textArena_)  { free(textArena_);  textArena_ = nullptr; }
+#endif
+    count_ = 0;
+    polyPointCount_ = 0;
+    textArenaUsed_ = 0;
+    overflowed_ = false;
+}
+
+Scene::Scene(const Scene& other) {
+    *this = other;
+}
+
+Scene& Scene::operator=(const Scene& other) {
+    if (this == &other) return *this;
+    clear();
+    overflowed_ = other.overflowed_;
+    if (other.count_ > 0 && other.nodes_) {
+        if (!ensureNodes()) { overflowed_ = true; return *this; }
+        memcpy(nodes_, other.nodes_, sizeof(Node) * other.count_);
+        count_ = other.count_;
+    }
+    if (other.polyPointCount_ > 0 && other.polyPoints_) {
+        if (ensurePolyPoints()) {
+            memcpy(polyPoints_, other.polyPoints_, sizeof(Point) * other.polyPointCount_);
+            polyPointCount_ = other.polyPointCount_;
+            for (uint8_t i = 0; i < count_; ++i) {
+                if (nodes_[i].polyPoints >= other.polyPoints_ &&
+                    nodes_[i].polyPoints < other.polyPoints_ + other.polyPointCount_) {
+                    nodes_[i].polyPoints = polyPoints_ + (nodes_[i].polyPoints - other.polyPoints_);
+                }
+            }
+        }
+    }
+    if (other.textArenaUsed_ > 0 && other.textArena_) {
+        if (ensureTextArena()) {
+            memcpy(textArena_, other.textArena_, other.textArenaUsed_);
+            textArenaUsed_ = other.textArenaUsed_;
+            for (uint8_t i = 0; i < count_; ++i) {
+                if (nodes_[i].longText >= other.textArena_ &&
+                    nodes_[i].longText < other.textArena_ + other.textArenaUsed_) {
+                    nodes_[i].longText = textArena_ + (nodes_[i].longText - other.textArena_);
+                }
+            }
+        }
+    }
+    return *this;
+}
+
+Scene::Scene(Scene&& other) noexcept
+    : nodes_(other.nodes_),
+      polyPoints_(other.polyPoints_),
+      textArena_(other.textArena_),
+      polyPointCount_(other.polyPointCount_),
+      textArenaUsed_(other.textArenaUsed_),
+      count_(other.count_),
+      overflowed_(other.overflowed_) {
+    other.nodes_ = nullptr;
+    other.polyPoints_ = nullptr;
+    other.textArena_ = nullptr;
+    other.polyPointCount_ = 0;
+    other.textArenaUsed_ = 0;
+    other.count_ = 0;
+    other.overflowed_ = false;
+}
+
+Scene& Scene::operator=(Scene&& other) noexcept {
+    if (this == &other) return *this;
+    releaseStorage();
+    nodes_ = other.nodes_;
+    polyPoints_ = other.polyPoints_;
+    textArena_ = other.textArena_;
+    polyPointCount_ = other.polyPointCount_;
+    textArenaUsed_ = other.textArenaUsed_;
+    count_ = other.count_;
+    overflowed_ = other.overflowed_;
+    other.nodes_ = nullptr;
+    other.polyPoints_ = nullptr;
+    other.textArena_ = nullptr;
+    other.polyPointCount_ = 0;
+    other.textArenaUsed_ = 0;
+    other.count_ = 0;
+    other.overflowed_ = false;
+    return *this;
+}
+
+bool Scene::ensureNodes() {
+    if (nodes_) return true;
+#ifdef ESP32
+    void* mem = heap_caps_malloc_prefer(sizeof(Node) * kMaxNodes, 2,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!mem) return false;
+    memset(mem, 0, sizeof(Node) * kMaxNodes);
+    nodes_ = static_cast<Node*>(mem);
+#else
+    nodes_ = static_cast<Node*>(calloc(kMaxNodes, sizeof(Node)));
+#endif
+    return nodes_ != nullptr;
+}
+
+bool Scene::ensurePolyPoints() {
+    if (polyPoints_) return true;
+#ifdef ESP32
+    void* mem = heap_caps_malloc_prefer(sizeof(Point) * kMaxPolylinePoints, 2,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!mem) return false;
+    polyPoints_ = static_cast<Point*>(mem);
+#else
+    polyPoints_ = static_cast<Point*>(malloc(sizeof(Point) * kMaxPolylinePoints));
+#endif
+    return polyPoints_ != nullptr;
+}
+
+bool Scene::ensureTextArena() {
+    if (textArena_) return true;
+#ifdef ESP32
+    void* mem = heap_caps_malloc_prefer(kMaxTextArenaBytes, 2,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!mem) return false;
+    textArena_ = static_cast<char*>(mem);
+#else
+    textArena_ = static_cast<char*>(malloc(kMaxTextArenaBytes));
+#endif
+    return textArena_ != nullptr;
 }
 
 Node* Scene::addNode(const char* id, NodeKind kind, Rect rect, uint8_t z) {
     if (count_ >= kMaxNodes) { overflowed_ = true; return nullptr; }
+    if (!ensureNodes()) { overflowed_ = true; return nullptr; }
     Node& node = nodes_[count_++];
     node = Node{};
     copyText(node.id, sizeof(node.id), id);
@@ -327,6 +901,16 @@ Node* Scene::addLabel(const char* id, Rect rect, const char* text,
     node->align = align;
     node->clearTextBg = true;
     copyText(node->text, sizeof(node->text), text);
+    return node;
+}
+
+Node* Scene::addSmoothLabel(const char* id, Rect rect, const char* text,
+                            uint16_t fgColor, uint16_t bgColor,
+                            uint8_t smoothPx, TextAlign align, uint8_t z) {
+    Node* node = addLabel(id, rect, text, fgColor, bgColor, 1, align, z);
+    if (!node) return nullptr;
+    node->textFont = TextFont::Smooth;
+    node->smoothPx = smoothPx ? smoothPx : 18;
     return node;
 }
 
@@ -407,27 +991,147 @@ Node* Scene::addBitmap(const char* id, Rect rect, const uint8_t* pixels,
     return node;
 }
 
+Node* Scene::addPolyline(const char* id, const Point* points, uint16_t pointCount,
+                         uint16_t color, uint8_t strokeWidth, uint8_t z) {
+    if (!points || pointCount < 2) return nullptr;
+    if (count_ >= kMaxNodes || pointCount > (uint16_t)(kMaxPolylinePoints - polyPointCount_)) {
+        overflowed_ = true;
+        return nullptr;
+    }
+    if (!ensureNodes() || !ensurePolyPoints()) {
+        overflowed_ = true;
+        return nullptr;
+    }
+    int16_t minX = points[0].x, maxX = points[0].x;
+    int16_t minY = points[0].y, maxY = points[0].y;
+    for (uint16_t i = 1; i < pointCount; ++i) {
+        if (points[i].x < minX) minX = points[i].x;
+        if (points[i].x > maxX) maxX = points[i].x;
+        if (points[i].y < minY) minY = points[i].y;
+        if (points[i].y > maxY) maxY = points[i].y;
+    }
+    const Rect bbox = {minX, minY, (int16_t)(maxX - minX + 1), (int16_t)(maxY - minY + 1)};
+    Node* node = addNode(id, NodeKind::Polyline, bbox, z);
+    if (!node) return nullptr;
+    Point* dst = polyPoints_ + polyPointCount_;
+    memcpy(dst, points, sizeof(Point) * pointCount);
+    polyPointCount_ = (uint16_t)(polyPointCount_ + pointCount);
+    node->polyPoints = dst;
+    node->polyCount = pointCount;
+    node->strokeColor = color;
+    node->strokeWidth = strokeWidth == 0 ? 1 : (strokeWidth > 8 ? 8 : strokeWidth);
+    return node;
+}
+
+Node* Scene::addImage(const char* id, Rect rect, const uint8_t* data, size_t byteLen,
+                      uint16_t sourceWidth, uint16_t sourceHeight,
+                      ImageFormat format, Rect sourceTile, uint8_t z) {
+    if (!data || byteLen == 0 || rect.w <= 0 || rect.h <= 0) return nullptr;
+    if (format == ImageFormat::Rgb565 || format == ImageFormat::Rgb565Be) {
+        if (sourceWidth == 0 || sourceHeight == 0 || sourceWidth > 512 || sourceHeight > 512) return nullptr;
+        const size_t need = (size_t)sourceWidth * (size_t)sourceHeight * 2u;
+        if (byteLen < need) return nullptr;
+        if (sourceTile.w > 0 && sourceTile.h > 0) {
+            if (sourceTile.x < 0 || sourceTile.y < 0 ||
+                (int)sourceTile.x + (int)sourceTile.w > (int)sourceWidth ||
+                (int)sourceTile.y + (int)sourceTile.h > (int)sourceHeight) {
+                return nullptr;
+            }
+        } else {
+            sourceTile = {0, 0, (int16_t)sourceWidth, (int16_t)sourceHeight};
+        }
+    } else if (format == ImageFormat::Jpeg) {
+        if (byteLen < 4 || byteLen > 256u * 1024u) return nullptr;
+        if (data[0] != 0xFF || data[1] != 0xD8) return nullptr;
+    } else {
+        return nullptr;
+    }
+
+    Node* node = addNode(id, NodeKind::Image, rect, z);
+    if (!node) return nullptr;
+    node->imageData = data;
+    node->imageBytes = (uint32_t)byteLen;
+    node->imageWidth = sourceWidth;
+    node->imageHeight = sourceHeight;
+    node->imageTile = sourceTile;
+    node->imageFormat = format;
+    return node;
+}
+
+Node* Scene::addTextBlock(const char* id, Rect rect, const char* text,
+                          uint16_t fgColor, uint16_t bgColor,
+                          TextFont font, uint8_t sizeOrPx,
+                          TextAlign align, uint8_t linePitch, uint8_t z) {
+    if (rect.w <= 0) return nullptr;
+    const char* src = text ? text : "";
+    const size_t len = strlen(src);
+    const bool needsArena = len >= sizeof(Node::text);
+    if (needsArena) {
+        if (count_ >= kMaxNodes || len + 1u > (size_t)(kMaxTextArenaBytes - textArenaUsed_)) {
+            overflowed_ = true;
+            return nullptr;
+        }
+        if (!ensureNodes() || !ensureTextArena()) {
+            overflowed_ = true;
+            return nullptr;
+        }
+    }
+    Node* node = addNode(id, NodeKind::TextBlock, rect, z);
+    if (!node) return nullptr;
+    node->fgColor = fgColor;
+    node->bgColor = bgColor;
+    node->textFont = font;
+    node->align = align;
+    node->clearTextBg = true;
+    node->linePitch = linePitch;
+    if (font == TextFont::Smooth) {
+        node->smoothPx = sizeOrPx ? sizeOrPx : 18;
+        node->textSize = 1;
+    } else {
+        node->textSize = sizeOrPx ? sizeOrPx : 1;
+    }
+    copyText(node->text, sizeof(node->text), src);
+    if (needsArena) {
+        char* dst = textArena_ + textArenaUsed_;
+        memcpy(dst, src, len + 1u);
+        textArenaUsed_ = (uint16_t)(textArenaUsed_ + len + 1u);
+        node->longText = dst;
+    }
+    return node;
+}
+
 void Scene::render(TFT_eSPI& surface) const { render(surface, 0, 0); }
 
 void Scene::render(TFT_eSPI& surface, int16_t dx, int16_t dy) const {
     focused_label::contentPainted(surface);
+    if (!nodes_ || count_ == 0) return;
     bool rendered[kMaxNodes] = {};
     for (uint8_t drawn = 0; drawn < count_; drawn++) {
         int best = -1;
-        Node bestNode = {};
+        uint8_t bestZ = 255;
+        Node node = {};
+        const bool hasOv = overridesAllocated();
         for (uint8_t i = 0; i < count_; i++) {
             if (rendered[i]) continue;
-            const Node node = nodeWithOverrides(nodes_[i]);
-            if (!node.visible) continue;
-            if (best < 0 || node.z < bestNode.z) {
-                best = i;
-                bestNode = node;
+            if (!hasOv) {
+                if (!nodes_[i].visible) continue;
+                if (best < 0 || nodes_[i].z < bestZ) {
+                    best = i;
+                    bestZ = nodes_[i].z;
+                }
+            } else {
+                const Node candidate = nodeWithOverrides(nodes_[i]);
+                if (!candidate.visible) continue;
+                if (best < 0 || candidate.z < bestZ) {
+                    best = i;
+                    bestZ = candidate.z;
+                    node = candidate;
+                }
             }
         }
         if (best < 0) return;
         rendered[best] = true;
-
-        Node node = bestNode;
+        if (!hasOv) node = nodes_[best];
         if (!node.visible) continue;
         // Shift into the target sub-region. rect holds (x,y,w,h) for most kinds;
         // for a Line, (w,h) is the second endpoint (x1,y1), so it moves too.
@@ -438,10 +1142,14 @@ void Scene::render(TFT_eSPI& surface, int16_t dx, int16_t dy) const {
                 node.rect.w += dx;
                 node.rect.h += dy;
             }
+            if (node.hasClip) {
+                node.clipRect.x += dx;
+                node.clipRect.y += dy;
+            }
         }
         // A painted rectangle covering the entire content is the scene's base,
         // including runtime editor overrides. Small panels cannot recolor chrome.
-        if (node.kind == NodeKind::Rect && node.filled && node.radius == 0 &&
+        if (node.kind == NodeKind::Rect && node.filled && node.radius == 0 && !node.hasClip &&
             node.rect.x <= 0 && node.rect.y <= kSystemStatusBarH &&
             node.rect.x + node.rect.w >= surface.width() &&
             node.rect.y + node.rect.h >= surface.height()) {
@@ -452,8 +1160,12 @@ void Scene::render(TFT_eSPI& surface, int16_t dx, int16_t dy) const {
         // direct-panel scene renders and Lua scenes rendered with dx/dy.
         const bool background = node.kind == NodeKind::Rect && node.strokeWidth == 0 &&
             node.rect.x <= 0 && node.rect.w >= surface.width();
-        if (safe_area::applies(surface) && !background && node.kind != NodeKind::Label &&
-            node.kind != NodeKind::QrCode) {
+        if (safe_area::applies(surface) && !background && !node.hasClip &&
+            node.kind != NodeKind::Label &&
+            node.kind != NodeKind::QrCode &&
+            node.kind != NodeKind::Polyline &&
+            node.kind != NodeKind::Image &&
+            node.kind != NodeKind::TextBlock) {
             safe_area::Box box{node.rect.x,node.rect.y,node.rect.w,node.rect.h};
             if (node.kind == NodeKind::Circle) {
                 box = {node.rect.x-node.rect.w,node.rect.y-node.rect.w,2*node.rect.w+1,2*node.rect.w+1};
@@ -485,12 +1197,15 @@ void Scene::render(TFT_eSPI& surface, int16_t dx, int16_t dy) const {
             case NodeKind::QrCode:      renderQrCode(surface, node); break;
             case NodeKind::TileGrid:    renderTileGrid(surface, node); break;
             case NodeKind::Bitmap:      renderBitmap(surface, node); break;
+            case NodeKind::Polyline:    renderPolyline(surface, node, dx, dy); break;
+            case NodeKind::Image:       renderImage(surface, node); break;
+            case NodeKind::TextBlock:   renderTextBlock(surface, node); break;
         }
     }
 }
 
 Node* Scene::find(const char* id) {
-    if (!id) return nullptr;
+    if (!id || !nodes_) return nullptr;
     for (uint8_t i = 0; i < count_; i++) {
         if (strcmp(nodes_[i].id, id) == 0) return &nodes_[i];
     }
@@ -498,11 +1213,93 @@ Node* Scene::find(const char* id) {
 }
 
 const Node* Scene::find(const char* id) const {
-    if (!id) return nullptr;
+    if (!id || !nodes_) return nullptr;
     for (uint8_t i = 0; i < count_; i++) {
         if (strcmp(nodes_[i].id, id) == 0) return &nodes_[i];
     }
     return nullptr;
+}
+
+bool isSupportedSmoothSize(int px) {
+    switch (px) {
+        case 12: case 14: case 16: case 18: case 20:
+        case 24: case 28: case 44: case 60:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint8_t normalizeSmoothSize(int px) {
+    if (px <= 0) return 18;
+    if (px <= 13) return 12;
+    if (px <= 15) return 14;
+    if (px <= 17) return 16;
+    if (px <= 19) return 18;
+    if (px <= 22) return 20;
+    if (px <= 26) return 24;
+    if (px <= 36) return 28;
+    if (px <= 52) return 44;
+    return 60;
+}
+
+uint8_t defaultLinePitch(TextFont font, uint8_t sizeOrPx) {
+    if (font == TextFont::Smooth) {
+        const int px = normalizeSmoothSize(sizeOrPx);
+        return (uint8_t)(px + layout::space(1));
+    }
+    const uint8_t sz = sizeOrPx == 0 ? 1 : sizeOrPx;
+    return (uint8_t)(ui::default_font::height(sz) + layout::space(1));
+}
+
+TextMetrics measureText(const char* text, TextFont font, uint8_t sizeOrPx) {
+    const uint8_t pitch = defaultLinePitch(font, sizeOrPx);
+    if (!text || !text[0]) return {0, 0, 0, pitch};
+    if (font == TextFont::Smooth) {
+        const int px = normalizeSmoothSize(sizeOrPx);
+        const int w = ui::proportional::width(text, px);
+        const int h = ui::proportional::height("Ag", px);
+        return {(int16_t)w, (int16_t)(h > 0 ? h : px), 1, pitch};
+    }
+    const uint8_t sz = sizeOrPx == 0 ? 1 : sizeOrPx;
+    return {(int16_t)ui::default_font::width(text, sz),
+            (int16_t)ui::default_font::height(sz), 1, pitch};
+}
+
+TextMetrics measureTextBlock(const char* text, int16_t maxWidth,
+                             TextFont font, uint8_t sizeOrPx,
+                             uint8_t linePitch, uint16_t maxLines) {
+    const uint8_t pitch = linePitch > 0 ? linePitch : defaultLinePitch(font, sizeOrPx);
+    if (!text || !text[0] || maxWidth <= 0) return {0, 0, 0, pitch};
+
+    const uint8_t sz = (font == TextFont::Smooth)
+        ? normalizeSmoothSize(sizeOrPx)
+        : (sizeOrPx == 0 ? 1 : sizeOrPx);
+    const int lineH = (font == TextFont::Smooth)
+        ? ui::proportional::height("Ag", sz)
+        : ui::default_font::height(sz);
+
+    const char* p = text;
+    int maxLineW = 0;
+    uint16_t lines = 0;
+    char lineBuf[128];
+    while (*p) {
+        if (maxLines > 0 && lines >= maxLines) break;
+        const WrappedLine wl = wrapNextLine(p, maxWidth, font, sz);
+        if (wl.next == 0) break;
+        const size_t copyLen = wl.bytes < (sizeof(lineBuf) - 1) ? wl.bytes : (sizeof(lineBuf) - 1);
+        memcpy(lineBuf, p, copyLen);
+        lineBuf[copyLen] = '\0';
+        const int w = (font == TextFont::Smooth)
+            ? ui::proportional::width(lineBuf, sz)
+            : ui::default_font::width(lineBuf, sz);
+        if (w > maxLineW) maxLineW = w;
+        ++lines;
+        p += wl.next;
+    }
+    if (lines == 0) return {0, 0, 0, pitch};
+    const int totalH = (int)(lines - 1u) * (int)pitch + (lineH > 0 ? lineH : (int)pitch);
+    return {(int16_t)maxLineW, (int16_t)totalH, lines, pitch};
 }
 
 uint8_t editableProperties(Node& node, EditableProperty* out, uint8_t maxProps) {
@@ -570,6 +1367,18 @@ uint8_t editableProperties(Node& node, EditableProperty* out, uint8_t maxProps) 
         case NodeKind::Bitmap:
             add("fgColor", EditableType::Color, &node.fgColor, 0, 0xFFFF);
             add("bgColor", EditableType::Color, &node.bgColor, 0, 0xFFFF);
+            break;
+        case NodeKind::Polyline:
+            add("strokeColor", EditableType::Color, &node.strokeColor, 0, 0xFFFF);
+            add("strokeWidth", EditableType::UInt, &node.strokeWidth, 1, 8);
+            break;
+        case NodeKind::Image:
+            break;
+        case NodeKind::TextBlock:
+            add("text", EditableType::Text, node.text, 0, (int32_t)sizeof(node.text) - 1);
+            add("fgColor", EditableType::Color, &node.fgColor, 0, 0xFFFF);
+            add("bgColor", EditableType::Color, &node.bgColor, 0, 0xFFFF);
+            add("textSize", EditableType::UInt, &node.textSize, 1, 6);
             break;
     }
     return n;
@@ -652,6 +1461,22 @@ void dumpCurrentScene(Print& out) {
                     }
                 }
                 out.println();
+                break;
+            case NodeKind::Polyline:
+                out.printf(" stroke=0x%04X sw=%u points=%u\n",
+                           node.strokeColor, node.strokeWidth, (unsigned)node.polyCount);
+                break;
+            case NodeKind::Image:
+                out.printf(" fmt=%u source=%u,%u bytes=%lu tile=%d,%d,%d,%d\n",
+                           (unsigned)node.imageFormat, node.imageWidth, node.imageHeight,
+                           (unsigned long)node.imageBytes,
+                           node.imageTile.x, node.imageTile.y, node.imageTile.w, node.imageTile.h);
+                break;
+            case NodeKind::TextBlock:
+                out.printf(" font=%s size=%u pitch=%u fg=0x%04X bg=0x%04X text=\"%s\"\n",
+                           node.textFont == TextFont::Smooth ? "smooth" : "default",
+                           node.textFont == TextFont::Smooth ? node.smoothPx : node.textSize,
+                           node.linePitch, node.fgColor, node.bgColor, node.text);
                 break;
         }
     }

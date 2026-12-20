@@ -28,7 +28,7 @@ void setRadioState(RadioState s,const char*) {state=s;}
 bool connected(){return online;}
 namespace hal { namespace ble {
 bool started(){return ::ble;}
-void deinit(){assert(s_wifiSuspended && state==RadioState::Suspended);::ble=false;++releases;}
+void suspend(){assert(s_wifiSuspended && state==RadioState::Suspended);::ble=false;++releases;}
 }}
 constexpr int WIFI_OFF=0,ESP_OK=0,ESP_ERR_WIFI_NOT_INIT=1;
 using esp_err_t=int;

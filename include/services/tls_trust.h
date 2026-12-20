@@ -1,7 +1,7 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
-
-class WiFiClientSecure;
+#include <WiFiClientSecure.h>
 
 namespace services { namespace tls {
 /** Public CA trust for backend HTTPS and Agent WSS: the pinned Mozilla store
@@ -13,6 +13,7 @@ namespace services { namespace tls {
  * Plain HTTP/WS remains an explicit development endpoint choice, never a TLS
  * failure fallback. OTA/assets retain their existing narrower trust anchors. */
 const uint8_t* rootBundle();
+size_t rootBundleSize();
 /** Verify `client` against rootBundle() and set an 8-second handshake deadline.
  * TCP/DNS/request budgets are separate. Call before connect, from the owning
  * task; never reconfigure a client concurrently with its I/O. */

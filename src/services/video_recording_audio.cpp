@@ -94,7 +94,7 @@ void VideoRecording::writeAudio() {
     if (ok) ok=hal::sd::writeStream(&file,header,sizeof(header));
     uint32_t movieBytes=0,entries=0,count=0,largest=0,lastLength=0;
     auto chunk=[&](const uint8_t* data,uint32_t bytes,bool audio) {
-        if (entries>=kMaxFrames*2 || movieBytes+core::avi::chunkBytes(bytes)>256u*1024*1024-400000u) return false;
+        if (entries>=kMaxFrames*2 || finishedBytes(core::avi::kAudioHeaderBytes,movieBytes+core::avi::chunkBytes(bytes),entries+1)>kMaxFileBytes) return false;
         uint8_t tag[8],pad=0;core::avi::chunk(tag,bytes,audio);
         const uint32_t writeStarted=millis();
         if (!hal::sd::writeStream(&file,tag,8) || (bytes && !hal::sd::writeStream(&file,data,bytes)) ||
@@ -106,6 +106,9 @@ void VideoRecording::writeAudio() {
         else if (bytes) {++writerStats_.jpegChunks;writerStats_.jpegBytes+=bytes;}
         core::avi::index(index_+entries*16,movieBytes+4,bytes,audio);
         ++entries;movieBytes+=core::avi::chunkBytes(bytes);return true;
+    };
+    const auto nearlyFull=[&]() {
+        return finishedBytes(core::avi::kAudioHeaderBytes,movieBytes,entries)>=kMaxFileBytes-kFinishReserveBytes;
     };
     auto audio=[&]() {
         // Drain a bounded snapshot before another JPEG. One PCM chunk per
@@ -156,7 +159,7 @@ void VideoRecording::writeAudio() {
                     // Playback expands timestamps explicitly; final holds below
                     // still provide consecutive end-of-stream samples.
                     ok=audio() && video(lastFrame_,lastLength,true);
-                    if (movieBytes>=240u*1024*1024) {stopping_=true;break;}
+                    if (nearlyFull()) {stopping_=true;break;}
                 }
                 if (ok && count==target) {
                     ok=video(jpeg,slot.length,false);
@@ -171,7 +174,7 @@ void VideoRecording::writeAudio() {
             tail_.store(tail+1);
         } else if (stopping_.load() && !captureRunning_.load() && !micRunning_.load() && audioHead_.load()==audioTail_.load()) break;
         else vTaskDelay(pdMS_TO_TICKS(1));
-        if (movieBytes>=240u*1024*1024 || count>=kTimelineFps*300) stopping_=true;
+        if (nearlyFull() || count>=kTimelineFps*300) stopping_=true;
     }
     stopping_=true;state_=State::Finishing;
     while (micRunning_.load()) vTaskDelay(pdMS_TO_TICKS(1));

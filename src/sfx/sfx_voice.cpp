@@ -63,14 +63,8 @@ bool ensurePlaybackCodec() {
         s_playbackConfigured = false;
         s_seenCodecGen = codecGen;
     }
-    if (!hal::audio::codecReady()) {
-        hal::audio::hardwareReset();
-        if (!hal::audio::initCodec(0x18)) return false;
-        s_playbackConfigured = false;
-        s_seenCodecGen = hal::audio::codecConfigGeneration();
-    }
-    if (!s_playbackConfigured) {
-        if (!hal::audio::configureForPlayback()) return false;
+    if (!hal::audio::codecReady() || !s_playbackConfigured) {
+        if (!hal::audio::ensurePlaybackReady()) return false;
         s_playbackConfigured = true;
         s_seenCodecGen = hal::audio::codecConfigGeneration();
     }
@@ -80,7 +74,9 @@ bool ensurePlaybackCodec() {
 bool beginPlaybackSession() {
     if (hal::audio::micReady()) return false;
     if (hal::audio::txReady()) {
-        if (s_sessionActive && s_ownedTxGen == hal::audio::txGeneration()) return true;
+        if (s_sessionActive && s_ownedTxGen == hal::audio::txGeneration()) {
+            return ensurePlaybackCodec();
+        }
         return false;
     }
     if (!ensurePlaybackCodec()) return false;
@@ -106,7 +102,8 @@ void endPlaybackSessionIfIdle(uint32_t now) {
     if ((int32_t)(now - s_doneAtMs) >= 0) {
         hal::audio::txEnd();
         s_sessionActive = false;
-        s_playbackConfigured = false;
+        // Keep s_playbackConfigured cached across idle TX teardown; codec reset,
+        // mic capture, or wake already invalidates via codecConfigGeneration()/codecReady().
     }
 }
 
@@ -120,9 +117,15 @@ void resetPlaybackSessionState() {
 
 static bool playPcm(const PcmClip& clip, void (*progress)()) {
     if (!clip.samples || !clip.frames) return false;
-    const int gain = scaledVolumeBasisPoints();
-    if (!gain) return true;
+    if (!scaledVolumeBasisPoints()) return true;
     if (!beginPlaybackSession()) return false;
+    // Re-read gain after beginPlaybackSession() in case codec init/wake resolved
+    // or updated the effective output route (e.g., Auto -> SpeakerOnly).
+    const int gain = scaledVolumeBasisPoints();
+    if (gain <= 0) {
+        notePlaybackActivity(millis() + kTeardownMarginMs);
+        return true;
+    }
 
     bool complete = true;
     for (size_t pos = 0; pos < clip.frames;) {
@@ -206,8 +209,10 @@ bool SfxVoice::pump() {
         const float t     = (float)(pos + i) / (float)totalFrames;
         const float freq  = freqAt(def, t);
         const float env   = envelopeAt(def, t) * def.volume * deviceGain;
-        const float sample = oscillator(def.wave, phase) * env;
-        const int16_t s16  = (int16_t)(sample * 32767.0f);
+        float sample      = oscillator(def.wave, phase) * env;
+        if (sample > 1.0f) sample = 1.0f;
+        else if (sample < -1.0f) sample = -1.0f;
+        const int16_t s16 = (int16_t)(sample * 32767.0f);
         buf[i * 2]         = s16;
         buf[i * 2 + 1]     = s16;
         phase += freq / (float)kSampleRate;

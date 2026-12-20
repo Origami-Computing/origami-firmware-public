@@ -15,6 +15,10 @@ class SystemStatusBar {
   // Compose a complete strip off-panel, then transfer it once. NavHandler is
   // the caller; direct-display apps never paint or erase system glyphs.
   void paintDirect();
+  /** Blend the bar over the pixels already in the framebuffer strip, for a view
+   *  that fades the bar in with its content. The view repaints that strip every
+   *  frame while opacity is below 255; `tft` is the 280 px framebuffer. */
+  void paintFaded(TFT_eSPI& tft, uint8_t opacity);
   /** Redraw only the clock/wifi/battery glyphs (opaque) on top of whatever is
    *  already there — used to composite the bar above the recording edge glow so
    *  the ring can colour the top edge while the content stays readable. Uses the
@@ -37,14 +41,19 @@ class SystemStatusBar {
   // or network change). count 0 clears it; it also expires after 120 s.
   static void setSyncFixture(uint16_t count, uint32_t sent, uint32_t total, bool blocked);
   // Display-only rule fixture: feeds these inputs (instead of the live account,
-  // Wi-Fi and queue) through the same appearance rule as live work. Expires in
-  // 120 s; on=false clears it.
+  // route and queue) through the same appearance rule as live work. Without
+  // Wi-Fi, phone=true is a linked relay route; videos are the pending videos
+  // (held without Wi-Fi, or with charger=true). Expires in 120 s; on=false clears it.
   static void setSyncRuleFixture(bool on, bool linked, bool wifi, int pending, int active,
-                                 int stalled, int failed, uint8_t progress);
+                                 int stalled, int failed, uint8_t progress,
+                                 int videos = 0, bool phone = false, bool charger = false);
   uint16_t displayedSyncCount() const { return shown_sync_count_; }
   // 0 hidden, 1 upload, 2 download, 3 blocked (red capsule, closed cloud),
-  // 4 no account (grey cloud, struck-through person badge).
+  // 4 no account (grey cloud, struck-through person badge), 5/6 videos held for
+  // Wi-Fi/charger (grey cloud with camcorder/bolt, grey capsule).
   uint8_t displayedSyncDirection() const { return shown_sync_direction_; }
+  // Moving items shown beside held videos (grey camcorder after the capsule).
+  bool displayedSyncHeldMark() const { return shown_sync_held_mark_; }
   // Copy the next painted 280 x kSystemStatusBarH strip (RGB565) for bench proof.
   static void requestCapture();
   static const uint16_t* capturedStrip();  // nullptr until a requested capture lands
@@ -66,7 +75,9 @@ class SystemStatusBar {
   uint8_t last_bat_percent_ = 0xFF;
   bool last_bat_estimated_ = false;
   bool last_ext_power_ = false;
-  bool last_ble_conn_ = false;
+  uint8_t last_phone_ = 0;      // services::phone_link::Presence
+  bool last_hotspot_ = false;
+  bool last_sync_held_mark_ = false;
   uint16_t last_sync_count_ = 0;
   uint8_t last_sync_frame_ = 0;
   uint8_t last_sync_direction_ = 0;
@@ -83,12 +94,14 @@ class SystemStatusBar {
   bool     shown_charging_ = false;
   int8_t   shown_wifi_tier_ = 0;
   bool     shown_wifi_conn_ = false;
-  bool     shown_ble_conn_  = false;
+  uint8_t  shown_phone_     = 0;
+  bool     shown_hotspot_   = false;
   bool     shown_red_alert_ = false;
   uint16_t shown_sync_count_ = 0;
   uint8_t  shown_sync_frame_ = 0;
   uint8_t  shown_sync_direction_ = 0;
   uint8_t  shown_sync_progress_ = 0xFF;
+  bool     shown_sync_held_mark_ = false;
   char     shown_clock_[8]{};
 };
 

@@ -19,8 +19,8 @@ code = r'''
 namespace scene { enum class ScreenTransition{Automatic,Forward,Back,Silent}; struct Screen {void(*onEnter)();};
 void switchTo(App* a,const Screen* s,ScreenTransition=ScreenTransition::Automatic){a->currentScreen=s;if(s->onEnter)s->onEnter();}}
 struct NavHandler {static NavHandler& instance(){static NavHandler n;return n;}void runtimePolicyChanged(){}};
-int opens,loads,starts,stops,closes,dirty;
-bool failOpen,failLoad,s_running;
+int opens,loads,starts,stops,closes,dirty,loadingCancels,appCloses,scriptReleases,cueStops;
+bool failOpen,failLoad,s_running,loadingActive;
 struct Damage {void release(){}} s_frameDamage;
 constexpr size_t kMemCeilingBytes=128*1024;
 struct Vm {
@@ -33,8 +33,11 @@ struct Vm {
 } s_vm;
 struct Log {void printf(const char*,const char*){}} Serial;
 namespace hal {namespace display {void markAllDirty(){++dirty;}}}
+namespace services {namespace vibration {void stopWidgetCue(){++cueStops;}}}
 void loadWidgetScript(){++loads;s_vm.fault=failLoad;}
-struct Reservation {bool held=false;void release(){held=false;}} s_loadingNetwork;
+void releaseLoadedScript(){++scriptReleases;}
+void cancelLoading(){++loadingCancels;loadingActive=false;}
+void closeAppWork(){++appCloses;cancelLoading();}
 extern App app;extern const scene::Screen kScreenLua,kScreenPicker,kScreenLoading;
 '''
 for name in ['startWidget','stopWidget','exitWorkflow','showWidgetScreen','resumeWorkflow','runnerEnter']:
@@ -43,8 +46,7 @@ code += r'''
 const scene::Screen kScreenLua={runnerEnter},kScreenPicker={nullptr},kScreenLoading={nullptr};
 const scene::Screen* const kScreens[]={&kScreenPicker,&kScreenLua,&kScreenLoading};
 '''
-a=s.index('App app = SCENE_APP_CATALOG_LIFECYCLE_HOOKS(')
-start=s.index('static core::health::RuntimePolicy runtimePolicy()'); code += s[start:s.index('\nApp app =',start)]+'\n'
+a=s.index('App app = {')
 code+=s[a:s.index(';',a)+1]+'\n'
 code+=r'''
 int main(){
@@ -54,17 +56,24 @@ showWidgetScreen(&kScreenLua);assert(s_running&&s_vm.opened&&opens==1&&starts==1
 runnerEnter();assert(opens==1&&starts==1);
 // Overlay resume preserves the established reload in the same VM.
 app.onResume();runnerEnter();assert(opens==1&&loads==2&&starts==2&&stops==0);
-s_loadingNetwork.held=true;showWidgetScreen(&kScreenLoading);assert(s_loadingNetwork.held);assert(!app.runtimePolicy().allowBackgroundUploads && !app.runtimePolicy().allowAutomaticUpdate);assert(!s_running&&!s_vm.opened&&stops==1);
-showWidgetScreen(&kScreenLua);assert(!s_loadingNetwork.held);assert(opens==2&&starts==3);
-showWidgetScreen(&kScreenPicker);assert(app.runtimePolicy().allowBackgroundUploads && app.runtimePolicy().allowAutomaticUpdate);assert(!s_running&&!s_vm.opened&&stops==2);
+// Entering Loading preserves active loading work while stopping any running VM.
+loadingActive=true;showWidgetScreen(&kScreenLoading);assert(loadingActive&&!s_running&&!s_vm.opened&&stops==1);
+// Default runtime policy (no custom override) allows background uploads/updates.
+assert(app.runtimePolicy==nullptr);
+// Entering Lua from Loading preserves pending load ownership until script starts.
+showWidgetScreen(&kScreenLua);assert(loadingActive&&opens==2&&starts==3);
+// Returning to picker cancels loading, stops VM and releases loaded script.
+showWidgetScreen(&kScreenPicker);assert(!loadingActive&&!s_running&&!s_vm.opened&&stops==2&&scriptReleases>0);
 // Uncover resets navigation to picker: no orphan VM remains.
 showWidgetScreen(&kScreenLua);app.currentScreen=&kScreenPicker;app.onResume();
 assert(!s_running&&!s_vm.opened&&stops==3);
-showWidgetScreen(&kScreenLua);app.onExit();int stopped=stops;app.onExit();assert(stops==stopped&&!s_running);
+showWidgetScreen(&kScreenLua);app.onExit();int stopped=stops;app.onExit();assert(stops==stopped&&!s_running&&appCloses==2);
 // Loading ownership survives a system overlay, but not uncover or terminal pop.
-showWidgetScreen(&kScreenLoading);s_loadingNetwork.held=true;app.onResume();assert(s_loadingNetwork.held);
-app.currentScreen=&kScreenPicker;app.onResume();assert(!s_loadingNetwork.held);
-showWidgetScreen(&kScreenLoading);s_loadingNetwork.held=true;app.onExit();assert(!s_loadingNetwork.held);
+showWidgetScreen(&kScreenLoading);loadingActive=true;app.onResume();assert(loadingActive);
+app.currentScreen=&kScreenPicker;app.onResume();assert(!loadingActive);
+showWidgetScreen(&kScreenLoading);loadingActive=true;app.onExit();assert(!loadingActive);
+// Cover hook stops widget vibration cue.
+assert(app.onCover!=nullptr);app.onCover();assert(cueStops==1);
 // Open and script failures remain visible until explicit back/retry.
 failOpen=true;showWidgetScreen(&kScreenLua);assert(s_running&&!s_vm.opened&&s_vm.fault);
 int attempts=opens;runnerEnter();assert(opens==attempts);

@@ -1,4 +1,5 @@
 #include "core/secrets.h"
+#include "ui/reaction_keys.h"
 #include "services/agent_speech.h"
 #include "services/onboarding_progress.h"
 #include "services/agent_voice.h"
@@ -56,6 +57,79 @@ namespace agent {
 static inline AgentState& S() { return flow::state(); }
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
+// The agent UI design review's sample content (docs/agent-ui/agent-ui-source-of-truth.html).
+static const char* const kFixturePages[]={
+  "Tomorrow starts with a 9:30 standup with the design team, then lunch with Maya at noon at the usual place.",
+  "At 3:15 you have the dentist on Market Street. Leave by 2:45 to beat traffic and find parking.",
+  "The evening is free. It should be clear and cool, around 58 degrees, so a light jacket is a good idea."};
+static int32_t s_fixtureMs=-1;
+static bool s_fixtureRecording=false;   // a hands-free fixture holds the recording stage, mic closed
+// The cycles of the sweep, lids and ring all divide this, so a frozen fixture at
+// `ms` shows each of them `ms` into its cycle.
+static constexpr uint32_t kFixtureClockBase=319200;
+static bool repaintFixture(){
+  AgentState& s=S();
+  if(s_fixtureMs<0){render::holdClockForDevelopment(false);s.transcriptPainted=UINT32_MAX;render::paintConversation(s,millis(),true);return true;}
+  // Two forced paints: the first starts the state's clock, the second is the frame.
+  s.viewInit=false;
+  render::holdClockForDevelopment(true,kFixtureClockBase);render::paintConversation(s,kFixtureClockBase,true);
+  render::holdClockForDevelopment(true,kFixtureClockBase+(uint32_t)s_fixtureMs);render::paintConversation(s,0,true);
+  return true;
+}
+static bool showFixture(const char* spec){
+  AgentState& s=S();
+  char name[24]={};int ms=-1;
+  if(sscanf(spec,"%23s %d",name,&ms)<1)return false;
+  struct Fixture{const char* name;Stage stage;bool handsFree,eyesUp;const char* heard;int pages;bool single;AgentState::ConversationView view;};
+  using V=AgentState::ConversationView;
+  static const Fixture kFixtures[]={
+    {"think",Stage::Thinking,false,false,"What's on tomorrow?",0,false,V::Thinking},
+    {"think-empty",Stage::Thinking,false,false,"",0,false,V::Thinking},
+    {"think-long",Stage::Thinking,false,false,"can you move the dentist to Friday and tell Maya I'll be late",0,false,V::Thinking},
+    {"think-small",Stage::Thinking,false,true,"What's on tomorrow?",0,false,V::Thinking},
+    {"reply",Stage::Reply,false,false,"",3,false,V::Reply},
+    {"reply-single",Stage::Reply,false,false,"",1,true,V::Reply},
+    {"reply-many",Stage::Reply,false,false,"",9,false,V::Reply},
+    {"answer",Stage::Reply,false,false,"",-1,false,V::Reply},
+    {"hf-listen",Stage::Recording,true,false,"",0,false,V::Listening},
+    {"hf-hear",Stage::Recording,true,false,"Remind me at six",0,false,V::User},
+    {"hf-think",Stage::Recording,true,false,"What's on tomorrow?",0,false,V::Thinking},
+    {"hf-reply",Stage::Recording,true,true,"",3,false,V::Reply},
+    {"hf-reply-hear",Stage::Recording,true,true,"Remind me at six",3,false,V::User},
+    {"hf-answer",Stage::Recording,true,false,"",-1,false,V::Reply},
+  };
+  const Fixture* f=nullptr;
+  for(const auto& c:kFixtures)if(!strcmp(c.name,name))f=&c;
+  if(!f||(s.stage==Stage::Recording&&!s_fixtureRecording)||flow::isSessionActive())return false;
+  render::holdClockForDevelopment(false);
+  if(s_fixtureRecording){s.stage=Stage::Reply;s.continuous=false;s_fixtureRecording=false;}
+  flow::returnToHome();
+  if(!s.conv.ensure())return false;
+  s.conv.clear();
+  for(int i=0;i<f->pages;++i){
+    if(f->single){s.conv.pushMessage("It's 72 degrees and sunny in San Francisco right now, with a light breeze off the bay.");break;}
+    s.conv.pushMessage(kFixturePages[i%3]);
+  }
+  if(f->pages<0)s.conv.pushMessage("It's 72 and sunny.");
+  s_fixtureMs=ms;
+  // Thinking is the real screen (it times out as usual); hands-free states sit on
+  // the reply screen with the recording stage, so the live dot animates without a mic.
+  // Screen entry resets paging and the reveal, so the content state is set after it.
+  flow::goTo(f->stage==Stage::Thinking?Stage::Thinking:Stage::Reply);
+  motion::cancel();
+  s.msgIndex=0;s.scrollLines=s.previousScrollLines=0;s.followReply=false;s.listeningReplyFollowTail=false;
+  s.twRevealLen=SIZE_MAX;   // fully revealed
+  // The transcript is a PSRAM buffer allocated on first use, as the live flow does.
+  if(s.transcript==AgentState::kNoTranscript)
+    if(void* storage=core::memory::allocPsram("agent.transcript",AgentState::kTranscriptBytes))s.transcript=static_cast<char*>(storage);
+  if(s.transcript!=AgentState::kNoTranscript)snprintf(s.transcript,AgentState::kTranscriptBytes,"%s",f->heard);
+  s.transcriptFinal=true;++s.transcriptRevision;++s.replyRevision;
+  s.conversationView=f->view;
+  if(f->stage==Stage::Recording){s.stage=Stage::Recording;s.continuous=true;s_fixtureRecording=true;}
+  s.eyesUp=f->eyesUp;s.viewInit=false;
+  return repaintFixture();
+}
+
 bool developmentUi(const char* command) {
     AgentState& s=S();
     if(strncmp(command,"shake ",6)==0){
@@ -63,8 +137,21 @@ bool developmentUi(const char* command) {
         return end!=command+6 && !*end && duration>0 && testEyesShake(duration);
     }
     if(strcmp(command,"cancel")==0){
+        render::holdClockForDevelopment(false);
+        if(s_fixtureRecording){s.stage=Stage::Reply;s.continuous=false;s_fixtureRecording=false;}
         flow::cancelDelegation();flow::returnToHome();NavHandler::instance().popToRoot();return true;
     }
+    // Agent UI review fixtures, without microphone or network:
+    //   fixture <state> [ms]   show a state; with ms, frozen that far into its animation
+    //   fixture-page <n>       show page n of the current fixture reply
+    if(!strncmp(command,"fixture ",8)) return showFixture(command+8);
+    if(!strncmp(command,"fixture-page ",13)) {
+        const int page=atoi(command+13);
+        if(page<0||page>=s.conv.segmentCount())return false;
+        s.msgIndex=page;s.scrollLines=s.previousScrollLines=0;s.followReply=false;s.twRevealLen=SIZE_MAX;
+        return repaintFixture();
+    }
+
     if(strncmp(command,"motion ",7)==0){
         char* end=nullptr;long age=strtol(command+7,&end,10);
         return end!=command+7 && !*end && motion::seek(age);
@@ -81,13 +168,18 @@ bool developmentUi(const char* command) {
         Serial.printf("[agent-style] id=%d name=%s ready=%d render_us=%lu\n",
             ui::listening_style::selected(),ui::listening_style::kStyles[ui::listening_style::selected()].name,
             ui::listening_style::ready(),(unsigned long)ui::listening_style::lastRenderUs());
-        Serial.printf("[agent-ui] stage=%d segment=%d scroll=%d lines=%d lineHeight=%d typing=%d open=%d emotion=%s revision=%lu\n",
+        Serial.printf("[agent-ui] stage=%d segment=%d scroll=%d lines=%d lineHeight=%d typing=%d open=%d emotion=%s revision=%lu onboardingTalk=%u\n",
           (int)s.stage,s.msgIndex,s.scrollLines,s.agentMaxLines,s.agentLineH,
-          render::typewriterInProgress(s)?1:0,s.miniEyesOpen?1:0,s.miniEmotionName,(unsigned long)s.miniEmotionRevision);
-        Serial.printf("[agent-view] state=%u working=%u\n",(unsigned)s.conversationView,s.agentWorking?1:0);
+          render::typewriterInProgress(s)?1:0,s.miniEyesOpen?1:0,s.miniEmotionName,(unsigned long)s.miniEmotionRevision,
+          s.onboardingTalk?1u:0u);
+        Serial.printf("[agent-view] state=%u working=%u bottom_paints=%lu\n",(unsigned)s.conversationView,s.agentWorking?1:0,(unsigned long)render::bottomRowPaintsForDevelopment());
         // Development serial only: what Kami heard and answered, for local tuning.
         Serial.printf("[agent-text] heard=\"%.200s\" final=%u reply=\"%.240s\" reveal=%u\n",
           s.transcript,s.transcriptFinal?1:0,s.conv.displayText()?s.conv.displayText():"",(unsigned)s.twRevealLen);
+        Serial.printf("[agent-ui] reaction=%u painted=%u\n",s.reaction,s.reactionPainted);
+        Serial.printf("[agent-ui] transcript received=%lu painted=%lu final=%u up=%lu\n",
+          (unsigned long)s.transcriptRevision,(unsigned long)s.transcriptPainted,
+          s.transcriptFinal?1u:0u,(unsigned long)millis());
         Serial.printf("[agent-ui] text received=%lu painted=%lu chars=%u\n",
           (unsigned long)s.replyRevision,(unsigned long)s.replyPainted,(unsigned)(s.conv.displayText() ? strlen(s.conv.displayText()) : 0));
         const auto replies=services::agent_transport::replyQueueStats();
@@ -124,6 +216,14 @@ bool developmentUi(const char* command) {
         if(strcmp(v,"auto")&&strcmp(v,"offline")&&strcmp(v,"online"))return false;
         s.wifiOverride=!strcmp(v,"auto")?-1:!strcmp(v,"online")?1:0;return true;
     }
+    if(!strncmp(command,"onboarding-talk ",16)){
+        const char* v=command+16;
+        if(strcmp(v,"on") && strcmp(v,"off"))return false;
+        s.onboardingTalk=!strcmp(v,"on");
+        if(s.stage==Stage::Reply)render::paintReplyShell(s);
+        else if(s.stage==Stage::Error)render::paintError(s);
+        return true;
+    }
     if(s.stage==Stage::Recording || s.stage==Stage::Thinking || flow::isSessionActive())return false;
     if(!strncmp(command,"notice ",7)){
         const char* v=command+7;
@@ -139,7 +239,11 @@ bool developmentUi(const char* command) {
         const char* step=command+8;
         if(strcmp(step,"listen") && strcmp(step,"followup") && strcmp(step,"think") && strcmp(step,"reply"))return false;
         if(s.stage!=Stage::Reply){
-            flow::returnToHome();if(!s.conv.ensure())return false;s.conv.clear();
+            const bool keepOnboardingTalk=s.onboardingTalk;
+            flow::returnToHome();
+            s.onboardingTalk=keepOnboardingTalk;
+            if(!s.conv.ensure()){s.onboardingTalk=false;return false;}
+            s.conv.clear();
             s.conv.pushMessage("A quiet moment. What would you like to explore next?");
             flow::goTo(Stage::Reply);
         }
@@ -157,6 +261,7 @@ bool developmentUi(const char* command) {
         render::paintMiniEyes(s);return true;
     }
     const bool reply=strcmp(command,"reply")==0;
+    const bool replyShort=strcmp(command,"reply-short")==0;
     const bool thinking=strcmp(command,"thinking")==0;
     const bool direct=strcmp(command,"direct")==0;
     if(direct && s.stage==Stage::Reply) {
@@ -166,13 +271,26 @@ bool developmentUi(const char* command) {
         s.miniEyesOpen=!s.miniEyesOpen;s.miniBlinkMs=millis()+10000;
         render::paintMiniEyes(s);return true;
     }
-    if(!reply && !thinking)return false;
+    // Development-only visual QA with no microphone or network traffic.
+    const bool paired=!strncmp(command,"reaction-text ",14);
+    const unsigned icon=paired ? ui::reactions::lookup(command+14) :
+        !strncmp(command,"reaction ",9) ? ui::reactions::lookup(command+9) : 0;
+    if(!reply && !replyShort && !thinking && !icon)return false;
+    const bool keepOnboardingTalk=s.onboardingTalk;
     flow::returnToHome();
-    if(!s.conv.ensure())return false;
+    s.onboardingTalk=keepOnboardingTalk;
+    if(!s.conv.ensure()){s.onboardingTalk=false;return false;}
     s.conv.clear();
+    s.reaction=icon;
+    s.reactionPainted=0;
+    s.reactionSince=0;
+    s.returnHomeAfterReply=icon && !paired;
+    s.returnHomeAtMs=0;
     if(reply) {
         s.conv.pushMessage("Start with one small step. Pick something you can finish today, and give yourself time to notice how it feels. Keep going gently.");
         s.conv.pushMessage("You have a lot on your mind. What feels most important today?");
+    } else if(replyShort || paired) {
+        s.conv.pushMessage("Nice to meet you!");
     }
     flow::goTo(Stage::Reply);
     if(thinking) {
@@ -197,6 +315,7 @@ void prepareHome() {
     s.chordHoldDeadlineMs = 0;
     s.prevStageForIdle   = Stage::Eyes;
     s.sendJustFinished   = false;
+    s.onboardingTalk     = false;
     s.animFrame          = 0;
     s.pcmN = 0;
     if (!flow::waitingForDelegation()) services::agent_voice::resetForEntry();
@@ -238,6 +357,7 @@ static void resumeWorkflow() {
 
 void exitApp() {
     S().handsFree=S().handsFreeReady=false;
+    S().onboardingTalk=false;
     S().viewInit=false; S().eyesUp=false; S().agentStartAtMs=0; S().pendingCue=0;
     services::agent_speech::stop();
     stopEyesFeedback();
@@ -303,6 +423,8 @@ void prepareScreenInput(hal::input::InputEvent ev) {
 bool isAtHomescreen()    { return S().stage == Stage::Eyes; }
 bool isOnReplyScreen()   { return S().stage == Stage::Reply; }
 bool isShowingError()    { return S().stage == Stage::Error; }
+void setOnboardingTalkMode(bool enabled) { S().onboardingTalk = enabled; }
+bool isOnboardingTalkMode() { return S().onboardingTalk; }
 bool isRecording()       { return S().stage == Stage::Recording; }
 void drawRecordingOverlay() {
     if (isRecording()) render::paintRecordingBorder(S(), millis());
@@ -414,6 +536,7 @@ static const ::scene::Screen* const kScreens[] = {
 static AppPresentation presentationPolicy() {
     AppPresentation p{};
     if (motion::ownsStatusBackground()) p.statusBar=AppPresentation::StatusBar::GlyphOverlay;
+    p.statusBarOpacity=motion::statusBarOpacity();
     // Time, Wi-Fi and battery show only on Home; the conversation uses the
     // whole panel. Errors keep the bar (the notice painter sits below it).
     const Stage stage=S().stage;

@@ -7,23 +7,26 @@ code='''#include <atomic>
 #include <cstdint>
 #include <cassert>
 #include <cstdio>
-bool connected=false; int calls=0;
-std::atomic<bool> s_sntp_started{false};bool s_tz_configured=false;
+#include <cstring>
+#include <sys/time.h>
+bool connected=false; int calls=0, cbRegistrations=0, stepChecks=0;
+std::atomic<bool> s_sntp_started{false};
+static constexpr const char* kTimezone = "PST8PDT,M3.2.0,M11.1.0";
+static char s_tz[64] = "PST8PDT,M3.2.0,M11.1.0";
 namespace hal { namespace wifi { bool connected(){return ::connected;} } }
-static void reportSyncSteps(){}
-struct timeval;static void onSntpSync(struct timeval*){}
-static const char* kTimezone="PST8PDT";
-static bool callbackSet=false;
-void sntp_set_time_sync_notification_cb(void(*cb)(struct timeval*)){callbackSet=cb==onSntpSync;}
-void configTzTime(const char*,const char*,const char*){++calls;}
+static void reportSyncSteps(){++stepChecks;}
+static void onSntpSync(struct timeval*){}
+using SntpCb = void (*)(struct timeval*);
+SntpCb registeredCb = nullptr;
+void sntp_set_time_sync_notification_cb(SntpCb cb){++cbRegistrations; registeredCb = cb;}
+void configTzTime(const char* tz,const char*,const char*){assert(strcmp(tz,kTimezone)==0); ++calls;}
 '''+s[a:b]+'''
 int main(){
- service(0);service(100);assert(calls==0&&!s_sntp_started);
- // The timezone is applied at init(); service() only starts SNTP and its sync callback.
- connected=true;service(200);assert(calls==1&&callbackSet);
+ service(0);service(100);assert(calls==0&&cbRegistrations==0&&!s_sntp_started&&stepChecks==2);
+ connected=true;service(200);assert(calls==1&&cbRegistrations==1&&registeredCb==onSntpSync&&s_sntp_started);
  for(unsigned n=201;n<30000;++n)service(n);
- assert(calls==1);connected=false;service(30000);connected=true;service(30001);assert(calls==1);
- puts("PASS SNTP starts on first connected tick and never restarts on reconnect");
+ assert(calls==1&&cbRegistrations==1);connected=false;service(30000);connected=true;service(30001);assert(calls==1&&cbRegistrations==1);
+ puts("PASS SNTP starts on first connected tick, registers sync callback and never restarts on reconnect");
 }
 '''
 with tempfile.TemporaryDirectory() as d:

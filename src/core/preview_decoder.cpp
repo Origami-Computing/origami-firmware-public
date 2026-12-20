@@ -1,19 +1,16 @@
 #include "core/preview_decoder.h"
 #include "core/mjpeg_avi.h"
 #include <Arduino.h>
-#include <JPEGDEC.h>
 #include <esp_jpeg_dec.h>
 #include <esp_heap_caps.h>
 #include <algorithm>
 #include <limits.h>
-#include <new>
 #include <string.h>
 
 namespace core { namespace images {
 namespace {
-// Both embedded codecs misdecode non-unit chroma sampling (for example
-// FFmpeg's Y=2x2, Cb/Cr=1x2 4:2:2). Validate the supported baseline layout
-// before entering the binary decoder. This is not an entropy-stream validator.
+// Validate the supported baseline layout before entering the binary decoder.
+// This is not an entropy-stream validator.
 bool supportedVideoJpeg(const uint8_t* data, size_t length) {
     if (length<2 || data[0]!=0xff || data[1]!=0xd8) return false;
     bool frame=false;
@@ -48,96 +45,20 @@ bool supportedVideoJpeg(const uint8_t* data, size_t length) {
     }
     return false;
 }
-struct Decode {
-    uint16_t* pixels;
-    PreviewDecoder::ShouldAbort shouldAbort;
-    void* user;
-    bool interrupted;
-    bool fit;
-    int sourceHeight;
-    int outputHeight;
-    int top;
-    uint16_t sourceX[280];
-    uint16_t sourceY[240];
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-    uint32_t writeUs, blocks;
-#endif
-};
-int writeBlock(JPEGDRAW* block) {
-    Decode& decode = *static_cast<Decode*>(block->pUser);
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-    const uint32_t started=micros();
-    struct BlockTiming {
-        Decode& decode; uint32_t started;
-        ~BlockTiming() {decode.writeUs+=uint32_t(micros()-started);++decode.blocks;}
-    } timing{decode,started};
-#endif
-    if (decode.shouldAbort && decode.shouldAbort(decode.user)) {
-        decode.interrupted = true;
-        return 0;
-    }
-    const int x = block->x, y = block->y;
-    const int w = block->iWidthUsed, h = block->iHeight;
-    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 320 || y + h > decode.sourceHeight) return 0;
-    if (decode.fit) {
-        // Full 4:3 image fitted to 280x210, letterboxed in the 280x240 viewport.
-        const int fitX0=(x*280+319)/320, fitX1=std::min(280,((x+w)*280+319)/320);
-        const int fitY0=(y*decode.outputHeight+decode.sourceHeight-1)/decode.sourceHeight;
-        const int fitY1=std::min(decode.outputHeight,((y+h)*decode.outputHeight+decode.sourceHeight-1)/decode.sourceHeight);
-        for (int dx=fitX0; dx<fitX1; ++dx) {
-            const int sx=decode.sourceX[dx]-x;
-            uint16_t* dst=decode.pixels+(279-dx)*240+decode.top;
-            for (int dy=fitY0;dy<fitY1;++dy) {
-                const int sy=decode.sourceY[dy]-y;
-                dst[dy]=block->pPixels[sy*block->iWidth+sx];
-            }
-        }
-        return 1;
-    }
-    const int x0 = std::max(0, x - 20);
-    const int x1 = std::min(280, x + w - 20);
-    // Preserve the fused center crop + portrait transpose. Destination columns
-    // are contiguous in PSRAM; source MCU rows retain the decoder's full stride.
-    for (int dx = x0; dx < x1; ++dx) {
-        uint16_t* dst = decode.pixels + (279 - dx) * 240;
-        const int sx = decode.sourceX[dx] - x;
-        for (int dy = y; dy < y + h; ++dy)
-            dst[dy] = block->pPixels[(decode.sourceY[dy] - y) * block->iWidth + sx];
-    }
-    return 1;
-}
 }
 PreviewDecoder::~PreviewDecoder() { close(); }
 void PreviewDecoder::close() {
     if (videoDecoder_) jpeg_dec_close(videoDecoder_);
-    videoDecoder_=nullptr;cameraCrop_=false;reducedVideo_=false;
+    videoDecoder_=nullptr;cameraCrop_=false;
     heap_caps_free(videoPixels_);videoPixels_=nullptr;videoPixelBytes_=0;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     profileCount_=profileTotalUs_=profileWriteUs_=profileBlocks_=profileBytes_=0;
 #endif
-    if (!decoder_) return;
-    decoder_->~JPEGDEC();
-    heap_caps_free(decoder_);
-    decoder_ = nullptr;
 }
 bool PreviewDecoder::prepare() {
-    close();
-    void* workspace = heap_caps_malloc(sizeof(JPEGDEC), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    const bool internal = workspace != nullptr;
-    if (!workspace) workspace = heap_caps_malloc(sizeof(JPEGDEC), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!workspace) return false;
-    decoder_ = new (workspace) JPEGDEC;
-    Serial.printf("[camera-vga] decoder workspace=%s bytes=%u\n", internal ? "internal" : "PSRAM",unsigned(sizeof(JPEGDEC)));
-    return true;
+    return prepareNative(false);
 }
 bool PreviewDecoder::prepareNative(bool cameraCrop) {
-#if defined(ORIGAMI_REDUCED_VIDEO_DECODE_TRIAL)
-    // Compare the pinned JPEGDEC's reduced-IDCT path using the same output
-    // surface/painter. The recording JPEG bytes are never changed.
-    const bool prepared=prepare();
-    reducedVideo_=prepared;
-    return prepared;
-#endif
     close();
     if (!cameraCrop) {
         videoPixels_=static_cast<uint16_t*>(heap_caps_aligned_calloc(16,1,640u*16u*2u,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
@@ -205,9 +126,6 @@ PreviewDecoder::Result PreviewDecoder::decodeVideo(const uint8_t* data,size_t le
         memset(column,0,top*sizeof(uint16_t));
         memset(column+top+outputHeight,0,(240-top-outputHeight)*sizeof(uint16_t));
     }
-    // Compute the fitted coordinates once per frame/row, rather than repeating
-    // division and stride multiplication for each destination pixel. Bounded
-    // UI-stack scratch; the output geometry and native byte order are unchanged.
     uint16_t sourceX[280],rowOffsets[240];
     for (int x=0;x<280;++x) sourceX[x]=fit ? x*header.width/280 : (x+coverLeft)*header.height/240;
     int sourceRow=0;
@@ -246,48 +164,6 @@ PreviewDecoder::Result PreviewDecoder::decodeVideo(const uint8_t* data,size_t le
 }
 PreviewDecoder::Result PreviewDecoder::decode(const uint8_t* data, size_t length,
         uint16_t* destination, ShouldAbort shouldAbort, void* user, bool fit) {
-    if (videoDecoder_) return decodeVideo(data,length,destination,shouldAbort,user,fit);
-    if (!decoder_ || !destination || !data || length > INT32_MAX) return Result::Invalid;
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-    const uint32_t started=micros();
-#endif
-    if (reducedVideo_ && !supportedVideoJpeg(data,length)) return Result::Invalid;
-    // The reduced-decode trial keeps its fitted HD mapping; cover is native-only.
-    if (reducedVideo_) fit = true;
-    Decode context{destination, shouldAbort, user, false, fit, 240, 210, 15, {}, {}};
-    JPEGDEC& jpeg = *decoder_;
-    if (!jpeg.openRAM(const_cast<uint8_t*>(data), (int)length, writeBlock)) return Result::Invalid;
-    const bool vga = jpeg.getWidth() == 640 && jpeg.getHeight() == 480;
-    const bool hd = jpeg.getWidth() == 1280 && jpeg.getHeight() == 720;
-    if ((!vga && !hd && !(jpeg.getWidth() == 320 && jpeg.getHeight() == 240)) || (hd && !fit)) {
-        jpeg.close();
-        return Result::Invalid;
-    }
-    if (hd) { context.sourceHeight=180;context.outputHeight=157;context.top=41; }
-    for (int x = 0; x < 280; ++x) context.sourceX[x] = fit ? x*320/280 : x+20;
-    for (int y = 0; y < 240; ++y) context.sourceY[y] = fit ? y*context.sourceHeight/context.outputHeight : y;
-    if (fit) memset(destination,0,kPixels*sizeof(uint16_t));
-    jpeg.setUserPointer(&context);
-    jpeg.setPixelType(RGB565_BIG_ENDIAN);
-    const bool decoded = jpeg.decode(0, 0, hd ? JPEG_SCALE_QUARTER : vga ? JPEG_SCALE_HALF : 0) != 0;
-    jpeg.close();
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-    // Per-instance, owning-task counters. Batches keep serial output bounded.
-    // Counts reset on close and include successful fitted video decodes.
-    if (fit && decoded && !context.interrupted) {
-        auto& count=profileCount_;auto& totalUs=profileTotalUs_;auto& writeUs=profileWriteUs_;
-        auto& blocks=profileBlocks_;auto& bytes=profileBytes_;
-        ++count;totalUs+=uint32_t(micros()-started);writeUs+=context.writeUs;
-        blocks+=context.blocks;bytes+=length;
-        if (count==16) {
-            Serial.printf("[video-decode] frames=%lu total_us=%lu pixel_us=%lu blocks=%lu jpeg_bytes=%lu\n",
-                (unsigned long)count,(unsigned long)totalUs,(unsigned long)writeUs,
-                (unsigned long)blocks,(unsigned long)bytes);
-            count=totalUs=writeUs=blocks=bytes=0;
-        }
-    }
-#endif
-    if (context.interrupted) return Result::Interrupted;
-    return decoded ? Result::Decoded : Result::Invalid;
+    return decodeVideo(data,length,destination,shouldAbort,user,fit);
 }
 } }

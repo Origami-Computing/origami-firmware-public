@@ -41,6 +41,20 @@ std::atomic<bool> holdLookup{false},lookupEntered{false};
 int lookups=0;
 int16_t* pcm(){++lookups;lookupEntered=true;while(holdLookup.load())std::this_thread::yield();return buffer;}
 uint32_t capacity(){++lookups;return buffer?8:0;}
+
+// Relay / durable-turn fakes (agent_transport relay port): Wi-Fi socket only.
+#include <cstdio>
+static char s_turnId[37]={};
+static bool s_turnDurable=false,s_resumePending=false,s_serverTurnResume=false,s_socketRelay=false;
+static uint32_t s_lastTurnEventId=0; static uint16_t s_relayAudioSeq=0;
+struct RelayEncoderFake{}; static RelayEncoderFake s_relayEncoder;
+static void newTurnId(char out[37]){ snprintf(out,37,"test-turn"); }
+static bool relayPreferred(){ return false; }
+#define sockSendTXT(t) s_socket.sendTXT(t)
+#define sockSendBIN(p,n) s_socket.sendBIN(p,n,true)
+#define sockDisconnect() s_socket.disconnect()
+#define sockLoop() s_socket.loop()
+template<class D> bool turnMatches(const D& doc,uint32_t epoch){ return doc["turnId"].template is<uint32_t>() && doc["turnId"].template as<uint32_t>()==epoch; }
 '''
     for sig in ['bool streamMicSamples(const int16_t* samples, uint32_t count, void*)',
                 'uint32_t peekAudioFrame(uint32_t epoch, int16_t* out, uint32_t maxSamples)',

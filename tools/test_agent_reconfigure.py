@@ -14,7 +14,7 @@ def block(marker):
  a=source.index(marker);b=source.index('{',a)+1;n=1
  while n:n+=(source[b]=='{')-(source[b]=='}');b+=1
  return source[a:b]
-gate=block('        if (!services::agent_coordination::isSessionActive() &&')
+gate=block('    if (!services::agent_coordination::isSessionActive() &&\n')
 request=block('void reconfigure()')
 declaration=re.search(r'^static .*s_reconfigureRequest[^\n]+',source,re.M)[0]
 if args.negative_control:
@@ -36,13 +36,26 @@ void reconfigure();
 bool active=false,injectRequest=false,s_socketConfigured=true;
 unsigned cleanups=0,phases=0;
 uint32_t revision=0,s_apiKeyRevision=0;
-namespace services {namespace agent_coordination {
+namespace services {namespace net_actor { void wake(){} } namespace agent_coordination {
  enum class WorkerPhase {NetworkCleanup};
  bool isSessionActive(){return active;}
  void setWorkerPhase(WorkerPhase){++phases;}
 }}
 using coordination=services::agent_coordination::WorkerPhase;
 struct Socket {void disconnect(){++cleanups;if(injectRequest){injectRequest=false;reconfigure();}}}s_socket;
+
+// Relay / durable-turn fakes (agent_transport relay port): Wi-Fi socket only.
+static char s_turnId[37]={};
+static bool s_turnDurable=false,s_resumePending=false,s_serverTurnResume=false,s_socketRelay=false;
+static uint32_t s_lastTurnEventId=0; static uint16_t s_relayAudioSeq=0;
+struct RelayEncoderFake{}; static RelayEncoderFake s_relayEncoder;
+static void newTurnId(char out[37]){ snprintf(out,37,"test-turn"); }
+static bool relayPreferred(){ return false; }
+#define sockSendTXT(t) s_socket.sendTXT(t)
+#define sockSendBIN(p,n) s_socket.sendBIN(p,n,true)
+#define sockDisconnect() s_socket.disconnect()
+#define sockLoop() s_socket.loop()
+template<class D> bool turnMatches(const D& doc,uint32_t epoch){ return doc["turnId"].template is<uint32_t>() && doc["turnId"].template as<uint32_t>()==epoch; }
 '''+declaration+'\n'+request+'\nvoid workerStep(){const uint32_t apiKeyRevision=revision;\n'+gate+'}\n'
 code+=r'''
 int main(){

@@ -8,6 +8,8 @@
 #include <string.h>
 #include <atomic>
 #include <esp_heap_caps.h>
+#include <esp_mac.h>
+#include <esp_coexist.h>
 
 #include "core/menu_config.h"
 #include "core/secrets.h"
@@ -62,6 +64,9 @@ static volatile bool s_preferBle    = false;
 // Tracks whether the BLE-mode WiFi teardown has been applied (edge-trigger so we
 // only disconnect/restart the radio on the actual transition, not every tick).
 static bool          s_bleModeApplied = false;
+// D3 inputs (any task); s_preferBle follows them on the wifi_mgr reconcile.
+static std::atomic<bool>    s_phoneCarries{false};
+static std::atomic<uint8_t> s_wifiNeeds{0};
 // True while WiFi is DELIBERATELY suspended by another subsystem (camera/photos
 // call stop()/powerDown() to free PSRAM for capture). In that window the BLE/WiFi
 // reconcile must stand down entirely — bringing BLE up here would grab the very
@@ -99,6 +104,16 @@ static std::atomic<bool> s_credentialsChangedPending{false};
 static std::atomic<bool> s_reconnectPending{false};
 // Phone setup session (services::phone_link): BLE stays alongside Wi-Fi.
 static std::atomic<bool> s_phoneSession{false};
+#ifndef KAMI_COEX_BLE_WITH_WIFI
+#define KAMI_COEX_BLE_WITH_WIFI 1
+#endif
+#ifndef KAMI_COEX_KEEP_BLE
+#define KAMI_COEX_KEEP_BLE 1
+#endif
+static std::atomic<bool> s_bleWithWifi{KAMI_COEX_BLE_WITH_WIFI != 0};
+static std::atomic<bool> s_keepBleForWork{KAMI_COEX_KEEP_BLE != 0};
+// BLE kept beside connected Wi-Fi: a phone session, or the coexistence switch.
+static bool bleBesideWifi() { return s_phoneSession.load() || s_bleWithWifi.load(); }
 static uint32_t s_phoneBleRetryMs = 0;
 static bool s_phoneHeapLogged = false;
 
@@ -109,6 +124,10 @@ static QrCommand s_qrCommand = QrCommand::None;
 static core::wifi_qr::Credentials s_qrPendingCredentials{};
 static uint32_t s_qrRequestedMs = 0;
 static uint8_t s_qrDisconnectReason = 0;
+static uint32_t s_qrDisconnectSeq = 0;
+static uint32_t s_qrJoinDisconnectSeq = 0;
+static uint8_t s_qrNoApRetries = 0;
+static uint32_t s_qrRetryAfterMs = 0;
 // Radio-only (phone) QR joins keep BLE up: there is no camera to make room for.
 static bool s_qrPendingRetainBle = false;
 static bool s_qrRetainBle = false;
@@ -230,10 +249,11 @@ void setScreenOffPowerSave(bool on) {
 
 void applyModemSleepPolicy() {
   if (!s_initialized) return;
-  // ESP-IDF + coexistence: BLE stack active ⇒ modem sleep must stay enabled or Wi-Fi tasks abort in
-  // `wifi_set_ps_process` / `pm_set_sleep_type` ("Should enable WiFi modem sleep when both WiFi and BT").
-  // Without BLE (or before NimBLE starts), keep modem sleep off — softer DMA/I²S timing historically.
-  if (hal::ble::started() || s_screenOffPowerSave) {
+  // ESP-IDF + coexistence: whenever the BT controller is enabled (including
+  // while BLE advertising is suspended under Step 4.2's permanent controller
+  // hold), Wi-Fi modem sleep must stay enabled or Wi-Fi tasks abort in
+  // `wifi_set_ps_process` / `pm_set_sleep_type`.
+  if (hal::ble::controllerActive() || hal::ble::started() || s_screenOffPowerSave) {
     WiFi.setSleep(true);
   } else {
     WiFi.setSleep(false);
@@ -243,12 +263,29 @@ void applyModemSleepPolicy() {
 void setPhoneSession(bool active) {
   const bool previous = s_phoneSession.exchange(active);
   if (previous != active) {
-    hal::ble::setReserveWhileStopped(active);
     s_phoneHeapLogged = false;
     Serial.printf("[wifi] phone session %s\n", active ? "on (BLE kept with Wi-Fi)" : "off");
   }
 }
 bool phoneSession() { return s_phoneSession.load(); }
+void setBleWithWifi(bool enabled) {
+  s_bleWithWifi.store(enabled);
+  Serial.printf("[coex] ble_with_wifi=%u\n", enabled ? 1u : 0u);
+}
+bool bleWithWifi() { return s_bleWithWifi.load(); }
+void setKeepBleForWork(bool enabled) {
+  s_keepBleForWork.store(enabled);
+  Serial.printf("[coex] keep_ble_for_work=%u\n", enabled ? 1u : 0u);
+}
+bool keepBleForWork() { return s_keepBleForWork.load(); }
+void logCoexHeap(const char* where) {
+  Serial.printf("[coex-heap] %s internal_free=%u internal_largest=%u dma_largest=%u ble=%u wifi=%u\n",
+                where ? where : "-",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                hal::ble::started() ? 1u : 0u, WiFi.isConnected() ? 1u : 0u);
+}
 
 // Internal DRAM is the coexistence risk (esp-aes/TLS, see reconcileBleWithWifi).
 // mbedTLS buffers are redirected to PSRAM at boot, but hardware AES/DMA and
@@ -262,7 +299,7 @@ static void logInternalHeap(const char* where) {
 
 // BLE kept while a Wi-Fi join/STA ownership transition happens.
 static bool bleRetained() {
-  return s_phoneSession.load() || (s_qrActive && s_qrRetainBle);
+  return bleBesideWifi() || (s_qrActive && s_qrRetainBle);
 }
 
 static bool s_phoneDriverOwned = false;   // idle STA driver held for phone setup
@@ -273,16 +310,22 @@ static uint32_t s_phoneDriverMs = 0;      // last time phone setup needed it
 static std::atomic<bool> s_phoneBlePaused{false};
 
 void pausePhoneBle(bool paused) {
+  if (s_keepBleForWork.load()) {
+    // Coexistence: the work proceeds beside BLE; its own memory gates decide.
+    s_phoneBlePaused.store(false);
+    logCoexHeap(paused ? "phone work start (BLE kept)" : "phone work end (BLE kept)");
+    return;
+  }
   if (s_phoneBlePaused.exchange(paused) == paused) return;
   if (paused) {
     logInternalHeap("before pause");
-    hal::ble::setReserveWhileStopped(false);   // the paused work (TLS) needs that block
-    hal::ble::deinit();
-    Serial.println("[wifi] phone link paused for Wi-Fi work");
-    logInternalHeap("ble stopped");
+    // Non-destructive suspend: stops BLE advertising/link to reduce radio
+    // contention during Wi-Fi transfers while retaining the BT controller block.
+    hal::ble::suspend();
+    Serial.println("[wifi] phone link suspended for Wi-Fi work");
+    logInternalHeap("ble suspended");
   } else {
     logInternalHeap("before resume");
-    hal::ble::setReserveWhileStopped(s_phoneSession.load());
     s_phoneBleRetryMs = 0;
     Serial.println("[wifi] phone link resuming");
   }
@@ -326,6 +369,7 @@ static void servicePhoneScan() {
       logInternalHeap("before idle driver");
       if (WiFi.mode(WIFI_STA)) {
         s_mode = WIFI_MODE_STA; s_phoneDriverOwned = true; s_phoneDriverMs = millis();
+        applyModemSleepPolicy();
         Serial.println("[wifi] idle Wi-Fi driver up for a phone scan");
       }
     }
@@ -342,7 +386,12 @@ static void servicePhoneScan() {
     config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
     config.scan_time.active.min = 60;
     config.scan_time.active.max = 120;
-    const esp_err_t err = esp_wifi_scan_start(&config, false);
+    esp_err_t err = esp_wifi_scan_start(&config, false);
+    if (err == ESP_ERR_WIFI_STATE && !connected()) {
+      WiFi.disconnect(false);
+      vTaskDelay(pdMS_TO_TICKS(40));
+      err = esp_wifi_scan_start(&config, false);
+    }
     Serial.printf("[wifi] phone scan start=%s internal free=%u largest=%u\n", esp_err_to_name(err),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -352,6 +401,12 @@ static void servicePhoneScan() {
     return;
   }
   if (state != PhoneScan::Running) return;
+  if (s_wifiSuspended || s_qrActive || !(WiFi.getMode() & WIFI_MODE_STA)) {
+    esp_wifi_scan_stop();
+    WiFi.scanDelete();
+    s_phoneScan.store(PhoneScan::Idle);
+    return;
+  }
   s_phoneDriverMs = millis();
   const int16_t found = WiFi.scanComplete();
   if (found < 0) {
@@ -395,7 +450,7 @@ static void ensurePhoneBle(const char* where) {
   if (hal::ble::init(BLE_DEVICE_NAME)) {
     // stop()/powerDown() may have suspended the radio for the camera while
     // this init was waiting on the BLE lifecycle lock: camera ownership wins.
-    if (s_wifiSuspended) { hal::ble::deinit(); return; }
+    if (s_wifiSuspended) { hal::ble::suspend(); return; }
     s_phoneBleRetryMs = 0;
     applyModemSleepPolicy();
     logInternalHeap(where);
@@ -404,6 +459,21 @@ static void ensurePhoneBle(const char* where) {
 
 bool init() {
   if (s_initialized) return true;
+  Serial.printf("[coex] sw_coexist=%d version=%s nimble_core=%d bt_ctrl_core=%d wifi_core=%d lwip_affinity=0x%x "
+                "ble_with_wifi=%u keep_ble_for_work=%u\n",
+#ifdef CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+                1,
+#else
+                0,
+#endif
+                esp_coex_version_get(), CONFIG_BT_NIMBLE_PINNED_TO_CORE, CONFIG_BT_CTRL_PINNED_TO_CORE,
+#ifdef CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0
+                0,
+#else
+                1,
+#endif
+                (unsigned)CONFIG_LWIP_TCPIP_TASK_AFFINITY, s_bleWithWifi.load() ? 1u : 0u,
+                s_keepBleForWork.load() ? 1u : 0u);
 
   // Must run before WiFi.mode()/esp_wifi_init(). On the pinned S3 SDK, static
   // mode reserves eight RX and eight TX buffers even while idle. Arduino's
@@ -413,8 +483,11 @@ bool init() {
   WiFi.useStaticBuffers(false);
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
     portENTER_CRITICAL(&s_qrMux);
-    if (s_qrStatus.phase == QrPhase::Connecting && s_qrCommand == QrCommand::None)
+    if (s_qrStatus.phase == QrPhase::Connecting && s_qrCommand == QrCommand::None &&
+        info.wifi_sta_disconnected.reason != WIFI_REASON_ASSOC_LEAVE) {
       s_qrDisconnectReason = info.wifi_sta_disconnected.reason;
+      ++s_qrDisconnectSeq;
+    }
     portEXIT_CRITICAL(&s_qrMux);
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
@@ -446,8 +519,7 @@ bool setMode(wifi_mode_t mode) {
   if (mode != WIFI_OFF) {
     setRadioState(RadioState::RestoringWifi, "WiFi mode change");
     if (hal::ble::started() && !bleRetained()) {
-      hal::ble::deinit();
-      vTaskDelay(pdMS_TO_TICKS(80));
+      hal::ble::suspend();
     }
   }
 
@@ -625,9 +697,29 @@ void reconcileBleWithWifi() {
   // radio is safe to reconfigure. BLE must stay down throughout camera ownership
   // and WiFi startup, even while WiFi.status() reports disconnected.
   const RadioState state = s_radioState;
+  // D3: park the STA while the phone carries Kami and nothing needs Wi-Fi.
+  // Not during a deliberate suspension (hotspot, camera, BLE recovery) or a
+  // mode change: those own the radio and restore it themselves.
+  // Outside those windows the park is off, so a restore can finish (the join
+  // loop skips everything while parked, which left a camera restore stuck in
+  // RestoringWifi); it re-applies once the STA is owned again.
+  const bool settled = !s_wifiSuspended && state != RadioState::StartingWifi &&
+                       state != RadioState::RestoringWifi && state != RadioState::Suspended;
+  s_preferBle = settled && s_phoneCarries.load() && s_wifiNeeds.load() == 0 && s_credCount > 0 && !s_qrActive;
+  // Leaving the park comes first: the phone-session branch below returns
+  // early and would otherwise keep Wi-Fi down while a phone stays linked.
+  if (!s_preferBle && s_bleModeApplied && !s_wifiSuspended &&
+      state != RadioState::StartingWifi && state != RadioState::RestoringWifi && state != RadioState::Suspended) {
+    s_bleModeApplied = false;
+    setMode(WIFI_MODE_STA);
+    s_staJoinBackedOff = false;
+    connectNow();
+    Serial.printf("[wifi] Wi-Fi back on (%s): rejoining\n", s_phoneCarries.load() ? "needed" : "phone gone");
+    return;
+  }
   // Phone session: once the manager has settled STA mode (not camera/QR
   // suspension or a mode change in progress), BLE runs alongside Wi-Fi.
-  if (s_phoneSession.load() && !s_preferBle && !s_wifiSuspended &&
+  if (bleBesideWifi() && !s_preferBle && !s_wifiSuspended &&
       (state == RadioState::WifiOwned || state == RadioState::OfflineBle ||
        (state == RadioState::RestoringWifi && (WiFi.getMode() & WIFI_MODE_STA)))) {
     ensurePhoneBle("reconcile");
@@ -643,14 +735,14 @@ void reconcileBleWithWifi() {
     return;
   }
 
-  // User chose BLE (Settings → Radio): take WiFi down, keep BLE up. The radio
-  // teardown is edge-triggered so we don't thrash it every tick.
+  // Phone carries Kami (D3) and nothing needs Wi-Fi: take WiFi down, keep BLE
+  // up. The radio teardown is edge-triggered so we don't thrash it every tick.
   if (s_preferBle) {
     if (!s_bleModeApplied) {
       WiFi.setAutoReconnect(false);
       WiFi.disconnect(true);   // drop STA + power off radio → frees coexistence RAM
       s_bleModeApplied = true;
-      Serial.println("[wifi] radio=BLE: WiFi down");
+      Serial.println("[wifi] phone carries Kami: Wi-Fi off");
     }
     if (!hal::ble::started() && hal::ble::init(BLE_DEVICE_NAME)) {
       applyModemSleepPolicy();
@@ -666,7 +758,8 @@ void reconcileBleWithWifi() {
     setMode(WIFI_MODE_STA);
     s_staJoinBackedOff = false;
     connectNow();
-    Serial.println("[wifi] radio=WiFi: rejoining");
+    Serial.printf("[wifi] Wi-Fi back on (%s): rejoining\n",
+                  s_phoneCarries.load() ? "needed" : "phone gone");
   }
 
   if (state == RadioState::OfflineBle) {
@@ -687,13 +780,13 @@ void reconcileBleWithWifi() {
     return;
   }
 
-  // Normal WiFi-priority rule: BLE is down whenever WiFi owns the radio,
-  // including transient association failures.
+  // Normal WiFi-priority rule: BLE advertising is suspended whenever WiFi owns
+  // the radio and no phone session is open (controller block stays retained).
   const bool wifiUp = connected();
   if (wifiUp && hal::ble::started()) {
-    hal::ble::deinit();
+    hal::ble::suspend();
     applyModemSleepPolicy();
-    Serial.println("[wifi] BLE down (WiFi up — reclaim internal RAM for TLS)");
+    Serial.println("[wifi] BLE advertising suspended (WiFi up; controller retained)");
   }
 }
 
@@ -722,10 +815,25 @@ void tickJoinBackoff() {
     s_staJoinBackedOff = false;
     return;
   }
+  const bool justLost = s_wasStaConnected;
   s_wasStaConnected = false;
   if (s_credCount == 0) return;
   const wifi_mode_t m = WiFi.getMode();
   if (m == WIFI_OFF || !(m & WIFI_MODE_STA)) return;
+  // A network we were on just dropped: give it (slot 0, promoted on join) a
+  // full join window first. The watch timer still dated from the last join,
+  // so the round-robin below used to skip it at once and walk the other saved
+  // networks, leaving Kami offline for 60 s+ after a brief drop.
+  if (justLost && !s_wifiSuspended && !s_staJoinBackedOff) {
+    const int idx = pickStartIdx();
+    s_currentTryIdx  = idx;
+    s_triedThisCycle = 1;
+    s_triedCredMask  = (1u << idx);
+    s_staJoinWatchMs = now;
+    Serial.printf("[wifi] STA lost: rejoin slot %d ssid='%s' first\n", idx, s_credSSIDs[idx]);
+    WiFi.begin(s_credSSIDs[idx], s_credPasses[idx]);
+    return;
+  }
   // Do NOT bail out just because AP is also up (APSTA). That used to skip this
   // entire function whenever the soft-AP bit was set — so after `/connect` put
   // the radio in APSTA, join retries / post-backoff probes never ran and STA
@@ -793,8 +901,40 @@ void setPreferBle(bool on) {
 
 bool preferBle() { return s_preferBle; }
 
+void setPhoneCarries(bool carries) {
+  if (s_phoneCarries.exchange(carries) != carries)
+    Serial.printf("[wifi] phone %s\n", carries ? "carries Kami (Wi-Fi may park)" : "no longer carries Kami");
+}
+void setWifiNeeded(WifiNeed reason, bool needed) {
+  const uint8_t bit = uint8_t(reason);
+  const uint8_t before = needed ? s_wifiNeeds.fetch_or(bit) : s_wifiNeeds.fetch_and(uint8_t(~bit));
+  if (bool(before & bit) != needed)
+    Serial.printf("[wifi] need %s=%u\n", reason == WifiNeed::VideoUpload ? "video" : reason == WifiNeed::Ota ? "ota" : "setup",
+                  needed ? 1u : 0u);
+}
+bool parkedForPhone() { return s_preferBle && s_bleModeApplied; }
+
 bool connected() {
   return WiFi.status() == WL_CONNECTED;
+}
+
+int8_t rssi() {
+  return WiFi.RSSI();
+}
+
+int statusCode() {
+  return (int)WiFi.status();
+}
+
+bool currentSsid(char* out, size_t outCap) {
+  if (!out || outCap == 0) return false;
+  out[0] = '\0';
+  if (!connected()) return false;
+  String s = WiFi.SSID();
+  if (s.length() == 0) return false;
+  strncpy(out, s.c_str(), outCap - 1);
+  out[outCap - 1] = '\0';
+  return true;
 }
 
 bool connecting() {
@@ -835,6 +975,33 @@ bool startAP() {
     Serial.println("[wifi] AP FAILED");
   }
   return ok;
+}
+
+bool startHotspot(const char* ssid, const char* pass, bool allowWpa3) {
+  if (!s_initialized || !s_wifiSuspended || !ssid || !pass) return false;
+  if (!WiFi.mode(WIFI_MODE_AP)) return false;
+  if (!WiFi.softAP(ssid, pass, 6, 0, 1)) {
+    WiFi.mode(WIFI_OFF);
+    return false;
+  }
+  wifi_config_t config = {};
+  bool wpa3 = false;
+  if (allowWpa3 && esp_wifi_get_config(WIFI_IF_AP, &config) == ESP_OK) {
+    config.ap.authmode = WIFI_AUTH_WPA2_WPA3_PSK;
+    config.ap.pmf_cfg.capable = true;
+    config.ap.pmf_cfg.required = false;
+    wpa3 = esp_wifi_set_config(WIFI_IF_AP, &config) == ESP_OK;
+  }
+  applyModemSleepPolicy();
+  Serial.printf("[wifi] hotspot up ip=%s auth=%s\n", WiFi.softAPIP().toString().c_str(),
+                wpa3 ? "wpa2/wpa3" : "wpa2");
+  return true;
+}
+
+void stopHotspot() {
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  Serial.println("[wifi] hotspot down");
 }
 
 void stopAP() {
@@ -878,16 +1045,12 @@ void stop() {
   s_restoreFailed = false;   // a new owner holds the radio; it schedules restore
   s_wifiSuspended = true;  // freeze the BLE/WiFi reconcile until restore()
   setRadioState(RadioState::Suspended, "temporary stop");
-  // Offline provisioning BLE retains internal DMA-capable RAM. Suspend it
-  // before camera allocation, as the QR radio owner does. Reconciliation
-  // restores BLE after restore() returns ownership to OfflineBle.
-  // Phone setup keeps its link: once stopped beside Wi-Fi, BLE's controller
-  // block fragments and cannot be reclaimed until reboot. Wi-Fi's driver
-  // pools (freed below) leave the camera room beside BLE.
-  if (hal::ble::started() && !s_phoneSession.load()) hal::ble::deinit();
+  // Offline provisioning BLE advertising suspends during camera ownership so
+  // radio activity does not compete; the permanent BT controller stays retained.
+  if (hal::ble::started() && !s_phoneSession.load()) hal::ble::suspend();
 
   Serial.println("[wifi] Stopping...");
-  WiFi.softAPdisconnect(true);
+  if (WiFi.getMode() & WIFI_MODE_AP) WiFi.softAPdisconnect(true);
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   // No delay here: the old delay(100) blocked the UI thread. yield() lets TCP/IP flush w/o blocking.
@@ -903,9 +1066,9 @@ void powerDown() {
   s_restoreFailed  = false;   // see stop()
   s_wifiSuspended = true;  // freeze the BLE/WiFi reconcile until restore()
   setRadioState(RadioState::Suspended, "deep power-down");
-  if (hal::ble::started() && !s_phoneSession.load()) hal::ble::deinit();   // see stop()
+  if (hal::ble::started() && !s_phoneSession.load()) hal::ble::suspend();   // see stop()
   Serial.println("[wifi] Powering down (deep deinit)...");
-  WiFi.softAPdisconnect(true);
+  if (WiFi.getMode() & WIFI_MODE_AP) WiFi.softAPdisconnect(true);
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   yield();
@@ -932,12 +1095,6 @@ bool restore() {
                 (unsigned long)millis(), (int)s_savedMode, s_wasConnected ? 1 : 0);
   s_restorePending = false;
 
-  // Phone setup needs BLE beside Wi-Fi. Both radios are off here (camera just
-  // released them), so claim BLE's contiguous controller block before Wi-Fi
-  // reallocates; otherwise Wi-Fi's small allocations split it and BLE cannot
-  // restart. Same order as boot. No-op when BLE is up or already held.
-  if (s_phoneSession.load() && !hal::ble::started()) hal::ble::reserveControllerBlock();
-
   // With no STA credentials and no AP to restore, WiFi is already completely
   // stopped by stop()/powerDown(). Do not restart STA only to let the next tick
   // race BLE against esp_wifi_init; hand the settled radio directly to BLE.
@@ -949,6 +1106,7 @@ bool restore() {
   }
 
   setRadioState(RadioState::RestoringWifi, "restore requested");
+  s_bleModeApplied = false;   // a restore brings the STA back: a parked phone mode re-applies after
 
   if (!WiFi.mode(s_savedMode)) {
     Serial.println("[wifi] Mode restore failed");
@@ -1029,8 +1187,7 @@ void servicePendingConnect() {
   s_wifiSuspended = true;
   setRadioState(RadioState::RestoringWifi, "connect requested");
   if (hal::ble::started() && !bleRetained()) {
-    hal::ble::deinit();
-    vTaskDelay(pdMS_TO_TICKS(80));
+    hal::ble::suspend();
   }
 
   const wifi_mode_t mode = s_pendingConnectMode;
@@ -1118,8 +1275,8 @@ static void serviceFailedRestore() {
   if (int32_t(millis() - s_restoreRetryMs) < 0) return;
   s_restoreRetryMs = millis() + kRestoreRetryMs;
   if (hal::ble::started()) {
-    hal::ble::deinit();
-    Serial.println("[wifi] BLE released for Wi-Fi after a failed restore");
+    hal::ble::suspend();
+    Serial.println("[wifi] BLE suspended for Wi-Fi after a failed restore");
   }
   Serial.println("[wifi] retrying failed restore");
   s_restorePending = true;
@@ -1166,7 +1323,7 @@ static volatile bool s_taskBooted = false;
 static bool stopQrRadio() {
   s_wifiSuspended = true;
   setRadioState(RadioState::Suspended, "QR session");
-  if (hal::ble::started() && !s_qrRetainBle) hal::ble::deinit();
+  if (hal::ble::started() && !s_qrRetainBle) hal::ble::suspend();
   WiFi.setAutoReconnect(false);
   // Phone joins (BLE retained) keep the initialized driver: re-running
   // esp_wifi_init beside BLE can fail for lack of a contiguous block.
@@ -1198,6 +1355,15 @@ static bool serviceQrSession() {
   s_qrCommand = QrCommand::None;
   memset(&s_qrPendingCredentials, 0, sizeof(s_qrPendingCredentials));
   portEXIT_CRITICAL(&s_qrMux);
+
+  if (command == QrCommand::Scan || command == QrCommand::Join) {
+    const PhoneScan scanState = s_phoneScan.load();
+    if (scanState != PhoneScan::Idle) {
+      if (scanState == PhoneScan::Running) esp_wifi_scan_stop();
+      WiFi.scanDelete();
+      s_phoneScan.store(PhoneScan::Idle);
+    }
+  }
 
   if (command == QrCommand::Scan) {
     s_qrActive = true;
@@ -1232,6 +1398,8 @@ static bool serviceQrSession() {
     s_qrCredentials = credentials;
     s_qrJoinMs = requestedMs;
     s_qrJoining = true;
+    s_qrNoApRetries = 0;
+    s_qrRetryAfterMs = 0;
     bool existing = false;
     for (int i = 0; i < core::secrets::wifiNetworkCount(); ++i) {
       if (strcmp(credentials.ssid, core::secrets::wifiNetworkSSID(i)) == 0) existing = true;
@@ -1241,26 +1409,40 @@ static bool serviceQrSession() {
     } else if (!credentials.ssid[0] || !setMode(WIFI_MODE_STA)) {
       failQr(QrError::Radio);
     } else if (qrCurrent()) {
+      portENTER_CRITICAL(&s_qrMux);
+      s_qrDisconnectReason = 0;
+      s_qrJoinDisconnectSeq = s_qrDisconnectSeq;
+      if (s_qrId == s_qrStatus.id && s_qrCommand == QrCommand::None) {
+        s_qrStatus.phase = QrPhase::Connecting;
+        s_qrStatus.error = QrError::None;
+      }
+      portEXIT_CRITICAL(&s_qrMux);
       WiFi.setAutoReconnect(false);
+      WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
       applyModemSleepPolicy();
       WiFi.begin(credentials.ssid, credentials.pass);
-      publishQr(QrPhase::Connecting);
+      LOGD("wifi-join", "id=%lu phase=%u error=%u elapsed=%lu\n",
+           (unsigned long)s_qrId, (unsigned)QrPhase::Connecting, (unsigned)QrError::None,
+           (unsigned long)(millis() - s_qrJoinMs));
     }
   }
 
   if (s_qrActive && s_qrJoining && qrCurrent()) {
     portENTER_CRITICAL(&s_qrMux);
     const uint8_t reason = s_qrDisconnectReason;
+    const uint32_t disconnectSeq = s_qrDisconnectSeq;
     portEXIT_CRITICAL(&s_qrMux);
+    const bool newDisconnect = disconnectSeq != s_qrJoinDisconnectSeq;
     wifi_ap_record_t ap{};
     const bool target = esp_wifi_sta_get_ap_info(&ap) == ESP_OK &&
                         strcmp((const char*)ap.ssid, s_qrCredentials.ssid) == 0;
-    const auto outcome = core::wifi_join::assess(millis(), s_qrJoinMs, s_qrCredentials.ssid,
+    const uint32_t nowMs = millis();
+    const auto outcome = core::wifi_join::assess(nowMs, s_qrJoinMs, s_qrCredentials.ssid,
                                                 target ? (const char*)ap.ssid : nullptr,
                                                 connected(), getSTAIP().addr);
     if (outcome == core::wifi_join::Result::TimedOut) {
       failQr(target ? QrError::NoIp :
-             (reason == WIFI_REASON_AUTH_FAIL ? QrError::Authentication : QrError::Timeout));
+             (newDisconnect && reason == WIFI_REASON_AUTH_FAIL ? QrError::Authentication : QrError::Timeout));
     } else if (outcome == core::wifi_join::Result::Joined) {
       // Never replace known-good credentials until this exact target has an IP.
       const bool saved = core::secrets::addWifiNetwork(s_qrCredentials.ssid, s_qrCredentials.pass);
@@ -1274,9 +1456,27 @@ static bool serviceQrSession() {
                 saved && keySaved ? QrError::None : QrError::SaveFailed);
       s_qrJoining = false;
       memset(&s_qrCredentials, 0, sizeof(s_qrCredentials));
-    } else if (WiFi.status() == WL_NO_SSID_AVAIL) {
-      failQr(QrError::NetworkNotFound);
-    } else if (WiFi.status() == WL_CONNECT_FAILED && reason == WIFI_REASON_AUTH_FAIL) {
+    } else if (s_qrRetryAfterMs) {
+      if ((int32_t)(nowMs - s_qrRetryAfterMs) >= 0) {
+        s_qrRetryAfterMs = 0;
+        portENTER_CRITICAL(&s_qrMux);
+        s_qrDisconnectReason = 0;
+        s_qrJoinDisconnectSeq = s_qrDisconnectSeq;
+        portEXIT_CRITICAL(&s_qrMux);
+        WiFi.begin(s_qrCredentials.ssid, s_qrCredentials.pass);
+      }
+    } else if (newDisconnect && reason == WIFI_REASON_NO_AP_FOUND) {
+      if (s_qrNoApRetries < 2 && (uint32_t)(nowMs - s_qrJoinMs) + 3500u < core::wifi_join::kDeadlineMs) {
+        ++s_qrNoApRetries;
+        s_qrJoinDisconnectSeq = disconnectSeq;
+        WiFi.disconnect(false);
+        s_qrRetryAfterMs = nowMs + 400u;
+        Serial.printf("[wifi-join] transient NO_AP_FOUND (%u/2); retrying '%s'\n",
+                      (unsigned)s_qrNoApRetries, s_qrCredentials.ssid);
+      } else {
+        failQr(QrError::NetworkNotFound);
+      }
+    } else if (newDisconnect && reason == WIFI_REASON_AUTH_FAIL) {
       failQr(QrError::Authentication);
     }
   }
@@ -1303,18 +1503,7 @@ static void wifiManagerTask(void*) {
                   idle ? "held" : "unavailable");
   } else if (setMode(WIFI_MODE_STA)) {
     setRadioState(RadioState::RestoringWifi, "boot join");
-    // Boot claimed BLE's controller block (a phone visit restarted Kami, or
-    // onboarding is unfinished): the phone needs BLE beside Wi-Fi. Same order
-    // as first-time setup: the idle STA driver is allocated above while the
-    // block is held, BLE takes it now, and only then does the join start, so
-    // BLE is never raised mid-connect (coex assert).
-    if (hal::ble::controllerReserved()) {
-      logInternalHeap("boot idle driver up");
-      if (hal::ble::init(BLE_DEVICE_NAME)) {
-        applyModemSleepPolicy();
-        logInternalHeap("boot BLE before join");
-      }
-    }
+    applyModemSleepPolicy();
     connectNow();
     if (lastOk && lastOk[0])
       Serial.printf("[wifi-task] STA: %d net(s), prefer \"%s\"\n", n, lastOk);
@@ -1357,11 +1546,8 @@ static void wifiManagerTask(void*) {
 }
 
 void startTask() {
-  // No saved network means phone setup, which needs Wi-Fi and BLE together.
-  // Both fit only if their large internal blocks are claimed while boot RAM
-  // is still contiguous: reserve BLE's controller block now, start the idle
-  // Wi-Fi driver first in the task, then BLE takes its reservation.
-  if (core::secrets::wifiNetworkCount() == 0) hal::ble::reserveControllerBlock();
+  // Permanent BT controller is initialized by boot composition (initPermanent)
+  // before startBackgroundTasks() runs.
   hal::tasks::spawn(hal::tasks::Id::WifiMgr, wifiManagerTask);
 }
 

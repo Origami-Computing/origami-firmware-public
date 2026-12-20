@@ -5,13 +5,16 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <esp_heap_caps.h>
-#include <SD.h>
+#include "hal/hal_sd.h"
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include "services/tls_trust.h"
+#include "services/watchdog_client.h"
 
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "core/device_id.h"
@@ -19,6 +22,7 @@
 #include "core/menu_config.h"
 #include "services/net_poll.h"
 #include "services/uploads.h"
+#include "services/gallery_receipt.h"
 #include "services/agent_coordination.h"
 #include "core/secrets.h"
 #include "core/watchdog.h"
@@ -39,33 +43,6 @@ namespace {
 // Keep TLS writes below a TCP segment; larger bursts exhaust fragmented
 // internal lwIP buffers while the agent WebSocket is active.
 constexpr size_t kChunk = 1024;
-
-// HTTPClient otherwise submits an entire directory/manifest JSON body in one
-// socket write. Keep its header/body writes within the same lwIP budget as file
-// pushes, and service the subscribed worker's watchdog between SDK calls.
-// Cancellation/deadline are cooperative: an in-progress SDK write must return
-// before this adapter can observe them. HTTPClient retains response handling.
-template<class Transport>
-class JsonClient final : public Transport {
-public:
-  size_t write(const uint8_t* data, size_t size) override {
-    if (!started_) { started_ = true; startedMs_ = millis(); }
-    size_t sent = 0;
-    while (sent < size) {
-      core::watchdog::feed();
-      if (services::net_poll::stopRequested() || uint32_t(millis() - startedMs_) >= 30000u) break;
-      const size_t bytes = size - sent < kChunk ? size - sent : kChunk;
-      const size_t written = Transport::write(data + sent, bytes);
-      core::watchdog::feed();
-      if (!written || written > bytes) break;
-      sent += written;
-    }
-    return sent;
-  }
-private:
-  bool started_ = false;
-  uint32_t startedMs_ = 0;
-};
 
 // Operation batches and manifests can retain many small JSON allocations for
 // the entire transfer. Default malloc puts these in scarce internal RAM, which
@@ -181,25 +158,50 @@ void addAuth(HTTPClient& http, const core::secrets::BackendRequest& request) {
   if (token[0]) http.addHeader("Authorization", String("Bearer ") + token);
 }
 
+template<typename T>
+struct PsramScratch {
+  T* ptr = nullptr;
+  PsramScratch() {
+    void* mem = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) mem = malloc(sizeof(T));
+    if (mem) ptr = new (mem) T();
+  }
+  ~PsramScratch() { if (ptr) { ptr->~T(); heap_caps_free(ptr); } }
+  PsramScratch(const PsramScratch&) = delete;
+  PsramScratch& operator=(const PsramScratch&) = delete;
+  T* operator->() { return ptr; }
+  explicit operator bool() const { return ptr != nullptr; }
+};
+
 // GET {backend}{path} → parse JSON into `out`. Returns HTTP status (or -1).
 int httpGetJson(const char* path, JsonDocument& out) {
   const auto request = core::secrets::backendRequest();
   String url = String(request.backend.url) + String(path);
   const bool https = url.startsWith("https://");
-  WiFiClientSecure sec; WiFiClient plain;
-  if (https) { services::tls::useRootBundle(sec); sec.setHandshakeTimeout(8); }
-  WiFiClient& wc = https ? static_cast<WiFiClient&>(sec) : static_cast<WiFiClient&>(plain);
+  struct GetIo {
+    WatchdogClient<WiFiClientSecure> sec{6000u, 25000u, services::net_poll::stopRequested};
+    WatchdogClient<WiFiClient> plain{6000u, 25000u, services::net_poll::stopRequested};
+    HTTPClient http;
+  };
+  PsramScratch<GetIo> io;
+  if (!io) return -1;
+  if (https) { io->sec.useRootBundle(); io->sec.setHandshakeTimeout(8); }
+  WiFiClient& wc = https ? static_cast<WiFiClient&>(io->sec) : static_cast<WiFiClient&>(io->plain);
 
-  HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(6000);
-  if (!http.begin(wc, url)) return -1;
-  addAuth(http, request);
-  const int code = http.GET();
+  io->http.setConnectTimeout(5000);
+  io->http.setTimeout(6000);
+  if (!io->http.begin(wc, url)) return -1;
+  addAuth(io->http, request);
+  core::watchdog::feed();
+  const int code = io->http.GET();
+  core::watchdog::feed();
   if (ok2xx(code)) {
-    if (deserializeJson(out, http.getString())) { http.end(); return -1; }
+    const String resp = io->http.getString();
+    const bool timedOut = io->sec.timedOut() || io->plain.timedOut();
+    core::watchdog::feed();
+    if (timedOut || deserializeJson(out, resp)) { io->http.end(); return -1; }
   }
-  http.end();
+  io->http.end();
   if (code == 401) core::secrets::setDeviceTokenFor(request, "");
   return code;
 }
@@ -209,20 +211,26 @@ int httpPostJson(const String& path, const String& body) {
   const auto request = core::secrets::backendRequest();
   String url = String(request.backend.url) + path;
   const bool https = url.startsWith("https://");
-  JsonClient<WiFiClientSecure> sec; JsonClient<WiFiClient> plain;
-  if (https) { services::tls::useRootBundle(sec); sec.setHandshakeTimeout(8); }
-  WiFiClient& wc = https ? static_cast<WiFiClient&>(sec) : static_cast<WiFiClient&>(plain);
+  struct PostIo {
+    WatchdogClient<WiFiClientSecure> sec{8000u, 30000u, services::net_poll::stopRequested};
+    WatchdogClient<WiFiClient> plain{8000u, 30000u, services::net_poll::stopRequested};
+    HTTPClient http;
+  };
+  PsramScratch<PostIo> io;
+  if (!io) return -1;
+  if (https) { io->sec.useRootBundle(); io->sec.setHandshakeTimeout(8); }
+  WiFiClient& wc = https ? static_cast<WiFiClient&>(io->sec) : static_cast<WiFiClient&>(io->plain);
 
-  HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(8000);
-  if (!http.begin(wc, url)) return -1;
-  addAuth(http, request);
-  http.addHeader("Content-Type", "application/json");
+  io->http.setConnectTimeout(5000);
+  io->http.setTimeout(8000);
+  if (!io->http.begin(wc, url)) return -1;
+  addAuth(io->http, request);
+  io->http.addHeader("Content-Type", "application/json");
   core::watchdog::feed();
-  const int code = http.POST(const_cast<String&>(body));
+  int code = io->http.POST(const_cast<String&>(body));
+  if (io->sec.timedOut() || io->plain.timedOut()) code = -1;
   core::watchdog::feed();
-  http.end();
+  io->http.end();
   if (code == 401) core::secrets::setDeviceTokenFor(request, "");
   return code;
 }
@@ -250,7 +258,7 @@ void ensureParentDirs(const String& path) {
     String dir = path.substring(0, slash);
     if (dir.length()) {
       hal::bus::lockSpi();
-      if (!SD.exists(dir)) SD.mkdir(dir);
+      if (!hal::sd::existsLocked(dir.c_str())) hal::sd::mkdirLocked(dir.c_str());
       hal::bus::unlockSpi();
     }
     slash = path.indexOf('/', slash + 1);
@@ -261,13 +269,13 @@ void ensureParentDirs(const String& path) {
 bool removeRecursive(const String& path) {
   bool isDir = false;
   hal::bus::lockSpi();
-  File f = SD.open(path);
+  File f = hal::sd::openLocked(path.c_str());
   if (f) { isDir = f.isDirectory(); f.close(); }
   hal::bus::unlockSpi();
 
   if (!isDir) {
     hal::bus::lockSpi();
-    bool ok = SD.remove(path);
+    bool ok = hal::sd::removeLocked(path.c_str());
     hal::bus::unlockSpi();
     return ok;
   }
@@ -275,7 +283,7 @@ bool removeRecursive(const String& path) {
   // Collect children (under lock), then recurse (outside lock).
   std::vector<String> children;
   hal::bus::lockSpi();
-  File d = SD.open(path);
+  File d = hal::sd::openLocked(path.c_str());
   if (d && d.isDirectory()) {
     for (File c = d.openNextFile(); c; c = d.openNextFile()) {
       children.push_back(joinPath(path, basename(c.name())));
@@ -287,13 +295,14 @@ bool removeRecursive(const String& path) {
 
   bool childrenRemoved = true;
   for (const String& child : children) {
+    core::watchdog::feed();
     if (!removeRecursive(child)) childrenRemoved = false;
   }
 
   if (!childrenRemoved) return false;
 
   hal::bus::lockSpi();
-  bool ok = SD.rmdir(path);
+  bool ok = hal::sd::rmdirLocked(path.c_str());
   hal::bus::unlockSpi();
   return ok;
 }
@@ -306,7 +315,7 @@ struct Child { String path; bool isDir; uint32_t size; uint32_t mtime; };
 // concurrent display flush can't interleave with the dir iteration.
 bool listDir(const String& dir, std::vector<Child>& out) {
   if (!hal::bus::lockSpi()) return false;
-  File d = SD.open(dir);
+  File d = hal::sd::openLocked(dir.c_str());
   const bool readable = d && d.isDirectory();
   if (d && d.isDirectory()) {
     for (File c = d.openNextFile(); c; c = d.openNextFile()) {
@@ -440,16 +449,27 @@ void doPush(const char* path, const char* opId) {
   }
 
   hal::bus::lockSpi();
-  File file = SD.open(sdPath, FILE_READ);
+  File file = hal::sd::openLocked(sdPath.c_str(), FILE_READ);
   size_t fileSize = file ? file.size() : 0;
   uint32_t mtime = file ? (uint32_t)file.getLastWrite() : 0;
   bool haveFile = (bool)file;
   hal::bus::unlockSpi();
   if (!haveFile) { reportResult(opId, false, 0, "missing"); return; }
 
-  WiFiClientSecure sec; WiFiClient plain;
-  if (https) { services::tls::useRootBundle(sec); sec.setHandshakeTimeout(8); }
-  WiFiClient& client = https ? static_cast<WiFiClient&>(sec) : static_cast<WiFiClient&>(plain);
+  struct PushIo {
+    WatchdogClient<WiFiClientSecure> sec{0u, 0u};
+    WatchdogClient<WiFiClient> plain{0u, 0u};
+  };
+  PsramScratch<PushIo> pushIo;
+  if (!pushIo) { hal::bus::lockSpi(); file.close(); hal::bus::unlockSpi(); return; }
+  auto pushStop = [](void*) -> bool {
+    return services::net_poll::stopRequested() || core::device_agent_text::hasPendingRequest();
+  };
+  pushIo->sec.setStopCheck(pushStop, nullptr);
+  pushIo->plain.setStopCheck(pushStop, nullptr);
+  if (https) { pushIo->sec.useRootBundle(); pushIo->sec.setHandshakeTimeout(8); }
+  WiFiClient& client = https ? static_cast<WiFiClient&>(pushIo->sec) : static_cast<WiFiClient&>(pushIo->plain);
+  core::watchdog::feed();
   bool connected = client.connect(host, port, 4000);
   // A failed handshake has sent no file bytes. Retry once before leaving the
   // operation on its server lease, while checking foreground cancellation.
@@ -459,8 +479,9 @@ void doPush(const char* path, const char* opId) {
     core::watchdog::feed();
     connected = client.connect(host, port, 4000);
   }
+  core::watchdog::feed();
   if (!connected) {
-    LOGW("device_fs", "Upload connect failed tls=%d heap=%u largest=%u", https ? sec.lastError(nullptr, 0) : 0,
+    LOGW("device_fs", "Upload connect failed tls=%d heap=%u largest=%u", https ? pushIo->sec.lastError(nullptr, 0) : 0,
          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     setStatus("Upload retrying", "Connection unavailable", 0, 1, false, true, false);
@@ -468,6 +489,7 @@ void doPush(const char* path, const char* opId) {
     return;  // leave op claimed → server requeues
   }
   client.setNoDelay(true);
+  client.setTimeout(6); // seconds — keep each socket write/read strictly under TWDT
 
   String query = String(DEVICE_FS_UPLOAD_PATH) + "?path=" + urlEncode(sdPath)
                + "&mtime=" + String(mtime) + "&op_id=" + urlEncode(String(opId));
@@ -478,6 +500,7 @@ void doPush(const char* path, const char* opId) {
   client.print("Content-Type: application/octet-stream\r\n");
   client.printf("Content-Length: %u\r\n", (unsigned)fileSize);
   client.print("Connection: close\r\n\r\n");
+  core::watchdog::feed();
 
   uint8_t* buf = (uint8_t*)heap_caps_malloc(kChunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!buf) { client.stop(); hal::bus::lockSpi(); file.close(); hal::bus::unlockSpi(); return; }
@@ -486,6 +509,7 @@ void doPush(const char* path, const char* opId) {
   bool writeOk = true;
   int chunkCount = 0;
   while (remaining > 0 && writeOk) {
+    core::watchdog::feed();
     if (services::net_poll::stopRequested() || core::device_agent_text::hasPendingRequest()) {
       writeOk = false; break;
     }
@@ -495,8 +519,10 @@ void doPush(const char* path, const char* opId) {
     hal::bus::unlockSpi();
     if (got == 0) { LOGW("device_fs", "Upload SD read stopped at %u/%u", (unsigned)sent, (unsigned)fileSize); break; }
     size_t offset = 0;
+    const uint32_t chunkStart = millis();
     while (offset < got && !services::net_poll::stopRequested() &&
            !core::device_agent_text::hasPendingRequest()) {
+      if (uint32_t(millis() - chunkStart) >= 15000u) { writeOk = false; break; }
       const size_t wrote = client.write(buf + offset, got - offset);
       if (!wrote) { writeOk = false; break; }
       offset += wrote;
@@ -522,16 +548,25 @@ void doPush(const char* path, const char* opId) {
   }  // requeue
   client.flush();
 
-  // Read the status line for logging; the server marks the op done via op_id.
+  // Read the status line for logging with a hard wall-clock deadline and WDT
+  // feeding; the server marks the op done via op_id.
+  String status;
   uint32_t t0 = millis();
-  while (client.connected() && !client.available() && millis() - t0 < 15000) {
+  while (uint32_t(millis() - t0) < 15000u && status.length() < 96u) {
     if (services::net_poll::stopRequested() || core::device_agent_text::hasPendingRequest()) break;
-    // The bounded server wait is as long as TWDT itself. Keep this responsive
-    // poll alive without extending its deadline or feeding a blocked socket.
-    core::watchdog::feed();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    if (client.available()) {
+      const int c = client.read();
+      if (c < 0 || c == '\n') break;
+      status += static_cast<char>(c);
+      core::watchdog::feed();
+    } else {
+      if (!client.connected()) break;
+      // The bounded server wait is as long as TWDT itself. Keep this responsive
+      // poll alive without extending its deadline or feeding a blocked socket.
+      core::watchdog::feed();
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
   }
-  String status = client.readStringUntil('\n');
   client.stop();
   const int space = status.indexOf(' ');
   const int responseCode = space >= 0 ? status.substring(space + 1).toInt() : 0;
@@ -567,17 +602,28 @@ void doPull(const char* path, const char* url, const char* opId) {
   if (!dl.length()) { reportResult(opId, false, 0, "no url"); return; }
 
   const bool https = dl.startsWith("https://");
-  WiFiClientSecure sec; WiFiClient plain;
-  if (https) { services::tls::useRootBundle(sec); sec.setHandshakeTimeout(8); }
-  WiFiClient& wc = https ? static_cast<WiFiClient&>(sec) : static_cast<WiFiClient&>(plain);
+  // Streaming downloads may legitimately take >30 s for large files; enforce an
+  // 8 s idle timeout and feed TWDT across connect, redirects, headers and body.
+  struct PullIo {
+    WatchdogClient<WiFiClientSecure> sec{8000u, 0u, services::net_poll::stopRequested};
+    WatchdogClient<WiFiClient> plain{8000u, 0u, services::net_poll::stopRequested};
+    HTTPClient http;
+  };
+  PsramScratch<PullIo> pullIo;
+  if (!pullIo) { reportResult(opId, false, 0, "oom"); return; }
+  if (https) { pullIo->sec.useRootBundle(); pullIo->sec.setHandshakeTimeout(8); }
+  WiFiClient& wc = https ? static_cast<WiFiClient&>(pullIo->sec) : static_cast<WiFiClient&>(pullIo->plain);
 
-  HTTPClient http;
-  http.setConnectTimeout(6000);
-  http.setTimeout(15000);
+  HTTPClient& http = pullIo->http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
   if (!http.begin(wc, dl)) { reportResult(opId, false, 0, "begin"); return; }
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setRedirectLimit(3);
   http.useHTTP10(true); // storage downloads need a finite byte stream, not chunk framing
+  core::watchdog::feed();
   int code = http.GET();
+  core::watchdog::feed();
   if (!ok2xx(code)) {
     http.end();
     char error[48]; snprintf(error, sizeof(error), "Download HTTP %d", code);
@@ -595,8 +641,8 @@ void doPull(const char* path, const char* url, const char* opId) {
   const String tempPath = dir + ".kami-sync-" + base;
   const String backupPath = dir + ".kami-backup-" + base;
   hal::bus::lockSpi();
-  SD.remove(tempPath);
-  File out = SD.open(tempPath, FILE_WRITE);
+  hal::sd::removeLocked(tempPath.c_str());
+  File out = hal::sd::openLocked(tempPath.c_str(), FILE_WRITE);
   bool haveOut = (bool)out;
   hal::bus::unlockSpi();
   if (!haveOut) { http.end(); reportResult(opId, false, 0, "open"); return; }
@@ -604,16 +650,22 @@ void doPull(const char* path, const char* url, const char* opId) {
   WiFiClient* stream = http.getStreamPtr();
   int len = http.getSize();  // -1 if unknown (chunked)
   uint8_t* buf = (uint8_t*)heap_caps_malloc(kChunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  bool okWrite = buf != nullptr;
+  bool okWrite = buf != nullptr && stream != nullptr;
   int chunkCount = 0;
   int totalLen = len > 0 ? len : 1;
   int received = 0;
   uint32_t idle0 = millis();
   while (okWrite && http.connected() && (len > 0 || len == -1)) {
+    core::watchdog::feed();
     if (services::net_poll::stopRequested()) { okWrite = false; break; }
     size_t avail = stream->available();
     if (avail) {
       int c = stream->readBytes(buf, avail < kChunk ? avail : kChunk);
+      if (c <= 0) {
+        if (uint32_t(millis() - idle0) > 10000u) { okWrite = false; break; }
+        vTaskDelay(pdMS_TO_TICKS(5));
+        continue;
+      }
       hal::bus::lockSpi();
       size_t w = out.write(buf, c);
       hal::bus::unlockSpi();
@@ -622,12 +674,13 @@ void doPull(const char* path, const char* url, const char* opId) {
       received += c;
       setStatus("Downloading", sdPath.c_str(), (uint32_t)received, (uint32_t)totalLen);
       idle0 = millis();
-      if ((++chunkCount & 7) == 0) { vTaskDelay(0); core::watchdog::feed(); }
+      if ((++chunkCount & 7) == 0) vTaskDelay(0);
     } else {
-      if (millis() - idle0 > 15000) { okWrite = false; break; }
+      if (uint32_t(millis() - idle0) > 10000u) { okWrite = false; break; }
       vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
+  if (pullIo->sec.timedOut() || pullIo->plain.timedOut()) okWrite = false;
   if (buf) free(buf);
   uint32_t mtime = 0;
   hal::bus::lockSpi();
@@ -641,13 +694,13 @@ void doPull(const char* path, const char* url, const char* opId) {
     // a hidden same-directory backup until rename succeeds so a bad transfer
     // or SD error cannot destroy the working copy.
     hal::bus::lockSpi();
-    SD.remove(backupPath);
-    const bool hadOriginal = SD.exists(sdPath);
-    const bool backedUp = !hadOriginal || SD.rename(sdPath, backupPath);
-    const bool installed = backedUp && SD.rename(tempPath, sdPath);
-    if (!installed && hadOriginal && backedUp) SD.rename(backupPath, sdPath);
-    if (installed) SD.remove(backupPath);
-    File re = installed ? SD.open(sdPath, FILE_READ) : File();
+    hal::sd::removeLocked(backupPath.c_str());
+    const bool hadOriginal = hal::sd::existsLocked(sdPath.c_str());
+    const bool backedUp = !hadOriginal || hal::sd::renameLocked(sdPath.c_str(), backupPath.c_str());
+    const bool installed = backedUp && hal::sd::renameLocked(tempPath.c_str(), sdPath.c_str());
+    if (!installed && hadOriginal && backedUp) hal::sd::renameLocked(backupPath.c_str(), sdPath.c_str());
+    if (installed) hal::sd::removeLocked(backupPath.c_str());
+    File re = installed ? hal::sd::openLocked(sdPath.c_str(), FILE_READ) : File();
     if (re) { mtime = (uint32_t)re.getLastWrite(); re.close(); }
     hal::bus::unlockSpi();
 
@@ -656,7 +709,7 @@ void doPull(const char* path, const char* url, const char* opId) {
       setStatus("Downloaded", sdPath.c_str(), 1, 1);
       reportResult(opId, true, mtime);
     } else {
-      hal::bus::lockSpi(); SD.remove(tempPath); hal::bus::unlockSpi();
+      hal::bus::lockSpi(); hal::sd::removeLocked(tempPath.c_str()); hal::bus::unlockSpi();
       LOGI("device_fs", "pull %s FAILED (install)", sdPath.c_str());
       setStatus("Download failed", sdPath.c_str(), 1, 1, false, true, false);
     }
@@ -664,7 +717,7 @@ void doPull(const char* path, const char* url, const char* opId) {
     LOGI("device_fs", "pull %s FAILED (remaining=%d)", sdPath.c_str(), len);
     setStatus("Download failed", sdPath.c_str(), (uint32_t)received, (uint32_t)totalLen, false, true, false);
     // Leave op claimed for requeue; drop only the partial temporary file.
-    hal::bus::lockSpi(); SD.remove(tempPath); hal::bus::unlockSpi();
+    hal::bus::lockSpi(); hal::sd::removeLocked(tempPath.c_str()); hal::bus::unlockSpi();
   }
 }
 
@@ -675,9 +728,10 @@ void doDelete(const char* path, const char* opId) {
   UploadQueue::FileMutation mutation(services::uploads::queue(),path,true);
   if (!mutation.ready()) {reportResult(opId,false,0,"queued media or mutation busy");return;}
   hal::bus::lockSpi();
-  const bool existed = SD.exists(sdPath);
+  const bool existed = hal::sd::existsLocked(sdPath.c_str());
   hal::bus::unlockSpi();
   const bool ok = !existed || removeRecursive(sdPath);
+  if (ok) (void)services::gallery_receipt::forget(path);
   LOGI("device_fs", "delete %s -> %d", sdPath.c_str(), ok);
   setStatus(ok ? "Deleted" : "Delete failed", sdPath.c_str(), 1, 1, false, true, ok);
   reportResult(opId, ok, 0, ok ? nullptr : "delete failed");
@@ -689,8 +743,8 @@ void doMkdir(const char* path, const char* opId) {
   ensureParentDirs(sdPath + "/x");  // make all parents including sdPath itself
   bool exists;
   hal::bus::lockSpi();
-  exists = SD.exists(sdPath);
-  if (!exists) exists = SD.mkdir(sdPath);
+  exists = hal::sd::existsLocked(sdPath.c_str());
+  if (!exists) exists = hal::sd::mkdirLocked(sdPath.c_str());
   hal::bus::unlockSpi();
   setStatus(exists ? "Folder ready" : "Folder failed", sdPath.c_str(), 1, 1, false, true, exists);
   reportResult(opId, exists);

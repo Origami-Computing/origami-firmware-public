@@ -30,14 +30,15 @@ namespace scene {struct Screen {
  const char* id;void(*buildScene)();const uint16_t* color;
 };enum class ScreenTransition{Automatic,Forward,Back,Silent};void switchTo(App*,const Screen*);inline void switchTo(App*a,const Screen*s,ScreenTransition){switchTo(a,s);}}
 extern App app;
-extern const scene::Screen kScreenSettingsMain,kScreenSettingsWifiMenu,kScreenSettingsSoundMenu,kScreenSettingsSleepMenu,kScreenSettingsSensorsMenu;
+extern const scene::Screen kScreenSettingsMain,kScreenSettingsWifiMenu,kScreenSettingsSoundMenu,kScreenSettingsSleepMenu;
 extern const scene::Screen kScreenSettingsBrightness;
-enum Sub{SUB_MAIN,SUB_WIFI_MENU,SUB_SOUND_MENU,SUB_SLEEP_MENU,SUB_SENSORS_MENU,SUB_SLEEP_TIMER,SUB_BRIGHTNESS};
+enum Sub{SUB_MAIN,SUB_WIFI_MENU,SUB_SOUND_MENU,SUB_SLEEP_MENU,SUB_SLEEP_TIMER,SUB_BRIGHTNESS,SUB_SFX_VOLUME};
 Sub s_sub=SUB_MAIN,s_resumeSub=SUB_MAIN;
 bool updateAvailable=false,s_updateNotice=false;
 bool s_valueEditing=false,s_preserveMainSelection=false,s_needRedraw=false;
-int s_sel=0,attempts=0,refreshes=0,viewEntries=0;bool initOk=true;
-bool linked=true;int mainRowCount(){return linked?18:17;}  // Sign out (last row) only while linked
+int s_sel=0,attempts=0,refreshes=0,viewEntries=0,sfxSaves=0;bool initOk=true;
+namespace sfx { void saveVolume(){++sfxSaves;} }
+bool linked=true;int mainRowCount(){return linked?16:15;}  // Sign out (last row) only while linked
 namespace services {namespace firmware_update {bool settingsUpdateAvailable(){return updateAvailable;}}}
 namespace services {namespace uploads {bool ensureInit(){++attempts;return initOk;}}}
 namespace services {namespace screen_brightness {void discard(){}}}
@@ -49,9 +50,9 @@ namespace ui {namespace home_eyes {void setTapHeartsEnabled(bool enabled){assert
 void updateRecipeLabel(){}
 void updateHapticsLabel(){}
 void updateServerLabel(){++refreshes;}void updateSleepLabel(){}void updateOtaChannelLabel(){}
-static void showMain();static void showWifiMenu();static void showSoundMenu();static void showSleepMenu();static void showSensorsMenu();
+static void showMain();static void showWifiMenu();static void showSoundMenu();static void showSleepMenu();
 void enterWifiMenu(){s_sub=SUB_WIFI_MENU;++viewEntries;}void enterSoundMenu(){s_sub=SUB_SOUND_MENU;++viewEntries;}
-void enterSleepMenu(){s_sub=SUB_SLEEP_MENU;++viewEntries;}void enterSensorsMenu(){s_sub=SUB_SENSORS_MENU;++viewEntries;}
+void enterSleepMenu(){s_sub=SUB_SLEEP_MENU;++viewEntries;}
 void enterBrightness(){s_sub=SUB_BRIGHTNESS;++viewEntries;}
 void screenTick(uint32_t){}void onInput(int){}bool onChord(){return false;}void onDraw(TFT_eSprite&){}void buildMainScene(){}
 namespace screen_chrome_layout {const uint16_t kSettingsMainTopBarColor=0;}
@@ -59,13 +60,18 @@ struct NavHandler{static NavHandler& instance(){static NavHandler n;return n;}vo
 '''
 if modern:code+=function(source,'prepareWorkflow')+'\n'
 code+=function(source,entry)+'\n'+function(source,'exitApp')+'\n'
+if 'static void coverApp()' in source:code+=function(source,'coverApp')+'\n'
 code+=declaration('const ::scene::Screen kScreenSettingsMain =')+'\n'
-for suffix in ['WifiMenu','SoundMenu','SleepMenu','SensorsMenu']:
+for suffix in ['WifiMenu','SoundMenu','SleepMenu']:
  code+='const scene::Screen kScreenSettings'+suffix+'={"sub",enter'+suffix+',nullptr,nullptr,nullptr,nullptr,nullptr,"sub",nullptr,nullptr};\n'
 code+='const scene::Screen kScreenSettingsBrightness={"brightness",enterBrightness,nullptr,nullptr,nullptr,nullptr,nullptr,"brightness",nullptr,nullptr};\n'
-code+='static const scene::Screen* const kScreens[]={&kScreenSettingsMain,&kScreenSettingsWifiMenu,&kScreenSettingsSoundMenu,&kScreenSettingsSleepMenu,&kScreenSettingsSensorsMenu};\n'
-code+=declaration('App app =')+'\n'
-for name in ['showMain','showWifiMenu','showSoundMenu','showSleepMenu','showSensorsMenu']:code+=function(source,name)+'\n'
+code+='static const scene::Screen* const kScreens[]={&kScreenSettingsMain,&kScreenSettingsWifiMenu,&kScreenSettingsSoundMenu,&kScreenSettingsSleepMenu};\n'
+if 'App app = []' in source:
+    a=source.index('App app = []');b=source.index('}();',a)+4
+    code+=source[a:b]+'\n'
+else:
+    code+=declaration('App app =')+'\n'
+for name in ['showMain','showWifiMenu','showSoundMenu','showSleepMenu']:code+=function(source,name)+'\n'
 code+=function(nav,'enterApp')+r'''
 namespace scene {void switchTo(App* a,const Screen* next){if(a->currentScreen&&a->currentScreen->onExit)a->currentScreen->onExit();a->currentScreen=next;if(next->onEnter)next->onEnter();}}
 void overlayReturn(){if(app.onResume)app.onResume();if(app.currentScreen->onEnter)app.currentScreen->onEnter();}
@@ -75,13 +81,17 @@ int main(){
   int n=attempts;enterApp(&app,true);
   assert(attempts==n+1&&s_sel==0&&!s_valueEditing&&s_sub==SUB_MAIN&&s_needRedraw);
   s_sel=8;n=attempts;overlayReturn();assert(attempts==n+1&&s_sel==0);
-  for(Sub target:{SUB_WIFI_MENU,SUB_SOUND_MENU,SUB_SLEEP_MENU,SUB_SENSORS_MENU}){
+  for(Sub target:{SUB_WIFI_MENU,SUB_SOUND_MENU,SUB_SLEEP_MENU}){
    s_resumeSub=target;s_preserveMainSelection=true;s_sel=6;viewEntries=0;n=attempts;
    enterApp(&app);assert(attempts==n+1&&s_sel==6&&s_sub==target&&viewEntries==1&&s_resumeSub==SUB_MAIN);
    n=attempts;overlayReturn();assert(attempts==n&&s_sub==target&&viewEntries==2);
    n=attempts;showMain();assert(attempts==n+1&&s_sel==6&&s_sub==SUB_MAIN);
   }
   n=attempts;app.onExit();assert(attempts==n&&s_sub==SUB_MAIN&&s_resumeSub==SUB_MAIN);
+  // Exiting or covering Settings while editing SFX volume persists the volume.
+  s_sub=SUB_SFX_VOLUME;int savesBefore=sfxSaves;
+  if(app.onCover){app.onCover();assert(sfxSaves==savesBefore+1);}
+  savesBefore=sfxSaves;app.onExit();assert(sfxSaves==savesBefore+1&&s_sub==SUB_MAIN);
   enterApp(&app,true);assert(attempts==n+1);
  }
 '''
@@ -99,8 +109,8 @@ if modern and 's_updateNotice' in function(source,entry):code+='''
 '''
 if 'mainRowCount' in function(source,entry):code+=r"""
  // Signed out from the last row: the hidden Sign out row is never left selected.
- linked=false;s_sel=17;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(s_sel==16);
- linked=true;s_sel=17;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(s_sel==17);
+ linked=false;s_sel=15;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(s_sel==14);
+ linked=true;s_sel=15;s_preserveMainSelection=true;kScreenSettingsMain.onEnter();assert(s_sel==15);
 """
 code+='puts("PASS Settings activation/uncover/Main return initialization, four category redirects, brightness resume/overlay retention and failed-init retry");}\n'
 with tempfile.TemporaryDirectory() as directory:

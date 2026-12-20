@@ -37,7 +37,12 @@ class Sink:public Stream {public:
 };
 template<class Client> void perform(Client& client){
  auto& r=storage->work;auto& out=storage->scratch;
- HTTPClient http;http.setConnectTimeout(4000);http.setTimeout(2000);http.setReuse(false);http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+ void* httpMem=heap_caps_malloc(sizeof(HTTPClient),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ if(!httpMem)httpMem=malloc(sizeof(HTTPClient));
+ if(!httpMem){out.status=-1;return;}
+ struct HttpGuard{HTTPClient* p;~HttpGuard(){p->~HTTPClient();heap_caps_free(p);}} httpGuard{new(httpMem)HTTPClient()};
+ HTTPClient& http=*httpGuard.p;
+ http.setConnectTimeout(4000);http.setTimeout(2000);http.setReuse(false);http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
  if(!http.begin(client,r.url)){out.status=-1;return;}
  http.setUserAgent("KamiApp/1");
  for(size_t i=0;i<r.headerCount;++i)http.addHeader(r.headers[i].name,r.headers[i].value);
@@ -66,7 +71,21 @@ void poll(bool (*cancelled)()){
  if(!cancelled||cancelled()||!pollDue())return;
  portENTER_CRITICAL(&mutex);bool pending=storage&&storage->pending;if(pending){storage->work=storage->request;workerToken=storage->token;}portEXIT_CRITICAL(&mutex);if(!pending)return;
  workerPause=cancelled;auto& out=storage->scratch;out.status=-1;out.size=0;out.body[0]=0;
- if(!strncmp(storage->work.url,"https://",8)){WiFiClientSecure client;tls::useRootBundle(client);perform(client);}else{WiFiClient client;perform(client);}
+ if(!strncmp(storage->work.url,"https://",8)){
+  void* mem=heap_caps_malloc(sizeof(WiFiClientSecure),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  if(!mem)mem=malloc(sizeof(WiFiClientSecure));
+  if(mem){
+   struct Guard{WiFiClientSecure* p;~Guard(){p->~WiFiClientSecure();heap_caps_free(p);}} g{new(mem)WiFiClientSecure()};
+   tls::useRootBundle(*g.p);perform(*g.p);
+  }
+ }else{
+  void* mem=heap_caps_malloc(sizeof(WiFiClient),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  if(!mem)mem=malloc(sizeof(WiFiClient));
+  if(mem){
+   struct Guard{WiFiClient* p;~Guard(){p->~WiFiClient();heap_caps_free(p);}} g{new(mem)WiFiClient()};
+   perform(*g.p);
+  }
+ }
  const bool paused=cancelled();portENTER_CRITICAL(&mutex);expireLocked();if(storage->token==workerToken&&storage->pending&&!paused){storage->response=out;storage->pending=false;storage->done=true;}portEXIT_CRITICAL(&mutex);workerPause=nullptr;
 }
 }}

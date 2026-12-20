@@ -17,7 +17,9 @@
 #include "ui/scene.h"
 #include "ui/edit_field.h"
 #include "ui/cine_camera_view.h"
+#include "assets/menu_extra_icons.h"
 #include "ui/draw.h"
+#include "ui/menu_list.h"
 #include "ui/nav_controls.h"
 #include "ui/list_view.h"
 #include "config/ui_theme.h"
@@ -37,11 +39,13 @@ uint32_t errorShownAt = 0;  // setup's first photo hands back after showing an o
 bool transitionFlushPending = false;
 uint32_t transitionAt = 0, transitionPaintAt = 0, transitionPaintMaxUs = 0;
 services::photos::Target tutorialPhoto;
-uint32_t clipStartedAt = 0;
+uint32_t clipStartedAt = 0, videoStopReqAt = 0;
 constexpr uint32_t kIdleReturnMs = 60000u;
+constexpr uint32_t kVideoHoldMs = 450u;
 uint32_t lastCameraActivityAt = 0;
 core::cine::WheelControl wheel;
 ui::ListView settingsList;
+ui::menu_list::State menuState;
 bool menuEditing = false;
 bool shutterHeld = false, cancelTap = false, restoreAfterClip = false;
 uint32_t shutterPressedAt = 0;
@@ -51,7 +55,6 @@ View current = View::Menu;
 unsigned feedbackStage = 0;
 uint32_t feedbackAt = 0;
 bool dirty = true;
-uint32_t lastInputSample = 0;
 // Keep the gap short between reduced-IDCT previews and input handling.
 uint32_t lastPreview = 0;
 constexpr uint16_t bg = 0xFFFF, fg = 0x0000, muted = 0x632C;
@@ -109,6 +112,7 @@ bool close(bool keepReservation = false) {
   if (clipActive) finishClip();
   const bool ok = session.close(!keepReservation);
   current = ok ? View::Menu : View::Error;
+  if (current == View::Menu) menuState = ui::menu_list::State{};
   feedbackStage = 0;
   invalidate();
   return ok;
@@ -145,14 +149,16 @@ void advanceShutter() {
   const uint32_t paintedUs = micros() - paintStarted;
   if (paintedUs > transitionPaintMaxUs) transitionPaintMaxUs = paintedUs;
 }
-void presentCue(const sfx::PcmClip& cue, const char* label) {
-  transitionPulse = true;
-  transitionFlushPending = false;
-  transitionAt = transitionPaintAt = millis();
-  transitionPaintMaxUs = 0;
-  invalidate();
-  draw(hal::display::canvas());
-  hal::display::flush();
+void presentCue(const sfx::PcmClip& cue, const char* label, bool startFlash = true) {
+  if (startFlash || !transitionPulse) {
+    transitionPulse = true;
+    transitionFlushPending = false;
+    transitionAt = transitionPaintAt = millis();
+    transitionPaintMaxUs = 0;
+    invalidate();
+    draw(hal::display::canvas());
+    hal::display::flush();
+  }
   const uint32_t shown = micros();
   const bool played = sfx::playAndRelease(cue, advanceShutter);
   // Muted, busy or failed audio still gets the same short visual feedback.
@@ -165,11 +171,27 @@ void presentCue(const sfx::PcmClip& cue, const char* label) {
                 (unsigned long)shown, played, (unsigned long)(transitionPaintAt - transitionAt), (unsigned long)transitionPaintMaxUs);
 }
 void photoFeedback() {
-  // The sensor frame is already secured: vibration cannot disturb this exposure.
-  // Use the scroll tick as the initial photo feel, independent of audio volume.
-  if (services::vibration::hapticsEnabled())
-    services::vibration::playEffect(core::haptic::catalog::scroll);
-  presentCue(sfx::kCameraShutter, "photo");
+  // Visual flash and tactile scroll tick already started immediately on B tap in snap().
+  // Clear the flash overlay and play the shutter cue as the 3MP frame lands,
+  // avoiding playAndRelease's synchronous 70ms silent drain + TX teardown and
+  // trimming only the silent <2% tail past 263 ms for <1s viewfinder return.
+  const uint32_t shown = micros();
+  if (transitionPulse || transitionFlushPending) {
+    transitionPulse = false;
+    transitionFlushPending = false;
+    invalidate();
+    draw(hal::display::canvas());
+    hal::display::flush();
+  }
+  const uint32_t clearedUs = micros();
+  constexpr size_t kShutterAudibleFrames = 5800u;
+  const sfx::PcmClip cue{
+      sfx::kCameraShutter.samples,
+      sfx::kCameraShutter.frames > kShutterAudibleFrames ? kShutterAudibleFrames
+                                                         : sfx::kCameraShutter.frames};
+  const bool played = sfx::play(cue);
+  Serial.printf("[camera-sfx] photo visual_us=%lu played=%u clear_us=%lu\n",
+                (unsigned long)shown, played, (unsigned long)(clearedUs - shown));
 }
 void activate() {
   lastCameraActivityAt = millis();
@@ -215,8 +237,21 @@ void snap() {
   // Capture owns its feedback. Do not append the navigator's generic Select
   // cue after this synchronous operation, including when capture fails.
   services::vibration::suppressInputFeedback();
-  // Secure the exposure before presenting the synchronized shutter feedback.
+  // Trigger tactile + visual shutter response immediately on B tap (<30 ms)
+  // instead of waiting ~450 ms for the 3MP switch + frame acquisition.
+  if (services::vibration::hapticsEnabled())
+    services::vibration::playEffect(core::haptic::catalog::scroll);
+  transitionPulse = true;
+  transitionFlushPending = false;
+  transitionAt = transitionPaintAt = millis();
+  transitionPaintMaxUs = 0;
+  invalidate();
+  draw(hal::display::canvas());
+  hal::display::flush();
+  // Secure the 3MP exposure and play the shutter audio cue when the frame lands.
   const bool saved = session.capture(photoFeedback, !tutorialCapture);
+  transitionPulse = false;
+  transitionFlushPending = false;
   lastCameraActivityAt = millis();
   Serial.printf("[camera-photo] saved=%u queued=%u path=%s\n", saved, session.status().queued, session.status().photoPath);
   if (!saved) Serial.printf("[camera-error] capture: %s\n", session.status().message);
@@ -237,19 +272,20 @@ void snap() {
 }
 bool previewShouldAbort(void *) {
   // Match stock Camera: sample/enqueue only, never dispatch with a frame loan.
-  const uint32_t now = millis();
-  // Expander reads are synchronous I2C: keep taps responsive without delaying a frame.
-  if (uint32_t(now - lastInputSample) >= 20u) {
-    lastInputSample = now;
-    hal::input::service(now);
-  }
-  return hal::input::buttonADown() || hal::input::buttonBDown() || hal::input::buttonCDown();
+  // hal::input::service() consumes sys_hw_task's O(1) lock-free RAM snapshot/edge
+  // queue (zero I2C on ui_task), so poll immediately without a 20 ms throttle.
+  hal::input::service(millis());
+  return hal::input::hasPendingEvents() ||
+         hal::input::buttonADown() || hal::input::buttonBDown() || hal::input::buttonCDown();
 }
-void restoreStill(bool saved) {
-  current = session.open() && session.restoreSettings(clipSettings) ? View::Preview : View::Error;
+bool restoreStill(bool saved) {
+  const bool warm = session.restoreStillFromClip(clipSettings);
+  const bool ok = warm || (session.open() && session.restoreSettings(clipSettings));
+  current = ok ? View::Preview : View::Error;
   feedbackStage = saved ? 7 : 6;
   feedbackAt = millis();
   invalidate();
+  return warm;
 }
 bool beginVideo() {
   if (current != View::Preview || tutorialCapture || clipActive || recorder.busy()) return false;
@@ -261,7 +297,10 @@ bool beginVideo() {
   clipStartedAt = millis();
   presentCue(sfx::kRecordingStart, "start");
   const uint32_t cueDoneAt = millis();
-  const bool hd = cameraSettings.capture != services::camera::CaptureResolution::Vga;
+  // BUG-3: lock video capture to 480p VGA 4:3 (~30 fps) for full sensor FOV parity with still photos,
+  // ignoring any persisted NVS override.
+  cameraSettings.capture = services::camera::CaptureResolution::Vga;
+  const bool hd = false;
   if (!session.beginClip(recorder, hd, microphone)) {
     recorder.close();
     clipActive = false;
@@ -277,12 +316,24 @@ void tick(uint32_t) {
   const uint32_t now = millis();
   if (clipActive) {
     if (!recorder.busy()) {
+      const uint32_t finishStart = millis();
       const bool saved = finishClip();
+      const uint32_t cueStart = millis();
       if (saved) presentCue(sfx::kRecordingStop, "stop");
-      restoreStill(saved);
+      const uint32_t restoreStart = millis();
+      const bool warm = restoreStill(saved);
+      const uint32_t doneAt = millis();
+      Serial.printf("[video-stop] stop_req_ms=%lu finish_ms=%lu cue_ms=%lu restore_ms=%lu warm=%u\n",
+                    (unsigned long)(videoStopReqAt ? finishStart - videoStopReqAt : 0u),
+                    (unsigned long)(cueStart - finishStart),
+                    (unsigned long)(restoreStart - cueStart),
+                    (unsigned long)(doneAt - restoreStart),
+                    warm ? 1u : 0u);
+      videoStopReqAt = 0;
     } else {
       if (!stopping && now - clipStartedAt >= services::camera::VideoRecording::kMaxDurationMs) {
         stopping = true;
+        videoStopReqAt = now;
         recorder.stop();
       }
       const uint32_t at = micros();
@@ -309,7 +360,7 @@ void tick(uint32_t) {
     if (hal::input::buttonADown() || hal::input::buttonCDown()) {
       shutterHeld = false;
       cancelTap = true;
-    } else if (hal::input::buttonBDown() && now - shutterPressedAt >= 1200u) {
+    } else if (hal::input::buttonBDown() && now - shutterPressedAt >= kVideoHoldMs) {
       shutterHeld = false;
       beginVideo();
       return;
@@ -339,6 +390,11 @@ void tick(uint32_t) {
     lastPreview = millis();
     invalidate();
   } else if (current == View::Preview && uint32_t(now - lastPreview) >= 1u) {
+    if (session.pollAsyncSaveFailure()) {
+      feedbackStage = 6;
+      feedbackAt = now;
+      invalidate();
+    }
     const uint32_t at = micros();
     if (session.preview(previewShouldAbort)) {
       previewDecodeUs = micros()-at; freshPreview = true; invalidate();
@@ -359,25 +415,38 @@ void shutterValue(char *text, size_t bytes) {
     snprintf(text, bytes, "Auto");
 }
 ui::ListItem settingsItem(int index, void *) {
-  static char label[64];
-  char shutter[20];
-  shutterValue(shutter, sizeof(shutter));
-  if (index == 0)
-    snprintf(label, sizeof(label), "Shutter  %s", shutter);
-  else if (index == 1)
-    snprintf(label, sizeof(label), "Color  %s",
-             cine::Session::colorName(session.colorMode()));
-  else if (index == 2)
-    snprintf(label, sizeof(label), "Video  %s", cameraSettings.capture == services::camera::CaptureResolution::Vga ? "480p" : "720p");
-  else if (index == 3)
-    snprintf(label, sizeof(label), "Microphone  %s", microphone ? "On" : "Off");
-  else
-    snprintf(label, sizeof(label), "Back to camera");
+  static char valueBuf[24];
   ui::ListItem item;
-  item.label = label;
   item.fg = fg;
-  item.opensScreen = index == 4;
+  item.iconSize = 20;
+  item.opensScreen = false;
   item.editing = menuEditing && index == settingsList.selected;
+  if (index == 0) {
+    shutterValue(valueBuf, sizeof(valueBuf));
+    item.label = "Shutter";
+    item.value = valueBuf;
+    item.icon = assets::menu_extra_icons::kShutter;
+    item.spinColor = ui::icon_motion::color::kRed;
+  } else if (index == 1) {
+    item.label = "Color";
+    item.value = cine::Session::colorName(session.colorMode());
+    item.icon = assets::menu_extra_icons::kColor;
+    item.spinColor = ui::icon_motion::color::kPurple;
+  } else if (index == 2) {
+    item.label = "Video";
+    item.value = "480p";
+    item.icon = assets::menu_extra_icons::kVideo;
+    item.spinColor = ui::icon_motion::color::kBlue;
+  } else if (index == 3) {
+    item.label = "Microphone";
+    item.value = microphone ? "On" : "Off";
+    item.icon = assets::menu_extra_icons::kMic;
+    item.spinColor = ui::icon_motion::color::kYellow;
+  } else {
+    item.label = "Back to camera";
+    item.icon = assets::menu_extra_icons::kBack;  // Returns: arrow, no caret.
+    item.spinColor = ui::icon_motion::color::kWhite;
+  }
   return item;
 }
 const char *clipCaption() {
@@ -419,7 +488,19 @@ void build(ui::scene::Scene &view, int16_t w, int16_t h) {
                     0xffff, 0, 1);
     return;
   }
-  view.addRect("cine.bg", {0, 38, w, (int16_t)(h - 38)}, bg);
+  if (current == View::Menu) {
+    view.addRect("cine.bg", {0, 0, w, h}, bg);
+    settingsList.totalItems = 5;
+    settingsList.visibleRows = 4;
+    settingsList.clampScroll();
+    settingsList.buildScene(view, 0, 0, w, h, settingsItem, nullptr, kUiSelBg, kUiSelFg, bg,
+                            muted, fg);
+    return;
+  }
+  // Opening sits between two full-panel views and flushes by itself, so it owns
+  // the whole panel; only the error view keeps the status bar.
+  const int16_t top = current == View::Opening ? 0 : 38;
+  view.addRect("cine.bg", {0, top, w, (int16_t)(h - top)}, bg);
   if (current == View::Opening) {
     view.addLabel("cine.opening", {8, 96, (int16_t)(w - 16), 44},
                   "Opening camera", fg, bg, 3, ui::scene::TextAlign::MiddleCenter);
@@ -430,12 +511,6 @@ void build(ui::scene::Scene &view, int16_t w, int16_t h) {
       snprintf(id, sizeof(id), "cine.opening.dot%d", i);
       view.addRect(id, {(int16_t)(w / 2 - 24 + i * 20), (int16_t)(157 - rise), 8, 8}, fg, 4);
     }
-    return;
-  }
-  if (current == View::Menu) {
-    settingsList.totalItems = 5;
-    settingsList.buildScene(view, 0, 38, w, h - 38, settingsItem, nullptr, kUiSelBg, kUiSelFg, bg,
-                            muted, fg);
     return;
   }
   view.addLabel("cine.title", {0, 55, w, 26}, "Camera", fg, bg, 2,
@@ -460,6 +535,16 @@ struct PreviewCanvas {
   }
 };
 void draw(TFT_eSprite &canvas) {
+  if (current == View::Menu) {
+    settingsList.totalItems = 5;
+    if (const auto band = menuState.draw(canvas, settingsList,
+            [](int i) { return settingsItem(i, nullptr); },
+            millis(), dirty)) {
+      hal::display::markDirtyRect(0, band.y0, 280, band.y1 - band.y0);
+    }
+    dirty = false;
+    return;
+  }
   if (!dirty)
     return;
   auto &view = ui::scene::scratchScene();
@@ -482,8 +567,9 @@ void draw(TFT_eSprite &canvas) {
   dirty = false;
 }
 AppPresentation presentation() {
-  return current == View::Preview ? AppPresentation{true, true, AppPresentation::StatusBar::Hidden}
-                                  : AppPresentation{};
+  return current != View::Error
+             ? AppPresentation{true, true, AppPresentation::StatusBar::Hidden}
+             : AppPresentation{};
 }
 
 void input(hal::input::InputEvent e) {
@@ -493,7 +579,10 @@ void input(hal::input::InputEvent e) {
     current = View::Menu;
     menuEditing = false;
     settingsList.totalItems = 5;
+    settingsList.visibleRows = 4;
     settingsList.selected = wheel.color() ? 1 : 0;
+    settingsList.clampScroll();
+    menuState = ui::menu_list::State{};
     invalidate();
     return;
   }
@@ -515,13 +604,16 @@ void input(hal::input::InputEvent e) {
         else if (settingsList.selected == 1)
           session.adjustColor(int(e.delta));
         else if (settingsList.selected == 2 && e.delta)
-          cameraSettings.capture = e.delta > 0 ? services::camera::CaptureResolution::Hd : services::camera::CaptureResolution::Vga;
+          cameraSettings.capture = services::camera::CaptureResolution::Vga;
         else if (settingsList.selected == 3 && e.delta)
           microphone = e.delta > 0;
         if (!session.status().open)
           current = View::Error;
-      } else
+      } else {
+        settingsList.totalItems = 5;
+        settingsList.visibleRows = 4;
         settingsList.scroll(e.delta);
+      }
       invalidate();
     } else if (ui::nav::isEnterTap(e)) {
       if (settingsList.selected == 4) {
@@ -531,8 +623,10 @@ void input(hal::input::InputEvent e) {
         else
           begin();
       } else {
-        if (menuEditing && settingsList.selected == 2)
+        if (menuEditing && settingsList.selected == 2) {
+          cameraSettings.capture = services::camera::CaptureResolution::Vga;
           cameraSettings.save(services::camera::Setting::Capture);
+        }
         menuEditing = !menuEditing;
       }
       invalidate();
@@ -583,9 +677,15 @@ void shutterInput(hal::input::InputEvent e) {
   if (clipActive) {
     shutterHeld = false;
     if (e.type == ET::ButtonB_Tap && !stopping) {
+      services::vibration::suppressInputFeedback();
+      if (services::vibration::hapticsEnabled())
+        services::vibration::playEffect(core::haptic::catalog::scroll);
       stopping = true;
+      videoStopReqAt = millis();
       recorder.stop();
       invalidate();
+      draw(hal::display::canvas());
+      hal::display::flush();
     }
     return;
   }

@@ -1,9 +1,23 @@
 #include "hal/hal_imu.h"
 
+#include <Arduino.h>
+#include <SPI.h>
 #include <Wire.h>
+// STM32duino's LSM6DSL driver defines `typedef unsigned int u32_t` unless
+// __ARCHDEP__TYPES is defined, which conflicts with lwIP's `uint32_t u32_t`
+// under GCC 14 Xtensa where uint32_t is unsigned long.
+#ifndef __ARCHDEP__TYPES
+#define __ARCHDEP__TYPES
+typedef int32_t i32_t;
+typedef int16_t i16_t;
+typedef int8_t i8_t;
+#endif
+#include <LSM6DSLSensor.h>
+#include <atomic>
 #include <stdlib.h>
 
 #include "Pins.h"
+#include "hal/hal_bus.h"
 
 namespace hal {
 namespace imu {
@@ -11,6 +25,26 @@ namespace imu {
 static LSM6DSLSensor* s_imu        = nullptr;
 static bool           s_pedoEnabled = false;
 static uint8_t        s_gyroUsers   = 0;
+static std::atomic<bool> s_gyroFifoActive{false};
+
+namespace {
+struct Wire1Guard {
+  bool locked = false;
+  explicit Wire1Guard(uint32_t timeoutMs = 50u) {
+    if (!hal::bus::isWire1PausedForCamera()) {
+      locked = hal::bus::lockI2c(pdMS_TO_TICKS(timeoutMs));
+      if (locked && hal::bus::isWire1PausedForCamera()) {
+        hal::bus::unlockI2c();
+        locked = false;
+      }
+    }
+  }
+  ~Wire1Guard() {
+    if (locked) hal::bus::unlockI2c();
+  }
+  explicit operator bool() const { return locked; }
+};
+}  // namespace
 
 // Sensor correction (gyro bias, accel offset/scale) installed by the
 // calibration service. Copied under a spinlock so a reader never sees a torn
@@ -45,6 +79,8 @@ static uint32_t s_tapLastEventMs = 0;
 
 bool init() {
   if (s_imu) return true;
+  Wire1Guard guard(150u);
+  if (!guard) return false;
   // Rev-4 assembled N16R8 hardware places the LSM6DSL on the accessory bus
   // (GPIO4/5), and SA0 is high so it answers at 0x6B. The rail is not usable
   // until board_bringup enables VSYS; services::init() calls us afterward.
@@ -118,6 +154,8 @@ bool isReady() { return s_imu != nullptr; }
 bool acquireGyroscope() {
   // A missed boot probe must not disable every motion game until reboot.
   if (!init()) return false;
+  Wire1Guard guard(100u);
+  if (!guard) return false;
   if (s_gyroUsers > 0) {
     ++s_gyroUsers;
     return true;
@@ -137,6 +175,8 @@ bool acquireGyroscope() {
 
 void releaseGyroscope() {
   if (!s_imu || s_gyroUsers == 0) return;
+  Wire1Guard guard(100u);
+  if (!guard) return;
   --s_gyroUsers;
   if (s_gyroUsers == 0) {
     s_imu->Disable_G();
@@ -148,6 +188,8 @@ bool isGyroscopeEnabled() { return s_gyroUsers > 0; }
 
 bool readRawAxes(int32_t accel[3], int32_t gyro[3]) {
   if (!s_imu) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   if (s_imu->Get_X_Axes(accel) != LSM6DSL_STATUS_OK) return false;
   if (s_imu->Get_G_Axes(gyro)  != LSM6DSL_STATUS_OK) return false;
   return true;
@@ -171,6 +213,8 @@ bool readAcceleration(int32_t accel[3]) {
 
 static bool readRawAcceleration(int32_t accel[3]) {
   if (!s_imu) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   // The bundled STM32duino IO_Read reports success even on short I2C reads.
   // Check both transactions so the UI can back off without ingesting garbage.
   // CTRL1_XL FS bits: 00=2g, 01=16g, 10=4g, 11=8g (datasheet section 9.11).
@@ -213,18 +257,31 @@ static bool fifoWrite(uint8_t reg, uint8_t value) {
 
 bool startGyroFifo() {
   if (!s_imu || s_gyroUsers == 0) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   // Bypass (clears it), gyro in the FIFO undecimated with no accel, then continuous mode at 104 Hz.
-  return fifoWrite(0x0A, 0x00) && fifoWrite(0x08, 0x08) && fifoWrite(0x0A, (0x4 << 3) | 0x6);
+  const bool ok = fifoWrite(0x0A, 0x00) && fifoWrite(0x08, 0x08) && fifoWrite(0x0A, (0x4 << 3) | 0x6);
+  if (ok) s_gyroFifoActive.store(true, std::memory_order_release);
+  return ok;
 }
 
 void stopGyroFifo() {
+  s_gyroFifoActive.store(false, std::memory_order_release);
   if (!s_imu) return;
+  Wire1Guard guard(50u);
+  if (!guard) return;
   fifoWrite(0x0A, 0x00);
   fifoWrite(0x08, 0x00);
 }
 
+bool isGyroFifoActive() {
+  return s_gyroFifoActive.load(std::memory_order_acquire);
+}
+
 int readGyroFifo(int32_t outMdps[][3], int maxSamples) {
   if (!s_imu) return -1;
+  Wire1Guard guard(50u);
+  if (!guard) return -1;
   uint8_t st[4] = {};
   if (!fifoRead(0x3A, st, 4)) return -1;
   unsigned words = st[0] | ((unsigned)(st[1] & 0x07) << 8);
@@ -272,6 +329,8 @@ int readGyroFifo(int32_t outMdps[][3], int maxSamples) {
 
 bool setAccelDataReadyInterrupt(bool enabled) {
   if (!s_imu) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   return LSM6DSL_ACC_GYRO_W_DRDY_XL_on_INT1(
              (void*)s_imu,
              enabled ? LSM6DSL_ACC_GYRO_INT1_DRDY_XL_ENABLED
@@ -283,6 +342,8 @@ bool setAccelDataReadyInterrupt(bool enabled) {
 bool enableStepCounter() {
   if (!s_imu) return false;
   if (s_pedoEnabled) return true;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   // Fallback: init() failed to enable pedometer (rare).  Enable_Pedometer()
   // forces ODR → 26 Hz, so restore 416 Hz afterward for wake-up detection.
   if (s_imu->Enable_Pedometer() != LSM6DSL_STATUS_OK) return false;
@@ -296,6 +357,8 @@ bool enableStepCounter() {
 bool disableStepCounter() {
   if (!s_imu) return false;
   if (!s_pedoEnabled) return true;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   if (s_imu->Disable_Pedometer() != LSM6DSL_STATUS_OK) return false;
   s_pedoEnabled = false;
   return true;
@@ -305,11 +368,15 @@ bool isStepCounterEnabled() { return s_pedoEnabled; }
 
 bool getStepCount(uint16_t* outSteps) {
   if (!s_imu || !outSteps) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   return s_imu->Get_Step_Counter(outSteps) == LSM6DSL_STATUS_OK;
 }
 
 bool resetStepCounter() {
   if (!s_imu) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   return s_imu->Reset_Step_Counter() == LSM6DSL_STATUS_OK;
 }
 
@@ -318,6 +385,8 @@ bool resetStepCounter() {
 bool pollTap(uint32_t nowMs) {
   if (!s_imu) return false;
   if ((uint32_t)(nowMs - s_tapLastEventMs) < kTapDebounceMs) return false;
+  Wire1Guard guard(50u);
+  if (!guard) return false;
   uint8_t src = 0;
   if (s_imu->ReadReg(LSM6DSL_ACC_GYRO_TAP_SRC, &src) != LSM6DSL_STATUS_OK) return false;
   if (!(src & 0x20)) return false;  // SINGLE_TAP = bit 5
@@ -336,6 +405,8 @@ bool setSleepMode(bool asleep) {
   if (!s_imu) return false;
   if (asleep == s_sleepMode) return true;
   if (asleep && s_gyroUsers > 0) return false;
+  Wire1Guard guard(100u);
+  if (!guard) return false;
   uint8_t ctrl6 = 0;
   if (s_imu->ReadReg(kCtrl6C, &ctrl6) != LSM6DSL_STATUS_OK) return false;
   ctrl6 = asleep ? (uint8_t)(ctrl6 | kXlHmModeOff) : (uint8_t)(ctrl6 & ~kXlHmModeOff);

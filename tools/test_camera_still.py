@@ -30,6 +30,7 @@ void delay(unsigned);uint32_t millis();
     write('Pins.h','constexpr int SDA_PIN=1,SCL_PIN=2;')
     write('Wire.h','struct FakeWire {void end(){}void begin(int,int){}};extern FakeWire Wire;')
     write('services/background_network.h','#include <stdint.h>\nnamespace services {namespace background_network {void requestPeripheralIo();bool peripheralIoReady();bool suspendForPeripheralIo(uint32_t);void resumeAfterPeripheralIo();}}')
+    write('services/net_actor.h','#pragma once\nnamespace services {namespace net_actor {inline void wake(){}}}')
     write('main.cpp',r'''
 #include "services/camera_session.h"
 #include <Arduino.h>

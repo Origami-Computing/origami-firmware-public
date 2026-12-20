@@ -211,10 +211,7 @@ static void uploadSelected() {
         const char* name=strrchr(file.path,'/');
         const auto view=queue.view(name?name+1:file.path);
         if(view.count && !strcasecmp(view.item.filePath,file.path)){
-            if(view.item.status==QSTATUS_FAILED && queue.forceSend(view.item.id)!=UploadQueue::ForceResult::Scheduled){
-                uploadFailed("Queue busy, try again"); return;
-            }
-            queued(view.item.status==QSTATUS_FAILED ? "Added  to  upload  queue" : "Already  in  upload  queue"); return;
+            queued("Already  in  upload  queue"); return;
         }
         if(queue.enqueue("image",file.path,"image/jpeg",false)){ queued("Added  to  upload  queue"); return; }
         uploadFailed("Cannot queue photo"); return;
@@ -235,6 +232,15 @@ static void uploadSelected() {
 // Draw
 // ---------------------------------------------------------------------------
 
+// Videos wait for Wi-Fi or a charger by upload policy (services::uploads).
+static const char* videoHoldText() {
+    switch (services::uploads::routing().videoHold) {
+        case services::uploads::VideoHold::Wifi: return "Waits  for  Wi-Fi";
+        case services::uploads::VideoHold::Charger: return "Waits  for  charger";
+        default: return nullptr;
+    }
+}
+
 static void drawSheet(TFT_eSprite& canvas, view::Bounds s, bool full) {
     view::SheetRow rows[4];
     for (int i = 0; i < s_m.sheet.count; ++i) {
@@ -246,7 +252,8 @@ static void drawSheet(TFT_eSprite& canvas, view::Bounds s, bool full) {
     }
     const view::SheetModel model{current().video ? "Video" : "Photo", s_m.index + 1, s_m.count, !s_offerUpload,
                                  s_deleteFailed ? "Cannot delete" : s_uploadError,
-                                 rows, s_m.sheet.count, s_m.row};
+                                 rows, s_m.sheet.count, s_m.row,
+                                 current().video && s_offerUpload ? videoHoldText() : nullptr};
     view::sheet(canvas, s, model, full);
 }
 
@@ -397,16 +404,21 @@ static void onDraw(TFT_eSprite& canvas) {
     // Bottom caption: capture date and time (photos with EXIF), plus the
     // duration for videos. The queued notice takes this spot while shown.
     char date[20] = "", clock[12] = "", duration[12] = "";
+    const char* hold = nullptr;
     if (!video && rendered && s_preview.jpeg()) captureCaption(s_preview.jpeg(), s_preview.jpegBytes(), date, clock);
     if (video && rendered) {
         const uint32_t seconds = (s_thumbnail.durationMs() + 999) / 1000;
         snprintf(duration, sizeof duration, "%lu:%02lu", (unsigned long)(seconds / 60), (unsigned long)(seconds % 60));
+        // A held video names its wait (receipt lookup only while a hold applies).
+        hold = videoHoldText();
+        if (hold && services::gallery_receipt::confirmed(path)) hold = nullptr;
     }
     strlcpy(s_captionDate, date, sizeof s_captionDate);
     if (notice) view::notice(canvas, s, s_notice, true);
     else {
-        const char* parts[] = {date, clock, duration};
-        view::dateCaption(canvas, s, parts, 3);
+        const char* parts[] = {date, clock, duration, hold};
+        const uint16_t inks[] = {view::kWhite, view::kWhite, view::kWhite, view::kMuted};
+        view::dateCaption(canvas, s, parts, 4, inks);
     }
     if (s_m.overlay()) drawOverlay(canvas, s, true);
     s_overlayFull = false;

@@ -32,7 +32,7 @@ struct AppPresentation {
                               StatusBar bar = StatusBar::Default,
                               void (*overlay)(TFT_eSprite&) = nullptr)
         : contentUsesStatusArea(usesStatusArea), hideAppOverlays(hidesOverlays),
-          statusBar(bar), drawOverlay(overlay) {}
+          statusBar(bar), drawOverlay(overlay), statusBarOpacity(255) {}
 
     bool contentUsesStatusArea;
     bool hideAppOverlays;
@@ -42,6 +42,10 @@ struct AppPresentation {
      * system screens always suppress them. Must not navigate or alter policy.
      * Renderer retains responsibility for framebuffer versus direct painting. */
     void (*drawOverlay)(TFT_eSprite&);
+    /** Default bar only: lets a view bring the bar in with its own content.
+     * 0 leaves the strip to the view, 1..254 blends the bar over the pixels the
+     * view painted there this frame, 255 is the ordinary cached bar. */
+    uint8_t statusBarOpacity;
 };
 
 struct App {

@@ -21,6 +21,16 @@ STRINGS = re.compile(LITERAL, re.DOTALL)
 INCLUDE_PREFIX = re.compile(r'^[ \t]*#[ \t]*include[ \t]*$')
 PROTECTED = {'core', 'services', 'sfx'}
 PRESENTATION = {'apps', 'ui', 'scene'}
+NAV_FILES = {Path('src/nav_handler.cpp'), Path('include/nav_handler.h')}
+
+# Frozen pre-V1.1 legacy services -> widgets direct includes outside F05 scope
+# (background_network.cpp is retired in F09; agent_inbox/phone_link decoupled separately).
+# Zero new services -> widgets edges and zero include/services/* -> widgets edges are allowed.
+LEGACY_SERVICES_TO_WIDGETS_ALLOWLIST: frozenset[tuple[Path, Path]] = frozenset({
+    (Path('src/services/agent_inbox.cpp'), Path('include/widgets/launch.h')),
+    (Path('src/services/background_network.cpp'), Path('include/widgets/sync.h')),
+    (Path('src/services/phone_link.cpp'), Path('include/widgets/storage.h')),
+})
 
 
 @dataclass(frozen=True)
@@ -34,10 +44,26 @@ def area(path: Path) -> str:
     return path.parts[1] if len(path.parts) > 2 and path.parts[0] in {'src', 'include'} else ''
 
 
-def forbidden(origin: Path, target: Path) -> bool:
+def forbidden(
+    origin: Path,
+    target: Path,
+    *,
+    direct: bool = False,
+    allow_legacy_services_widgets: bool = True,
+) -> bool:
+    if origin in NAV_FILES:
+        return area(target) == 'apps'
     if area(target) in PRESENTATION or target in {
         Path('include/app.h'), Path('include/nav_handler.h'), Path('src/nav_handler.cpp')
     }:
+        return True
+    if area(target) == 'widgets':
+        if (
+            allow_legacy_services_widgets
+            and direct
+            and (origin, target) in LEGACY_SERVICES_TO_WIDGETS_ALLOWLIST
+        ):
+            return False
         return True
     return area(origin) == 'core' and (
         area(target) == 'services' or target == Path('include/services.h')
@@ -80,9 +106,14 @@ def include_graph(root: Path) -> dict[Path, list[Edge]]:
     return graph
 
 
-def violations(graph: dict[Path, list[Edge]]) -> list[tuple[Path, list[Edge]]]:
+def violations(
+    graph: dict[Path, list[Edge]],
+    *,
+    allow_legacy_services_widgets: bool = True,
+) -> list[tuple[Path, list[Edge]]]:
     failures = []
-    for origin in sorted(p for p in graph if area(p) in PROTECTED):
+    origins = sorted(p for p in graph if area(p) in PROTECTED or p in NAV_FILES)
+    for origin in origins:
         pending = deque([(origin, [])])
         visited = {origin}
         while pending:
@@ -92,29 +123,48 @@ def violations(graph: dict[Path, list[Edge]]) -> list[tuple[Path, list[Edge]]]:
                     continue
                 visited.add(edge.target)
                 path = chain+[edge]
-                if forbidden(origin, edge.target):
+                if forbidden(
+                    origin,
+                    edge.target,
+                    direct=(len(path) == 1),
+                    allow_legacy_services_widgets=allow_legacy_services_widgets,
+                ):
                     failures.append((origin, path))
                 else:
                     pending.append((edge.target, path))
     return failures
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=ROOT)
-    args = parser.parse_args()
+    parser.add_argument(
+        '--strict-services-widgets',
+        action='store_true',
+        default=False,
+        help='Disable the frozen pre-V1.1 legacy services -> widgets allowlist',
+    )
+    args = parser.parse_args(argv)
     graph = include_graph(args.root)
     protected = [p for p in graph if area(p) in PROTECTED]
-    if not protected:
-        parser.error('No core/services/sfx source files found; check --root')
-    failures = violations(graph)
+    nav_files = [p for p in graph if p in NAV_FILES]
+    if not protected and not nav_files:
+        parser.error('No core/services/sfx or nav_handler source files found; check --root')
+    failures = violations(
+        graph,
+        allow_legacy_services_widgets=not args.strict_services_widgets,
+    )
     for origin, chain in failures:
         print(f'ERROR {origin}: forbidden include dependency')
         for edge in chain:
             print(f'  {edge.source}:{edge.line} -> {edge.target}')
     if failures:
         return 1
-    print(f'PASS {len(protected)} core/services/SFX files: no presentation imports; core has no service imports (including transitive project headers)')
+    print(
+        f'PASS {len(protected)} core/services/SFX + {len(nav_files)} nav files: '
+        'no presentation/widget inversions, no nav->apps imports, core has no service imports '
+        '(including transitive project headers)'
+    )
     return 0
 
 

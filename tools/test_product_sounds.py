@@ -86,4 +86,69 @@ for name in NAMES:
     err = max(abs(a - b) for a, b in zip(got, ref))
     assert peak > 0.005, (name, peak)
     assert err <= peak * 0.02 + 1e-5, (name, err, peak)
-print('PASS product sounds: all nine recipes match the reference renderer within 2% of peak; short form never longer')
+
+# Also exercise production src/sfx/product_sounds.cpp for 0% mute (no TX/session open)
+# and normalized kTargetPeak (0.50f, never 0.90f) under ASan/UBSan.
+play_test = r'''
+#include "sfx/product_sounds.h"
+#include "hal/hal_audio.h"
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
+SerialLog Serial;
+uint32_t millis() { return 1000; }
+uint32_t esp_random() { return 3000; }
+int g_volBp = 0;
+hal::audio::OutputRoute g_route = hal::audio::OutputRoute::SpeakerOnly;
+unsigned g_sessions = 0, g_writes = 0, g_finishes = 0;
+std::vector<int16_t> g_out;
+namespace core { namespace memory { void* allocPsram(const char*, size_t n) { return malloc(n); } } }
+namespace hal { namespace audio {
+OutputRoute getEffectiveOutputRoute() { return g_route; }
+bool micReady() { return false; }
+int txWrite(const int16_t* p, size_t n, size_t* w, unsigned) { ++g_writes; g_out.insert(g_out.end(), p, p + n); *w = n * 2; return 0; }
+bool txFinishBuffer(unsigned) { ++g_finishes; return true; }
+}}
+namespace sfx {
+int scaledVolumeBasisPoints() { return g_volBp; }
+bool beginPlaybackSession() { ++g_sessions; return true; }
+void notePlaybackActivity(uint32_t) {}
+}
+int main() {
+  // 0% mute: returns true immediately without opening playback session or writing I2S TX.
+  g_volBp = 0;
+  assert(sfx::product::play(sfx::product::Sound::TalkStart));
+  assert(g_sessions == 0 && g_writes == 0 && g_out.empty());
+  // Speaker 100% (2000 bp) -> normalized to kSpeakerTargetPeak = 0.50f -> peak ~0.10 * 32767 = 3276.
+  g_route = hal::audio::OutputRoute::SpeakerOnly;
+  g_volBp = 2000;
+  assert(sfx::product::play(sfx::product::Sound::TalkStart));
+  assert(g_sessions == 1 && g_writes > 0 && g_finishes == 1);
+  int peak = 0;
+  for (int16_t s : g_out) { int a = s < 0 ? -s : s; if (a > peak) peak = a; }
+  assert(peak >= 3100 && peak <= 3400); // 0.50 * 0.20 * 32767 = 3276 (never 0.90 -> 5898!)
+  // Headphone 100% (3000 bp) -> normalized to kHeadphoneTargetPeak = 0.28f -> peak ~2752 (matches UI tick, never blasts).
+  g_out.clear();
+  g_route = hal::audio::OutputRoute::HeadphonesOnly;
+  g_volBp = 3000;
+  assert(sfx::product::play(sfx::product::Sound::WaterDrop));
+  int hpPeak = 0;
+  for (int16_t s : g_out) { int a = s < 0 ? -s : s; if (a > hpPeak) hpPeak = a; }
+  assert(hpPeak >= 2600 && hpPeak <= 2900); // 0.28 * 0.30 * 32767 = 2752
+  return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d)
+    (p / 'hal').mkdir(); (p / 'core').mkdir()
+    (p / 'Arduino.h').write_text('#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#define ESP_OK 0\n#define pdMS_TO_TICKS(x) (x)\nstruct SerialLog { template<class...A> void printf(const char*, A...) {} }; extern SerialLog Serial;\nuint32_t millis();\n')
+    (p / 'esp_random.h').write_text('#pragma once\n#include <stdint.h>\nuint32_t esp_random();\n')
+    (p / 'core/memory.h').write_text('#pragma once\n#include <stddef.h>\nnamespace core { namespace memory { void* allocPsram(const char*, size_t); } }\n')
+    (p / 'hal/hal_audio.h').write_text('#pragma once\n#include <Arduino.h>\nnamespace hal { namespace audio { enum class OutputRoute { Both, SpeakerOnly, HeadphonesOnly, Auto }; OutputRoute getEffectiveOutputRoute(); bool micReady(); int txWrite(const int16_t*, size_t, size_t*, unsigned); bool txFinishBuffer(unsigned); } }\n')
+    (p / 't.cpp').write_text(play_test)
+    subprocess.run(['c++', '-std=c++17', '-fsanitize=address,undefined', '-I' + str(p), '-I' + str(ROOT / 'include'),
+                    str(ROOT / 'src/sfx/product_sounds.cpp'), str(p / 't.cpp'), '-o', str(p / 't')], check=True)
+    subprocess.run([str(p / 't')], check=True)
+print('PASS product sounds: all nine recipes match reference within 2% of peak, 0% mute skips TX, normalized kTargetPeak=0.50')

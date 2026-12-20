@@ -1,4 +1,5 @@
 #include "ui/agent_overlays.h"
+#include "ui/agent_conversation.h"
 #include "ui/safe_area_draw.h"
 
 #include <Arduino.h>
@@ -83,18 +84,30 @@ void paintThinkingScreen(TFT_eSPI& tft, int topY) {
                              agent_layout::kThinkingY, tft.width(), 1, kUiFg, kUiBg);
 }
 
-void paintKamiNotice(TFT_eSPI& tft,apps::agent::notice::Kind kind,int topY){
+void paintKamiNotice(TFT_eSPI& tft,apps::agent::notice::Kind kind,int topY,bool onboardingTalk){
     using namespace apps::agent::notice;
+    // Two eye sizes only and no boxes: the Home eyes with the message centred
+    // under them; onboarding keeps its footer, so the small eyes sit above.
     hal::display::clearContentArea(kUiBg);
-    ui::kami_dialogue::drawAvatar(tft,26,topY+2,true,"neutral");
-    ui::pixel_dialogue::draw(tft,{22,78,236,136},kUiFg,kUiBg);
-    ui::text::wrappedSized(tft,message(kind),36,90,208,5,kUiFg,kUiBg,2);
-    const char* hint=needsWifi(kind)?"A Back   B Wi-Fi":kind==Kind::Auth?"A Back   B Settings":"A Back   A+B Retry";
-    centered(tft,hint,224,kUiFg,kUiBg,1);
+    // Errors look worried; connection progress stays neutral.
+    const auto* look=ui::eye_rig::preset(emotion(kind));
+    const auto& pose=(look?look:&ui::eye_rig::kPresets[0])->pose;
+    if(onboardingTalk){
+        ui::agent_conversation::smallEyes(tft,pose);
+        ui::agent_conversation::onboardingTalkNoticeBox(tft,message(kind));
+        hal::display::markDirty(topY,tft.height()-topY);
+        return;
+    }
+    // Painted once per notice, so the Home eyes take the look immediately.
+    if(ui::home_eyes::isLoaded())ui::home_eyes::setEmotion(emotion(kind),true);
+    if(!ui::home_eyes::isLoaded()||!ui::home_eyes::drawConversationEyes(tft,0,0,millis(),false,ui::agent_conversation::noticeTextTop)){
+        ui::eye_rig::drawRaster(tft,14,42,252,150,pose,1,kUiBg,88,0,0,false,255,0,-1,ui::eye_rig::kHomeSpacing,1);
+    }
+    ui::agent_conversation::noticeText(tft,title(kind),message(kind),hint(kind));
     hal::display::markDirty(topY,tft.height()-topY);
 }
-void paintKamiError(TFT_eSPI& tft,const char* err,int topY){
-    paintKamiNotice(tft,apps::agent::notice::classify(err,true),topY);
+void paintKamiError(TFT_eSPI& tft,const char* err,int topY,bool onboardingTalk){
+    paintKamiNotice(tft,apps::agent::notice::classify(err,true),topY,onboardingTalk);
 }
 
 }  // namespace ui

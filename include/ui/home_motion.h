@@ -8,6 +8,9 @@ namespace ui { namespace home_motion {
 inline float limit(float v,float a,float b){return v<a?a:v>b?b:v;}
 inline float ease(float v){v=limit(v,0,1);return v*v*(3-2*v);}
 struct Model {
+ // Vertical rest point and travel (pixels). Home lifts and narrows them while a
+ // readout occupies the band under the eyes; the defaults are the full range.
+ float restY=0,minY=-23.25f,maxY=23.25f;
  float x=0,y=0,vx=0,vy=0,gazeX=0,gazeY=0;
  float roll=0,pitch=0,omega=0,pitchRate=0,agitation=0,loose=0,recovery=0,squeeze=0;
  float now=0,lastMove=0,lastImpact=0,squeezeUntil=-10;
@@ -40,11 +43,11 @@ struct Model {
   for(float left=dt;left>0;){float h=fminf(left,1.f/240);left-=h;
    float ix=coupling*limit(alpha*(y-65)+omega*omega*x+2*omega*vy,-5000,5000);
    float iy=coupling*limit(-alpha*x+omega*omega*(y-65)-2*omega*vx+pa*22,-5000,5000);
-   vx+=(fx+ix-stiffness*x-drag*vx)*h;vy+=(fy+iy-stiffness*y-drag*vy)*h;
+   vx+=(fx+ix-stiffness*x-drag*vx)*h;vy+=(fy+iy-stiffness*(y-restY)-drag*vy)*h;
    x+=vx*h;y+=vy*h;
    for(int axis=0;axis<2;++axis){float& p=axis?y:x;float& v=axis?vy:vx;float& tangent=axis?vx:vy;
-    const float bound=axis?23.25f:26.5f;
-    if(fabsf(p)>bound){bool outward=p*v>0;p=limit(p,-bound,bound);if(outward){float speed=fabsf(v);
+    const float lo=axis?minY:-26.5f,hi=axis?maxY:26.5f;
+    if(p<lo||p>hi){bool outward=p>hi?v>0:v<0;p=limit(p,lo,hi);if(outward){float speed=fabsf(v);
      if(!landed&&speed>25){landed=true;contact=true;lastImpact=now;}
      v=speed>55?-v*((.55f+.1f*loose)*(1-recovery)+.25f*recovery):0;
      tangent=copysignf(fmaxf(0,fabsf(tangent)-speed*.65f*(1-loose)),tangent);
@@ -56,10 +59,10 @@ struct Model {
   if(squeeze==0&&loose<.1f&&quiet>5.f&&hypotf(vx,vy)<5){
    float t=quiet-5.f,phase=fmodf(t,7.f),amount=phase<.65f?ease(phase/.65f):phase<2.65f?1:1-ease((phase-2.65f)/.8f);
    const float looks[4][2]={{4,-3},{-3,3},{2,4},{-4,-2}};int i=(int)(t/7.f)%4;
-   tx=limit(x+looks[i][0]*amount,-26.5f,26.5f)-x;ty=limit(y+looks[i][1]*amount,-23.25f,23.25f)-y;
+   tx=limit(x+looks[i][0]*amount,-26.5f,26.5f)-x;ty=limit(y+looks[i][1]*amount,minY,maxY)-y;
   }
   float g=1-expf(-dt/.12f);gazeX+=(tx-gazeX)*g;gazeY+=(ty-gazeY)*g;
-  gazeX=limit(gazeX,-26.5f-x,26.5f-x);gazeY=limit(gazeY,-23.25f-y,23.25f-y);
+  gazeX=limit(gazeX,-26.5f-x,26.5f-x);gazeY=limit(gazeY,minY-y,maxY-y);
  }
 };
 }}

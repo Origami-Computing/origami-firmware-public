@@ -25,6 +25,7 @@ struct Result {
  * manifest before removing the SD file. Hold an enqueue exclusion through file
  * removal. Failed queue persistence does not permit deletion; queue cleanup in
  * RAM is not rolled back. The queue service must initialize successfully.
+ * The media's receipt is removed last. Failing to remove it is logged only.
  * Returns true when the file was removed or was already missing.
  */
 bool deleteFile(const char* path, Result* result = nullptr);

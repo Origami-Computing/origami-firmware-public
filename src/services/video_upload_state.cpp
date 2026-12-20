@@ -1,4 +1,5 @@
 #include "services/video_upload_state.h"
+#include "services/outbox.h"
 #include "hal/hal_sd.h"
 #include <esp_heap_caps.h>
 #include <new>
@@ -24,11 +25,11 @@ bool binding(const core::secrets::BackendConfig& backend,char (&out)[65]) {
     if(legacy)for(size_t i=0;i<keyBytes;++i)if(key[i]>='A'&&key[i]<='F')key[i]+=32;
     static const char domain[]="origami-video-account-v1";
     uint8_t digest[32];mbedtls_sha256_context hash;mbedtls_sha256_init(&hash);
-    const bool ok=mbedtls_sha256_starts_ret(&hash,0)==0&&
-        mbedtls_sha256_update_ret(&hash,reinterpret_cast<const uint8_t*>(domain),sizeof(domain))==0&&
-        mbedtls_sha256_update_ret(&hash,reinterpret_cast<const uint8_t*>(backend.url),urlBytes+1)==0&&
-        mbedtls_sha256_update_ret(&hash,reinterpret_cast<const uint8_t*>(key),keyBytes+1)==0&&
-        mbedtls_sha256_finish_ret(&hash,digest)==0;
+    const bool ok=mbedtls_sha256_starts(&hash,0)==0&&
+        mbedtls_sha256_update(&hash,reinterpret_cast<const uint8_t*>(domain),sizeof(domain))==0&&
+        mbedtls_sha256_update(&hash,reinterpret_cast<const uint8_t*>(backend.url),urlBytes+1)==0&&
+        mbedtls_sha256_update(&hash,reinterpret_cast<const uint8_t*>(key),keyBytes+1)==0&&
+        mbedtls_sha256_finish(&hash,digest)==0;
     mbedtls_sha256_free(&hash);
     if(!ok)return false;
     static const char hex[]="0123456789abcdef";
@@ -36,34 +37,23 @@ bool binding(const core::secrets::BackendConfig& backend,char (&out)[65]) {
     out[64]=0;return true;
 }
 namespace {
-constexpr size_t kBytes=1536,kHeader=16;
-constexpr const char* kDirectory="/upload_queue/video";
-struct Work { uint8_t bytes[kBytes]; Resume candidate,selected; };
+struct Work {
+    Resume candidate, selected;
+    outbox::VideoResumeData raw;
+};
 struct Scratch {
     Work* value;
     Scratch():value(static_cast<Work*>(heap_caps_malloc(sizeof(Work),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT))) {if(value)new(value) Work;}
     ~Scratch(){if(value){value->~Work();heap_caps_free(value);}}
 };
-bool pathFor(const char* id,unsigned slot,char* path,size_t capacity) {
+bool validQueueId(const char* id) {
     if(!id)return false;
     const size_t n=strnlen(id,kQueueIdCapacity);if(!n||n>=kQueueIdCapacity)return false;
     for(size_t i=0;i<n;++i) {
         const char c=id[i];
         if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||(c=='.'&&i>0)))return false;
     }
-    const int used=snprintf(path,capacity,"%s/%s.%u",kDirectory,id,slot);
-    return used>0&&size_t(used)<capacity;
-}
-uint32_t get32(const uint8_t* p) {return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
-void put32(uint8_t* p,uint32_t n) {for(unsigned i=0;i<4;++i)p[i]=uint8_t(n>>(i*8));}
-uint32_t checksum(const uint8_t* p,size_t n) {
-    uint32_t crc=~0u;
-    for(size_t i=0;i<n;++i) {
-        // Stored checksum bytes are zeroed for the calculation.
-        crc^=i>=12&&i<16?0:p[i];
-        for(unsigned bit=0;bit<8;++bit)crc=(crc>>1)^((crc&1)?0xedb88320u:0);
-    }
-    return ~crc;
+    return true;
 }
 bool hash(const char* text,size_t capacity) {
     if(strnlen(text,capacity)!=64)return false;
@@ -77,7 +67,6 @@ bool valid(const Resume& r) {
         strnlen(r.endpoint,sizeof(r.endpoint))>=sizeof(r.endpoint)||
         strnlen(r.location,sizeof(r.location))>=sizeof(r.location))return false;
     if(!r.media.bytes) {
-        // Validate the name with the same contract as a finalized identity.
         Identity nameOnly=r.media;nameOnly.bytes=1;
         memset(nameOnly.sha256,'0',64);nameOnly.sha256[64]=0;
         return !r.media.sha256[0]&&validIdentity(nameOnly)&&!r.session[0]&&!r.generation&&!r.endpoint[0]&&!r.location[0];
@@ -89,7 +78,6 @@ bool valid(const Resume& r) {
     core::video_upload::detail::Url endpoint;
     if(!core::video_upload::detail::url(r.endpoint,endpoint)||strcmp(endpoint.path,"/storage/v1/upload/resumable/sign"))return false;
     if(!r.location[0])return true;
-    // Persist canonical absolute URLs, never relative or signed query URLs.
     core::video_upload::detail::Url location;
     if(!core::video_upload::detail::url(r.location,location)||strcmp(endpoint.host,location.host)||endpoint.port!=location.port)return false;
     const size_t n=strlen(endpoint.path);
@@ -107,67 +95,43 @@ bool same(const Resume& a,const Resume& b) {
         !strcmp(a.media.sha256,b.media.sha256)&&!strcmp(a.backendBinding,b.backendBinding)&&
         !strcmp(a.session,b.session)&&!strcmp(a.endpoint,b.endpoint)&&!strcmp(a.location,b.location);
 }
-template<size_t N> bool pack(uint8_t* bytes,size_t& at,const char (&text)[N]) {
-    const size_t n=strnlen(text,N);if(n>=N||at+2+n>kBytes)return false;
-    bytes[at++]=uint8_t(n);bytes[at++]=uint8_t(n>>8);memcpy(bytes+at,text,n);at+=n;return true;
+void fromOutbox(const outbox::VideoResumeData& src, Resume& dst) {
+    dst = Resume{};
+    dst.media.bytes = src.mediaBytes;
+    dst.generation  = src.generation;
+    snprintf(dst.media.name, sizeof(dst.media.name), "%s", src.mediaName);
+    snprintf(dst.media.sha256, sizeof(dst.media.sha256), "%s", src.sha256);
+    snprintf(dst.backendBinding, sizeof(dst.backendBinding), "%s", src.backendBinding);
+    snprintf(dst.session, sizeof(dst.session), "%s", src.session);
+    snprintf(dst.endpoint, sizeof(dst.endpoint), "%s", src.endpoint);
+    snprintf(dst.location, sizeof(dst.location), "%s", src.location);
 }
-template<size_t N> bool unpack(const uint8_t* bytes,size_t size,size_t& at,char (&text)[N]) {
-    if(at+2>size)return false;
-    const size_t n=bytes[at]|size_t(bytes[at+1])<<8;at+=2;
-    if(n>=N||n>size-at||memchr(bytes+at,0,n))return false;
-    memcpy(text,bytes+at,n);text[n]=0;at+=n;return true;
+void toOutbox(const char* queueId, const Resume& src, uint32_t sequence, uint32_t tusOffset, outbox::VideoResumeData& dst) {
+    dst = outbox::VideoResumeData{};
+    snprintf(dst.queueId, sizeof(dst.queueId), "%s", queueId);
+    snprintf(dst.mediaName, sizeof(dst.mediaName), "%s", src.media.name);
+    dst.mediaBytes = src.media.bytes;
+    dst.generation = src.generation;
+    dst.sequence   = sequence;
+    dst.tusOffset  = tusOffset;
+    snprintf(dst.sha256, sizeof(dst.sha256), "%s", src.media.sha256);
+    snprintf(dst.backendBinding, sizeof(dst.backendBinding), "%s", src.backendBinding);
+    snprintf(dst.session, sizeof(dst.session), "%s", src.session);
+    snprintf(dst.endpoint, sizeof(dst.endpoint), "%s", src.endpoint);
+    snprintf(dst.location, sizeof(dst.location), "%s", src.location);
 }
-size_t encode(const Resume& r,uint32_t sequence,uint8_t* bytes) {
-    memset(bytes,0,kHeader);memcpy(bytes,"OVR1",4);put32(bytes+4,sequence);
-    size_t at=kHeader;
-    put32(bytes+at,r.media.bytes);at+=4;bytes[at++]=r.generation;
-    if(!pack(bytes,at,r.media.name)||!pack(bytes,at,r.media.sha256)||!pack(bytes,at,r.backendBinding)||
-        !pack(bytes,at,r.session)||!pack(bytes,at,r.endpoint)||!pack(bytes,at,r.location))return 0;
-    put32(bytes+8,uint32_t(at));put32(bytes+12,checksum(bytes,at));return at;
-}
-bool decode(const uint8_t* bytes,size_t size,Resume& r,uint32_t& sequence) {
-    if(size<kHeader+5||size>kBytes||memcmp(bytes,"OVR1",4)||get32(bytes+8)!=size||get32(bytes+12)!=checksum(bytes,size))return false;
-    size_t at=kHeader;r.media.bytes=get32(bytes+at);at+=4;r.generation=bytes[at++];
-    if(!unpack(bytes,size,at,r.media.name)||!unpack(bytes,size,at,r.media.sha256)||!unpack(bytes,size,at,r.backendBinding)||
-        !unpack(bytes,size,at,r.session)||!unpack(bytes,size,at,r.endpoint)||!unpack(bytes,size,at,r.location)||at!=size||!valid(r))return false;
-    sequence=get32(bytes+4);return true;
-}
-enum class Read { Valid, Missing, Corrupt, Unavailable };
-Read read(const char* path,Work& work,uint32_t& sequence) {
-    if(!hal::sd::exists(path))return Read::Missing;
-    hal::sd::StreamReader reader;
-    if(!hal::sd::openStream(path,&reader))return Read::Unavailable;
-    size_t got=0;
-    const size_t size=reader.size;
-    if(size>=kHeader+5&&size<=kBytes) {
-        while(got<size) {
-            const size_t n=hal::sd::readStream(&reader,work.bytes+got,size-got);
-            if(!n)break;got+=n;
-        }
-    }
-    hal::sd::closeStream(&reader);
-    if(size>=kHeader+5&&size<=kBytes&&got!=size)return Read::Unavailable;
-    if(size>kBytes)return Read::Corrupt;
-    return decode(work.bytes,size,work.candidate,sequence)?Read::Valid:Read::Corrupt;
-}
-Load loadSlots(const char* id,Resume& out,uint32_t& sequence,unsigned& selected,Work& work) {
-    char path[64];if(!pathFor(id,0,path,sizeof(path)))return Load::InvalidId;
+Load loadFromOutbox(const char* id, Resume& out, uint32_t& sequence, uint32_t& tusOffset, Work& work) {
+    if(!validQueueId(id))return Load::InvalidId;
     if(!hal::sd::mounted())return Load::Unavailable;
-    bool found=false,corrupt=false;
-    for(unsigned slot=0;slot<2;++slot) {
-        pathFor(id,slot,path,sizeof(path));uint32_t current=0;
-        const Read result=read(path,work,current);
-        // An unreadable slot may be newer: do not silently roll back through I/O failure.
-        if(result==Read::Unavailable)return Load::Unavailable;
-        if(result==Read::Corrupt){corrupt=true;continue;}
-        if(result!=Read::Valid)continue;
-        const uint32_t difference=current-sequence;
-        if(found&&(difference==0x80000000u||(difference==0&&!same(out,work.candidate))))return Load::Corrupt;
-        if(!found||(difference&&difference<0x80000000u)) {
-            out=work.candidate;sequence=current;selected=slot;found=true;
-        }
-    }
-    return found?Load::Ready:corrupt?Load::Corrupt:Load::Missing;
+    const auto res = outbox::getVideoResume(id, work.raw);
+    if(res == outbox::ResumeRead::Error)return Load::Unavailable;
+    if(res == outbox::ResumeRead::Absent)return Load::Missing;
+    fromOutbox(work.raw, work.candidate);
+    if(!valid(work.candidate))return Load::Corrupt;
+    out       = work.candidate;
+    sequence  = work.raw.sequence;
+    tusOffset = work.raw.tusOffset;
+    return Load::Ready;
 }
 }
 Identify identify(const char* path,Resume& record,bool (*checkpoint)(void*),void* context) {
@@ -196,21 +160,21 @@ Identify identify(const char* path,Resume& record,bool (*checkpoint)(void*),void
     HashWork& work=*owned.value;
     if(!hal::sd::openStream(path,&work.reader))return Identify::Unavailable;
     if(work.reader.size!=bytes)return Identify::Changed;
-    if(mbedtls_sha256_starts_ret(&work.hash,0))return Identify::Unavailable;
+    if(mbedtls_sha256_starts(&work.hash,0))return Identify::Unavailable;
     size_t at=0;
     while(at<bytes) {
         if(!checkpoint(context))return Identify::Cancelled;
         const size_t remaining=bytes-at;
         const size_t wanted=remaining<sizeof(work.buffer)?remaining:sizeof(work.buffer);
         const size_t got=hal::sd::readStream(&work.reader,work.buffer,wanted);
-        if(!got||got>wanted||mbedtls_sha256_update_ret(&work.hash,work.buffer,got))return Identify::Unavailable;
+        if(!got||got>wanted||mbedtls_sha256_update(&work.hash,work.buffer,got))return Identify::Unavailable;
         at+=got;
     }
     if(!checkpoint(context))return Identify::Cancelled;
     size_t finalBytes=0;uint32_t finalModified=0;
     if(!hal::sd::fileInfo(path,finalBytes,finalModified))return Identify::Unavailable;
     if(finalBytes!=bytes||finalModified!=modified)return Identify::Changed;
-    if(mbedtls_sha256_finish_ret(&work.hash,work.digest))return Identify::Unavailable;
+    if(mbedtls_sha256_finish(&work.hash,work.digest))return Identify::Unavailable;
     char hex[65];static const char digits[]="0123456789abcdef";
     for(unsigned i=0;i<32;++i){hex[i*2]=digits[work.digest[i]>>4];hex[i*2+1]=digits[work.digest[i]&15];}
     hex[64]=0;
@@ -219,38 +183,35 @@ Identify identify(const char* path,Resume& record,bool (*checkpoint)(void*),void
     return Identify::Ready;
 }
 Load load(const char* id,Resume& out) {
+    if(!validQueueId(id))return Load::InvalidId;
     Scratch work;if(!work.value)return Load::NoMemory;
-    uint32_t sequence=0;unsigned slot=0;
-    return loadSlots(id,out,sequence,slot,*work.value);
+    uint32_t sequence=0, tusOffset=0;
+    return loadFromOutbox(id,out,sequence,tusOffset,*work.value);
 }
 static Save store(const char* id,const Resume& record,unsigned mode) {
-    char path[64];if(!pathFor(id,0,path,sizeof(path))||!valid(record))return Save::Invalid;
+    if(!validQueueId(id)||!valid(record))return Save::Invalid;
     Scratch scratch;if(!scratch.value)return Save::NoMemory;
-    Work& work=*scratch.value;uint32_t sequence=0;unsigned selected=1;
-    const Load status=loadSlots(id,work.selected,sequence,selected,work);
+    Work& work=*scratch.value;
+    uint32_t sequence=0, tusOffset=0;
+    const Load status=loadFromOutbox(id,work.selected,sequence,tusOffset,work);
     if(status==Load::Corrupt)return Save::Corrupt;
     if(status!=Load::Ready&&status!=Load::Missing)return Save::Unavailable;
     if(status==Load::Ready && (mode==1 ? strcmp(work.selected.media.name,record.media.name)!=0 : !compatible(work.selected,record,mode==2)))return Save::Conflict;
     if(status==Load::Ready&&same(work.selected,record))return Save::Saved;
-    if(!hal::sd::ensureDir("/upload_queue")||!hal::sd::ensureDir(kDirectory))return Save::Unavailable;
-    pathFor(id,1-selected,path,sizeof(path));++sequence;
-    const size_t bytes=encode(record,sequence,work.bytes);
-    if(!bytes)return Save::Invalid;
-    if(!hal::sd::writeFile(path,work.bytes,bytes))return Save::Unavailable;
-    uint32_t verified=0;
-    if(read(path,work,verified)!=Read::Valid||verified!=sequence||!same(work.candidate,record))return Save::Unavailable;
+    ++sequence;
+    const uint32_t nextOffset = (mode==1 || !record.location[0]) ? 0u : tusOffset;
+    toOutbox(id, record, sequence, nextOffset, work.raw);
+    if(!outbox::putVideoResume(id, work.raw, /*sync=*/true))return Save::Unavailable;
     return Save::Saved;
 }
-Save save(const char* id,const Resume& record) { return store(id,record,false); }
+Save save(const char* id,const Resume& record) { return store(id,record,0); }
 Save restart(const char* id,const char* name,const core::secrets::BackendConfig& backend) {
     Scratch scratch;if(!scratch.value)return Save::NoMemory;
     Resume& fresh=scratch.value->candidate;
     if(!name||strnlen(name,sizeof(fresh.media.name))>=sizeof(fresh.media.name))return Save::Invalid;
     strcpy(fresh.media.name,name);
     if(!binding(backend,fresh.backendBinding))return Save::Invalid;
-    // Write the alternate slot first. An interrupted replacement must leave
-    // either the old request or the fresh one readable, never erase both.
-    return store(id,fresh,true);
+    return store(id,fresh,1);
 }
 Save reauthorize(const char* id,const core::secrets::BackendConfig& backend) {
     Scratch scratch;if(!scratch.value)return Save::NoMemory;
@@ -260,12 +221,7 @@ Save reauthorize(const char* id,const core::secrets::BackendConfig& backend) {
     return store(id,record,2);
 }
 bool erase(const char* id) {
-    char path[64];if(!pathFor(id,0,path,sizeof(path))||!hal::sd::mounted())return false;
-    bool ok=true;
-    for(unsigned slot=0;slot<2;++slot) {
-        pathFor(id,slot,path,sizeof(path));
-        if(hal::sd::exists(path)&&!hal::sd::removeFile(path))ok=false;
-    }
-    return ok;
+    if(!validQueueId(id)||!hal::sd::mounted())return false;
+    return outbox::eraseVideoResume(id, /*sync=*/true);
 }
 } }

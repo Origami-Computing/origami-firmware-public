@@ -2,12 +2,14 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <atomic>
 
 #include "Pins.h"
 #include "hal/hal_bus.h"
 #include "hal/hal_io.h"
 #include "hal/fuel_gauge_workaround.h"
 #include "core/battery_estimator.h"
+#include "kernel/ipc.h"
 
 namespace hal {
 namespace power {
@@ -30,13 +32,24 @@ bool g_gaugeValid = false;
 enum class FuelGaugeState : uint8_t { Untested, Absent, Present };
 FuelGaugeState g_fgState = FuelGaugeState::Untested;
 bool           g_i2cScanLogged = false;
+bool           g_lastPgActiveLow = false;
+bool           g_lastChgActiveLow = false;
+
+struct PowerCache {
+  Status             status{};
+  FuelGaugeTelemetry gauge{};
+  bool               gaugeValid = false;
+  uint32_t           updatedMs  = 0;
+};
+kernel::AtomicSnapshot<PowerCache> g_powerSnapshot;
+std::atomic<bool>                  g_backgroundPolling{false};
 
 static void logI2cScanOnce() {
   if (g_i2cScanLogged) return;
   g_i2cScanLogged = true;
   if (!hal::bus::lockI2c(pdMS_TO_TICKS(250))) return;
 
-  char buf[256];
+  static char buf[256];
   size_t n = 0;
   n += snprintf(buf + n, sizeof(buf) - n, "[i2c] core:");
   int found = 0;
@@ -51,14 +64,16 @@ static void logI2cScanOnce() {
     }
   }
 
-  n += snprintf(buf + n, sizeof(buf) - n, " accessory:");
-  for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
-    Wire1.beginTransmission(addr);
-    const uint8_t err = (uint8_t)Wire1.endTransmission(true);
-    if (err == 0) {
-      found++;
-      n += snprintf(buf + n, sizeof(buf) - n, " 0x%02X", addr);
-      if (n >= sizeof(buf) - 8) break;
+  if (!hal::bus::isWire1PausedForCamera()) {
+    n += snprintf(buf + n, sizeof(buf) - n, " accessory:");
+    for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
+      Wire1.beginTransmission(addr);
+      const uint8_t err = (uint8_t)Wire1.endTransmission(true);
+      if (err == 0) {
+        found++;
+        n += snprintf(buf + n, sizeof(buf) - n, " 0x%02X", addr);
+        if (n >= sizeof(buf) - 8) break;
+      }
     }
   }
 
@@ -108,12 +123,9 @@ static bool sampleFuelGauge(FuelGaugeTelemetry& sample) {
   sample.current_ma = (int16_t)currentRaw;
   return true;
 }
-}  // namespace
-
-bool readFuelGauge(FuelGaugeTelemetry& telemetry) {
+bool sampleGaugeIfDue(uint32_t now, FuelGaugeTelemetry& telemetry) {
   static uint32_t lastLogMs = 0;
   static uint16_t lastLoggedPercent = 0xFFFF;
-  const uint32_t now = millis();
   if (!g_gaugeAttempted || (uint32_t)(now - g_lastGaugeAttemptMs) >= kGaugeSamplePeriodMs) {
     g_gaugeAttempted = true;
     g_lastGaugeAttemptMs = now;
@@ -143,6 +155,18 @@ bool readFuelGauge(FuelGaugeTelemetry& telemetry) {
   if (!g_gaugeValid || (uint32_t)(millis() - g_gauge.sampled_ms) >= kGaugeMaxAgeMs)
     return false;
   telemetry = g_gauge;
+  return true;
+}
+}  // namespace
+
+bool readFuelGauge(FuelGaugeTelemetry& telemetry) {
+  if (!g_backgroundPolling.load(std::memory_order_acquire) || !g_powerSnapshot.hasValue()) {
+    pollFromBus(millis());
+  }
+  const PowerCache cache = g_powerSnapshot.load();
+  if (!cache.gaugeValid || (uint32_t)(millis() - cache.gauge.sampled_ms) >= kGaugeMaxAgeMs)
+    return false;
+  telemetry = cache.gauge;
   return true;
 }
 
@@ -248,10 +272,42 @@ uint8_t batteryPercentFromMv(uint16_t mv) {
 // Public API
 // -----------------------------------------------------------------------------
 
-Status read() {
+static uint8_t computeGaugePercent(const FuelGaugeTelemetry& gauge, bool& estimated) {
+  const bool present     = (gauge.battery_status & (1u << 3)) != 0;
+  const bool initialized = (gauge.operation_status & (1u << 5)) != 0;
+  const bool suspended   = (gauge.operation_status & ((1u << 10) | 1u)) != 0;
+  estimated = fuelWorkaroundEnabled();
+  return estimated ? fuelWorkaroundPercent() :
+      (present && initialized && !suspended && gauge.percent <= 100 ? (uint8_t)gauge.percent : (uint8_t)0xFF);
+}
+
+void setBackgroundPolling(bool enabled) {
+  g_backgroundPolling.store(enabled, std::memory_order_release);
+}
+
+bool backgroundPolling() {
+  return g_backgroundPolling.load(std::memory_order_acquire);
+}
+
+void syncWorkaroundSnapshot() {
+  if (!g_powerSnapshot.hasValue()) return;
+  PowerCache cache = g_powerSnapshot.load();
+  if (cache.gaugeValid) {
+    cache.status.battery_percent = computeGaugePercent(cache.gauge, cache.status.battery_estimated);
+    g_powerSnapshot.publish(cache);
+  }
+}
+
+void pollFromBus(uint32_t nowMs) {
   Status s = {};
-  s.pg_active_low    = hal::io::chargerPgActiveLow();
-  s.chg_active_low   = hal::io::chargerChgActiveLow();
+  bool pg = g_lastPgActiveLow;
+  bool chg = g_lastChgActiveLow;
+  if (hal::io::readChargerPins(&pg, &chg)) {
+    g_lastPgActiveLow = pg;
+    g_lastChgActiveLow = chg;
+  }
+  s.pg_active_low    = pg;
+  s.chg_active_low   = chg;
   s.stats_active_low = s.pg_active_low;  // legacy alias = "USB present"
 
   // BQ24040 dual-line decode (PG/CHG are open-drain outputs, both active LOW):
@@ -269,35 +325,51 @@ Status read() {
     s.charger = ChargerState::Unknown;
   }
 
+  PowerCache cache{};
+  cache.updatedMs = nowMs;
+
   // Battery telemetry source priority:
   //   1) BQ27220 voltage/current, with optional host SOC workaround.
   //   2) ADC divider (if present) → estimated SoC% from voltage.
   FuelGaugeTelemetry gauge = {};
-  if (readFuelGauge(gauge)) {
+  if (sampleGaugeIfDue(nowMs, gauge)) {
     if (g_fgState != FuelGaugeState::Present) {
       g_fgState = FuelGaugeState::Present;
       Serial.println("[battery] BQ27220 detected on core I2C (0x55)");
     }
     s.battery_mv = gauge.voltage_mv;
-    const bool present = (gauge.battery_status & (1u << 3)) != 0;
-    const bool initialized = (gauge.operation_status & (1u << 5)) != 0;
-    const bool suspended = (gauge.operation_status & ((1u << 10) | 1u)) != 0;
-    s.battery_estimated = fuelWorkaroundEnabled();
-    s.battery_percent = s.battery_estimated ? fuelWorkaroundPercent() :
-        (present && initialized && !suspended && gauge.percent <= 100 ? (uint8_t)gauge.percent : 0xFF);
-    return s;
+    s.battery_percent = computeGaugePercent(gauge, s.battery_estimated);
+    cache.status = s;
+    cache.gauge = gauge;
+    cache.gaugeValid = true;
+    g_powerSnapshot.publish(cache);
+    return;
   }
   if (!g_i2cScanLogged) {
     Serial.println("[battery] BQ27220 telemetry unavailable; using ADC fallback");
     logI2cScanOnce();
   }
 
-  updateSmoothedIfDue(millis());
+  updateSmoothedIfDue(nowMs);
   s.battery_mv = (uint16_t)g_smoothedMv;
   s.battery_percent =
       (s.battery_mv == 0) ? (uint8_t)0xFF : batteryPercentFromMv(s.battery_mv);
   s.battery_estimated = true;
-  return s;
+  cache.status = s;
+  cache.gaugeValid = false;
+  g_powerSnapshot.publish(cache);
+}
+
+Status read() {
+  if (!g_backgroundPolling.load(std::memory_order_acquire) || !g_powerSnapshot.hasValue()) {
+    pollFromBus(millis());
+  }
+  PowerCache cache = g_powerSnapshot.load();
+  if (cache.gaugeValid && (uint32_t)(millis() - cache.gauge.sampled_ms) >= kGaugeMaxAgeMs) {
+    cache.status.battery_mv = 0;
+    cache.status.battery_percent = 0xFF;
+  }
+  return cache.status;
 }
 
 uint8_t batterySegments(const Status& s) {

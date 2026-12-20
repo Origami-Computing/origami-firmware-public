@@ -1,6 +1,8 @@
 #include "apps/agent/agent_motion.h"
+#include "apps/agent/agent_flow.h"
 #include "services/agent_voice.h"
 #include "apps/agent/agent_render.h"
+#include "ui/agent_conversation.h"
 #include "apps/agent/agent_emotion.h"
 #include "apps/agent_app.h"
 #include "apps/tutorial_app.h"
@@ -21,12 +23,17 @@
 
 namespace apps { namespace agent { namespace motion {
 namespace {
-enum class Kind { None, MenuHome, ReplyHome, Listening, Thinking, Reply, CenteredHome };
+enum class Kind { None, MenuHome, ReplyHome, Listening, Thinking, Reply, CenteredHome, ReactionHome };
+unsigned homeReaction=0;
 Kind kind=Kind::None;
 uint32_t started=0, lastFrame=0, frames=0, maxUs=0;
 uint16_t* previous=nullptr;
 bool homePrepared=false,contentTrimmed=false,homeFromCentered=false;
 bool listeningFromReply=false,thinkingSettled=false;
+// Home brings the bar in with its own content only when the previous screen had
+// none; a bar that was already showing stays put.
+bool previousHadBar=true,bringBarIn=false;
+uint8_t barOpacity=255;
 float listeningX=0,listeningY=0;
 int motionTop=40,motionBottom=214,dirtyTop=40,dirtyBottom=214;
 Stage homeFrom=Stage::Eyes;
@@ -64,6 +71,7 @@ void begin(Kind next){
     Serial.printf("[agent-motion] begin=%d\n",int(kind));
 }
 void snapshot(){
+    previousHadBar=NavHandler::instance().statusBarVisible();
     free(previous);
     previous=static_cast<uint16_t*>(heap_caps_malloc(280*240*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(previous)memcpy(previous,hal::display::canvas().getPointer(),280*240*2);
@@ -118,7 +126,8 @@ void finishFrame(uint32_t us,bool full=true){
 void status(){Serial.printf("[agent-motion] kind=%d age=%lu frames=%lu max_us=%lu\n",int(kind),
     (unsigned long)(millis()-started),(unsigned long)frames,(unsigned long)maxUs);}
 bool ownsStatusBackground(){return (kind==Kind::Listening || kind==Kind::Thinking) && ui::listening_style::ready();}
-void cancel(){free(previous);previous=nullptr;kind=Kind::None;homePrepared=false;ui::listening_style::end();hal::display::setFlushService(nullptr);}
+uint8_t statusBarOpacity(){return barOpacity;}
+void cancel(){free(previous);previous=nullptr;bringBarIn=false;barOpacity=255;kind=Kind::None;homePrepared=false;ui::listening_style::end();hal::display::setFlushService(nullptr);}
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 bool seek(int ms){
     if(ms < -1 || ms > 10000 || kind==Kind::None)return false;
@@ -130,7 +139,13 @@ void beforeStage(Stage from,Stage to){
     if(to==Stage::Recording)listeningFromReply=from==Stage::Reply;
     if(to==Stage::Eyes){
         homeFromCentered=from==Stage::Recording || from==Stage::Thinking || kind==Kind::Listening || kind==Kind::Thinking;
-        homeFrom=from;homePrepared=true;snapshot();
+        homeFrom=from;homePrepared=true;
+        homeReaction=from==Stage::Reply ? render::visibleReaction(flow::state()) : 0;
+        // A full-size face cannot be restored from the dialogue crop at row 78.
+        if(homeReaction){
+            previousHadBar=NavHandler::instance().statusBarVisible();
+            free(previous);previous=nullptr;
+        }else snapshot();
         pose=from==Stage::Reply?emotion::snapshot(0).pose:ui::eye_rig::kPresets[0].pose;
     } else if(to==Stage::Thinking && from==Stage::Recording){
         auto f=ui::agent_motion::homeListen(ageAt(millis()));
@@ -141,9 +156,15 @@ void beforeStage(Stage from,Stage to){
     } else if(to!=Stage::Thinking){cancel();}
 }
 void prepareHome(){
-    if(!homePrepared){homeFromCentered=false;homeFrom=Stage::Eyes;snapshot();pose=ui::eye_rig::kPresets[0].pose;}
+    if(!homePrepared){homeReaction=0;homeFromCentered=false;homeFrom=Stage::Eyes;snapshot();pose=ui::eye_rig::kPresets[0].pose;}
 }
-void startHome(){homePrepared=false;begin(homeFromCentered?Kind::CenteredHome:homeFrom==Stage::Eyes?Kind::MenuHome:Kind::ReplyHome);}
+void startHome(){
+    homePrepared=false;
+    if(homeReaction)begin(Kind::ReactionHome);
+    else if(homeFromCentered)begin(Kind::CenteredHome);
+    else begin(homeFrom==Stage::Eyes?Kind::MenuHome:Kind::ReplyHome);
+    bringBarIn=!previousHadBar;barOpacity=bringBarIn?0:255;
+}
 void startListening(uint32_t now,float x,float y){
     cancel();pose=ui::eye_rig::kPresets[0].pose;begin(Kind::Listening);started=now;
     listeningX=x;listeningY=y;
@@ -182,7 +203,7 @@ void drawListening(AgentState& s,uint32_t now){
                 ui::eye_rig::draw(hal::display::tft(),40,44,200,132,ui::eye_rig::kPresets[0].pose,1,0xffff,88,0,0,false,255,row,std::min(row+8,132),.9f);
                 serviceMicCaptureEarly();
             }
-        }else ui::home_eyes::drawConversationEyes(hal::display::tft(),listeningX*settle,listeningY*settle,now);
+        }else ui::home_eyes::drawConversationEyes(hal::display::tft(),listeningX*settle,listeningY*settle,now,false,ui::agent_conversation::bottomTop);
     }
     serviceMicCaptureEarly();listening(f.listening*(listeningFromReply?ui::agent_motion::ramp(age,120,180):1),age);
     // Composite last: eye sprites contain an opaque rectangular background.
@@ -209,7 +230,7 @@ void drawThinking(uint32_t now){
     if(releaseAvatar>0 && age<350){
         ui::agent_motion::Frame f;f.avatar=releaseAvatar*(1-settle);f.body=releaseBody*(1-settle);
         actor(f);
-    }else ui::home_eyes::drawThinkingEyes(hal::display::tft(),settle,now,incremental);
+    }else ui::home_eyes::drawThinkingEyes(hal::display::tft(),ui::eye_rig::kQuietThinking*settle,now,incremental);
     listening(releaseListening*(1-ui::agent_motion::ramp(age,0,180)),age);
     const float alpha=ui::agent_motion::ramp(age,180,220);
     // Fractional row coverage keeps a 2 px bob smooth without changing dot size.
@@ -244,6 +265,15 @@ bool tick(AgentState& s,uint32_t now){
     if(lastFrame && int32_t(now-lastFrame)<16)return true;
     lastFrame=now;uint32_t us=micros();unsigned age=ageAt(now);
     if(kind==Kind::Thinking){drawThinking(now);return true;}
+    if(kind==Kind::ReactionHome){
+        // The rig replaces its own footprint. No full-screen wipe or snapshot.
+        if(age>=300){status();cancel();render::paintEyesHomeStatic(s);return true;}
+        // The status strip appears once on arrival. Blending ten thousand
+        // unrelated pixels per frame competes with the eyes for panel time.
+        render::paintReactionReturn(homeReaction,age,now);
+        ++frames;maxUs=std::max(maxUs,uint32_t(micros()-us));
+        return true;
+    }
     const bool eyesOnly=(kind==Kind::ReplyHome && age>120)||(kind==Kind::MenuHome && age>300);
     if(eyesOnly){
         const auto next=kind==Kind::ReplyHome?ui::agent_motion::replyHome(age):ui::agent_motion::menuHome(age);
@@ -257,6 +287,14 @@ bool tick(AgentState& s,uint32_t now){
         else hal::display::clearContentArea(0xffff);
     }else hal::display::clearContentArea(0xffff);
     contentTrimmed=eyesOnly;
+    // The strip belongs to this transition until the bar has fully arrived: the
+    // old screen leaves it, then the navigator blends the bar over it.
+    auto transitionBar=[&](const ui::agent_motion::Frame& f,float old){
+        if(!bringBarIn)return;
+        hal::display::tft().fillRect(0,0,280,kSystemStatusBarH,0xffff);
+        restore(old,0,kSystemStatusBarH);
+        barOpacity=uint8_t(lroundf(f.bar*255));
+    };
     if(kind==Kind::Reply){
         ui::agent_motion::Frame f;
         const bool lesson=apps::tutorial::sessionActive();
@@ -268,12 +306,16 @@ bool tick(AgentState& s,uint32_t now){
         actor(f);
         if(age>=560){cancel();render::paintReplyShell(s);s.twLastMs=now;}
     } else if(kind==Kind::CenteredHome){
-        restore(1-ui::agent_motion::ramp(age,0,220),kSystemStatusBarH);
+        const auto f=ui::agent_motion::centeredHome(age);
+        restore(f.menu,kSystemStatusBarH);
+        transitionBar(f,f.menu);
         actor(ui::agent_motion::Frame{});
         if(age>=280){status();cancel();render::paintEyesHomeStatic(s);}
     } else {
         auto f=kind==Kind::MenuHome?ui::agent_motion::menuHome(age):ui::agent_motion::replyHome(age);
-        restore(kind==Kind::MenuHome?f.menu:f.bubble,kind==Kind::MenuHome?kSystemStatusBarH:78);
+        const float old=kind==Kind::MenuHome?f.menu:f.bubble;
+        restore(old,kind==Kind::MenuHome?kSystemStatusBarH:78);
+        transitionBar(f,old);
         actor(f);
         unsigned end=kind==Kind::MenuHome?600:ui::agent_motion::kReplyHomeDurationMs;
         if(age>=end){status();cancel();render::paintEyesHomeStatic(s);}

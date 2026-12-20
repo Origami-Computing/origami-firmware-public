@@ -1710,12 +1710,23 @@ void mp3dec_init(mp3dec_t *dec)
     dec->header[0] = 0;
 }
 
+#ifdef ESP_PLATFORM
+#include <esp_attr.h>
+#endif
+#ifndef MINIMP3_SCRATCH_ATTR
+#ifdef EXT_RAM_BSS_ATTR
+#define MINIMP3_SCRATCH_ATTR EXT_RAM_BSS_ATTR
+#else
+#define MINIMP3_SCRATCH_ATTR
+#endif
+#endif
+
 int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_sample_t *pcm, mp3dec_frame_info_t *info)
 {
     int i = 0, igr, frame_size = 0, success = 1;
     const uint8_t *hdr;
     bs_t bs_frame[1];
-    mp3dec_scratch_t scratch;
+    static MINIMP3_SCRATCH_ATTR mp3dec_scratch_t scratch;
 
     if (mp3_bytes > 4 && dec->header[0] == 0xff && hdr_compare(dec->header, mp3))
     {

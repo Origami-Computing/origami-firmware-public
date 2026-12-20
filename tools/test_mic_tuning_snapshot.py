@@ -4,14 +4,17 @@ import subprocess,tempfile
 ROOT=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
  p=Path(directory);(p/'Arduino.h').write_text('#pragma once\n')
- (p/'Preferences.h').write_text('''#pragma once
+ (p/'core').mkdir()
+ (p/'core/store.h').write_text('''#pragma once
 #include <cstdint>
 extern int preferencesAccesses;
-struct Preferences {
-bool begin(const char*,bool){++preferencesAccesses;return true;}void end(){}
-uint16_t getUShort(const char*,uint16_t value){return value;}int8_t getChar(const char*,int8_t value){return value;}
-int putUShort(const char*,uint16_t){return 2;}int putChar(const char*,int8_t){return 1;}
-};
+namespace core { namespace store {
+inline bool namespaceExists(const char*){++preferencesAccesses;return true;}
+inline uint16_t getU16Ro(const char*,const char*,uint16_t value){++preferencesAccesses;return value;}
+inline int8_t getI8Ro(const char*,const char*,int8_t value){++preferencesAccesses;return value;}
+inline bool putU16(const char*,const char*,uint16_t){++preferencesAccesses;return true;}
+inline bool putI8(const char*,const char*,int8_t){++preferencesAccesses;return true;}
+}}
 ''')
  (p/'test.cpp').write_text(r'''
 #include "core/mic_tuning.h"

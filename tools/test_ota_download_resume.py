@@ -55,9 +55,9 @@ int esp_ota_end(int){++ends;assert(flashed==expected);return 0;}
 int esp_ota_abort(int){++aborts;return 0;}
 struct mbedtls_sha256_context{std::vector<uint8_t>bytes;};
 void mbedtls_sha256_init(mbedtls_sha256_context*p){p->bytes.clear();}
-int mbedtls_sha256_starts_ret(mbedtls_sha256_context*,int){return 0;}
-int mbedtls_sha256_update_ret(mbedtls_sha256_context*p,const uint8_t*b,int n){p->bytes.insert(p->bytes.end(),b,b+n);return 0;}
-int mbedtls_sha256_finish_ret(mbedtls_sha256_context*p,uint8_t*d){memset(d,p->bytes==expected?0:1,32);return 0;}
+int mbedtls_sha256_starts(mbedtls_sha256_context*,int){return 0;}
+int mbedtls_sha256_update(mbedtls_sha256_context*p,const uint8_t*b,int n){p->bytes.insert(p->bytes.end(),b,b+n);return 0;}
+int mbedtls_sha256_finish(mbedtls_sha256_context*p,uint8_t*d){memset(d,p->bytes==expected?0:1,32);return 0;}
 void mbedtls_sha256_free(mbedtls_sha256_context*){}
 '''+body+r'''
 void reset(){ticks=0;s_cancel=false;s_written=0;s_err[0]=0;requests=begins=ends=aborts=0;resumeStatus=206;dropLimit=100;interrupted=alwaysDrop=badRange=badSize=corrupt=cancelRead=missingStream=false;rangeOffsets.clear();expected.resize(256);for(int i=0;i<256;++i)expected[i]=i;}

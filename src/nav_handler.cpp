@@ -1,4 +1,3 @@
-#include "apps/agent/agent_motion.h"
 /**
  * @file nav_handler.cpp
  * @brief NavHandler implementation — app-stack push/pop, chord routing, draw.
@@ -269,8 +268,10 @@ void NavHandler::dispatch(hal::input::InputEvent ev) {
         App* visible = top();
         if (!systemScreen_ && !services::automation::wantsInputCapture() &&
             visible && visible->onPowerHold && visible->onPowerHold()) return;
+        // Manual C-hold sleep is scoped to the Home screen (root app) so holding C
+        // while selecting inside other apps never accidentally sleeps the device.
         // Alerts retain their snooze/dismiss controls; do not interrupt an update.
-        if(!services::automation::wantsInputCapture() && runtimePolicy().allowPowerSleep) {
+        if(isAtRoot() && !services::automation::wantsInputCapture() && runtimePolicy().allowPowerSleep) {
             Serial.printf("[power-control] C held %lums -> sleep\n",(unsigned long)core::power_button::kHoldMs);
             services::doBatterySleep();
         }
@@ -343,6 +344,7 @@ void NavHandler::draw(TFT_eSprite& canvas) {
     if (systemScreen_) {
         ui::focused_label::reset();
         beginScreenChrome(systemScreen_);
+        statusBarVisible_ = false;
         if (systemScreen_->onDraw) systemScreen_->onDraw(canvas);
         if (services::automation::wantsInputCapture() &&
             !(systemScreen_->ownsStatusBar && systemScreen_->ownsStatusBar())) {
@@ -376,17 +378,21 @@ void NavHandler::draw(TFT_eSprite& canvas) {
         }
     }
 
-    if (presentation.statusBar == AppPresentation::StatusBar::Hidden) return;
+    if (presentation.statusBar == AppPresentation::StatusBar::Hidden || presentation.statusBarOpacity == 0) {
+        statusBarVisible_ = false;
+        return;
+    }
 
     chrome_.service(millis());
     const uint16_t chromeColor =
         t->currentScreen ? screenChromeColor(t->currentScreen) : 0;
     if (t->currentScreen) chrome_.setBackgroundColor(chromeColor);
-    if (takeScreenChromeRepaint()) chrome_.invalidate();
+    if (takeScreenChromeRepaint() || !statusBarVisible_) chrome_.invalidate();
 
     if (hal::display::isOptimizedRender() &&
         presentation.statusBar == AppPresentation::StatusBar::DirectWhenOptimized) {
         chrome_.paintDirect();
+        statusBarVisible_ = true;
     }
     if (!hal::display::isOptimizedRender()) {
         // Paint the status strip, but do NOT force-invalidate every frame: the
@@ -397,9 +403,13 @@ void NavHandler::draw(TFT_eSprite& canvas) {
         // clearContentArea(), which preserves the bar region.
         if (presentation.statusBar == AppPresentation::StatusBar::GlyphOverlay) {
             chrome_.paintGlyphOverlay(hal::display::tft(), chromeColor);
+        } else if (presentation.statusBarOpacity < 255) {
+            chrome_.paintFaded(hal::display::tft(), presentation.statusBarOpacity);
+            return;  // Still incomplete: the first full frame repaints all of it.
         } else {
             chrome_.paint(hal::display::tft());
         }
+        statusBarVisible_ = true;
     }
 }
 

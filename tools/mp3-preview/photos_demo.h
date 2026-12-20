@@ -116,11 +116,12 @@ struct Sim {
             return;
         }
         if (m.mode == Mode::Sheet) {
-            pv::SheetRow rowsBuf[3];
+            pv::SheetRow rowsBuf[4];
             for (int i = 0; i < m.sheet.count; ++i) {
                 const auto a = m.sheet.at(i);
                 rowsBuf[i] = a == policy::Action::Play   ? pv::SheetRow{"Play", pv::Icon::Play, false}
                            : a == policy::Action::Upload ? pv::SheetRow{"Upload", pv::Icon::Upload, false}
+                           : a == policy::Action::Exit   ? pv::SheetRow{"Exit", pv::Icon::Close, false}
                                                          : pv::SheetRow{"Delete", pv::Icon::Trash, true};
             }
             pv::sheet(r, s, pv::SheetModel{f.video ? "Video" : "Photo", m.index + 1, m.count, f.uploaded, nullptr,

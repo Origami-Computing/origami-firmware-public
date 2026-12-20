@@ -1,6 +1,11 @@
 #include "core/secrets.h"
+#include "core/store.h"
 #include "services/onboarding_progress.h"
-#include "services/phone_link.h"
+#include "services/outbox.h"
+#include "services/stopwatch.h"
+#include "services/net_actor.h"
+#include "services/storage_actor.h"
+#include "services/sys_hw.h"
 #include "services/vibration.h"
 /**
  * @file services.cpp
@@ -26,6 +31,10 @@
  */
 
 #include "services.h"
+#include "services/phone_link.h"
+#include "services/video_hotspot.h"
+#include <esp_attr.h>
+#include <esp_system.h>
 #include "core/release_policy.h"
 #include "services/background_network.h"
 
@@ -34,6 +43,9 @@
 #include <Wire.h>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
+#if defined(CONFIG_RTC_CLK_SRC_INT_8MD256) && CONFIG_RTC_CLK_SRC_INT_8MD256
+#include <esp_private/esp_sleep_internal.h>
+#endif
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -86,12 +98,19 @@ static std::atomic<uint32_t> s_lastActivityMs{0};
 // One coalesced OTA prompt, produced by svc_task and consumed by ui_task.
 static std::atomic<bool> s_updatePrompt{false};
 
+// Published once setup() finishes startBackgroundTasks() (after initPermanent).
+static std::atomic<bool> s_setupComplete{false};
+
 // Upload rate-limit (svc_task only).
 static uint32_t s_uploadTickMs = 0;
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+bool setupComplete() {
+    return s_setupComplete.load(std::memory_order_acquire);
+}
 
 void notifyUserActivity() {
     s_lastActivityMs = millis();
@@ -119,6 +138,121 @@ void testUpdatePrompt() { s_updatePrompt.store(true); }
 static uint32_t s_sleepTestWakeAt=0;
 static uint32_t s_shallowTestMs=0;
 void armSleepTestWake(uint32_t delayMs) { s_sleepTestWakeAt=millis()+delayMs; }
+static bool s_sleepDrainForTest=true;
+void setSleepUploadDrainForTest(bool enabled) { s_sleepDrainForTest=enabled; }
+static bool s_sleepReserveForTest=true;
+void setSleepBleReserveForTest(bool enabled) { s_sleepReserveForTest=enabled; }
+// Dev wake report: the USB serial link is stale after light sleep until the
+// host reopens it, so repeat one summary line (the tail a reopen still reads).
+static uint32_t s_wakeAt=0, s_wakeBleAt=0, s_wakeWifiAt=0, s_wakeReportAt=0;
+static void serviceWakeReport(uint32_t now) {
+    if (!s_wakeAt) return;
+    if (!s_wakeBleAt && hal::ble::started()) s_wakeBleAt = now | 1u;
+    if (!s_wakeWifiAt && hal::wifi::connected()) s_wakeWifiAt = now | 1u;
+    if (now - s_wakeReportAt < 5000u) return;
+    s_wakeReportAt = now;
+    Serial.printf("[wake-report] since_wake=%lu ms ble_up_at=%ld ms wifi_up_at=%ld ms ble=%u wifi=%u largest_internal=%u\n",
+                  (unsigned long)(now - s_wakeAt), s_wakeBleAt ? (long)(s_wakeBleAt - s_wakeAt) : -1L,
+                  s_wakeWifiAt ? (long)(s_wakeWifiAt - s_wakeAt) : -1L, hal::ble::started() ? 1u : 0u,
+                  hal::wifi::connected() ? 1u : 0u,
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (now - s_wakeAt > 180000u) s_wakeAt = 0;
+}
+
+// Dev sleep/wake soak ('power soak N'): cycles mix idle, after a hotspot
+// session (test-* item) and whatever relay the phone has open. Stats live in
+// RTC memory so a panic/reset mid-soak is counted; a summary line repeats
+// because the USB link is only readable after the host reopens it.
+struct SoakState {
+    uint32_t magic, total, done, resets, lastReset, maxBleMs, maxWifiMs, bleDown, relayCycles, hotspotCycles;
+    uint16_t bleMs[40], wifiMs[40];
+};
+static RTC_NOINIT_ATTR SoakState s_soak;
+static constexpr uint32_t kSoakMagic = 0x534F414B;   // "SOAK"
+enum class SoakPhase : uint8_t { Idle, Prepare, HotspotWait, Sleep, Woke };
+static SoakPhase s_soakPhase = SoakPhase::Idle;
+static uint32_t s_soakAt = 0, s_soakReportAt = 0;
+static bool s_soakChecked = false;
+bool doBatterySleep();
+void startSleepSoak(uint32_t cycles) {
+    memset(&s_soak, 0, sizeof(s_soak));
+    s_soak.magic = kSoakMagic; s_soak.total = cycles > 40 ? 40 : cycles;
+    s_soakPhase = SoakPhase::Prepare; s_soakAt = millis();
+    Serial.printf("[soak] start cycles=%lu\n", (unsigned long)s_soak.total);
+}
+static void soakReport(uint32_t now, bool force) {
+    if (s_soak.magic != kSoakMagic || (!force && now - s_soakReportAt < 5000u)) return;
+    s_soakReportAt = now;
+    char ble[200] = "", wifi[200] = "";
+    size_t b = 0, w = 0;
+    for (uint32_t i = 0; i < s_soak.done && i < 40; ++i) {
+        b += snprintf(ble + b, sizeof(ble) - b, "%u%s", (unsigned)s_soak.bleMs[i] * 10u, i + 1 < s_soak.done ? "," : "");
+        w += snprintf(wifi + w, sizeof(wifi) - w, "%u%s", (unsigned)s_soak.wifiMs[i] * 10u, i + 1 < s_soak.done ? "," : "");
+        if (b >= sizeof(ble) - 8 || w >= sizeof(wifi) - 8) break;
+    }
+    Serial.printf("[soak] done=%lu/%lu hotspot=%lu relay=%lu ble_down=%lu resets=%lu last_reset=%lu max_ble_ms=%lu max_wifi_ms=%lu ble_ms=[%s] wifi_ms=[%s]\n",
+                  (unsigned long)s_soak.done, (unsigned long)s_soak.total, (unsigned long)s_soak.hotspotCycles,
+                  (unsigned long)s_soak.relayCycles, (unsigned long)s_soak.bleDown, (unsigned long)s_soak.resets,
+                  (unsigned long)s_soak.lastReset, (unsigned long)s_soak.maxBleMs, (unsigned long)s_soak.maxWifiMs, ble, wifi);
+}
+static void serviceSleepSoak(uint32_t now) {
+    if (!s_soakChecked) {   // first tick after boot: a soak that was running means a reset mid-soak
+        s_soakChecked = true;
+        if (s_soak.magic == kSoakMagic && s_soak.done < s_soak.total) {
+            ++s_soak.resets; s_soak.lastReset = (uint32_t)esp_reset_reason();
+            Serial.printf("[soak] !!! reset during soak at cycle %lu reason=%lu\n", (unsigned long)s_soak.done + 1,
+                          (unsigned long)s_soak.lastReset);
+            s_soak.total = s_soak.done;   // stop; the summary keeps the evidence
+        }
+    }
+    soakReport(now, false);
+    if (s_soakPhase == SoakPhase::Idle) return;
+    switch (s_soakPhase) {
+    case SoakPhase::Prepare: {
+        if (now - s_soakAt < 15000u) return;   // settle: BLE/Wi-Fi/relay steady
+        if (s_soak.done >= s_soak.total) { s_soakPhase = SoakPhase::Idle; soakReport(now, true); Serial.println("[soak] finished"); return; }
+        if (s_soak.done % 3 == 1) {
+            const char* ids[1] = {"test-qa-valid.avi"};
+            const char* reason = "";
+            const auto r = services::video_hotspot::start(ids, 1, false, &reason, true);
+            Serial.printf("[soak] cycle %lu: hotspot start=%s\n", (unsigned long)s_soak.done + 1,
+                          services::video_hotspot::startResultName(r));
+            if (r == services::video_hotspot::StartResult::Accepted) { ++s_soak.hotspotCycles; s_soakPhase = SoakPhase::HotspotWait; s_soakAt = now; return; }
+        }
+        s_soakPhase = SoakPhase::Sleep;
+        return;
+    }
+    case SoakPhase::HotspotWait:
+        if (now - s_soakAt < 6000u) return;   // AP up, item hashed
+        s_soakPhase = SoakPhase::Sleep;
+        return;
+    case SoakPhase::Sleep:
+        if (services::phone_link::agentRelayOpen()) ++s_soak.relayCycles;
+        Serial.printf("[soak] cycle %lu: sleep (relay=%u hotspot=%u)\n", (unsigned long)s_soak.done + 1,
+                      services::phone_link::agentRelayOpen() ? 1u : 0u, services::video_hotspot::active() ? 1u : 0u);
+        armSleepTestWake(12000);
+        s_shallowTestMs = 3600000;
+        s_soakPhase = SoakPhase::Woke;
+        (void)doBatterySleep();       // returns after wake (finishWake sets s_wakeAt)
+        s_soakAt = millis();
+        return;
+    case SoakPhase::Woke: {
+        const bool ble = s_wakeBleAt != 0, wifi = s_wakeWifiAt != 0;
+        if ((!ble || !wifi) && now - s_soakAt < 60000u) return;
+        const uint32_t i = s_soak.done;
+        const uint32_t bms = ble ? s_wakeBleAt - s_wakeAt : 60000u, wms = wifi ? s_wakeWifiAt - s_wakeAt : 60000u;
+        if (i < 40) { s_soak.bleMs[i] = uint16_t(bms / 10u); s_soak.wifiMs[i] = uint16_t(wms / 10u); }
+        if (!ble) ++s_soak.bleDown;
+        if (bms > s_soak.maxBleMs) s_soak.maxBleMs = bms;
+        if (wms > s_soak.maxWifiMs) s_soak.maxWifiMs = wms;
+        ++s_soak.done;
+        Serial.printf("[soak] cycle %lu woke: ble=%lu ms wifi=%lu ms\n", (unsigned long)i + 1, (unsigned long)bms, (unsigned long)wms);
+        s_soakPhase = SoakPhase::Prepare; s_soakAt = now;
+        return;
+    }
+    default: return;
+    }
+}
 #endif
 static bool testWakeDue() {
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -176,11 +310,17 @@ static uint64_t s_shutdownTestWakeUs = 0;
 // Radios paused and the root closed: switch accessories off and sleep. No return.
 [[noreturn]] static void enterDeepSleep(int64_t wakeEpoch) {
     const uint8_t batteryPercent = hal::power::read().battery_percent;
+    services::sys_hw::pauseForSleep();
     services::automation::prepareForBatterySleep();
-    hal::ble::deinit();
+    services::phone_link::prepareForSleep();
+    services::stopwatch::prepareForDeepSleep();
     hal::wifi::powerDown();
+    hal::ble::shutdownForSleep(false);
     hal::camera::deinit();
     hal::audio::deinitMic();
+    // Flush all pending async NVS writes, /kami/outbox.log appends, and telemetry journal
+    // records strictly on storage_task before unmounting SD and cutting power rails.
+    (void)services::storage_actor::flush(3000u);
     hal::sd::end();
 
     safeOffAccessoryOutputs();
@@ -191,20 +331,33 @@ static uint64_t s_shutdownTestWakeUs = 0;
     core::watchdog::unsubscribe();
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    core::board::armDeepSleepWake(wakeEpoch);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     if (s_shutdownTestWakeUs) {
-        const esp_err_t timer = esp_sleep_enable_timer_wakeup(s_shutdownTestWakeUs);
+        const esp_err_t timer = core::board::armDevShutdownTestWake(s_shutdownTestWakeUs);
         Serial.printf("[power-shutdown-test] timer_us=%llu result=%d\n",
                       (unsigned long long)s_shutdownTestWakeUs, (int)timer);
+    } else {
+        core::board::clearDevShutdownTestWake();
     }
 #endif
-    core::board::armDeepSleepWake(wakeEpoch);
     core::board::noteDeepSleepEntry(batteryPercent, parked);
     const esp_err_t ext0 = hal::sleep_pins::armExpanderWake();
     hal::sleep_pins::parkForRailsOff();
     Serial.printf("[power-switch] deep sleep now; wake on TCA_INT_N GPIO1 low, ext0=%d\n",
                   (int)ext0);
     core::time::prepareForDeepSleep();
+#if defined(CONFIG_RTC_CLK_SRC_INT_8MD256) && CONFIG_RTC_CLK_SRC_INT_8MD256
+    // Defense in depth for IDF 5.4.2 deep_sleep_start(): force_pd_flags sets
+    // RTC_SLEEP_PD_INT_8M unconditionally unless ESP_SLEEP_RTC_USE_RC_FAST_MODE
+    // is active. Keep both RC_FAST domain and sub-mode ON across deep sleep so
+    // the 8MD256 RTC clock and timer wakes never freeze at 0 Hz.
+    (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_ON);
+    (void)esp_sleep_sub_mode_config(ESP_SLEEP_RTC_USE_RC_FAST_MODE, true);
+#if defined(SOC_PM_SUPPORT_RTC_SLOW_MEM_PD) && SOC_PM_SUPPORT_RTC_SLOW_MEM_PD
+    (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_SLOW_MEM, ESP_PD_OPTION_ON);
+#endif
+#endif
     Serial.flush();
     delay(100);
     esp_deep_sleep_start();
@@ -246,6 +399,19 @@ void testPowerSwitchShutdown(uint32_t wakeSeconds) {
     // USB bench only: real accessory shutdown and deep sleep, with an added
     // temporary RTC timer so verification does not depend on a physical press.
     if (wakeSeconds < 1u || wakeSeconds > 3600u) wakeSeconds = 8u;
+    if (!s_setupComplete.load(std::memory_order_acquire) || !hal::wifi::taskBooted()) {
+        Serial.println("[power-shutdown-test] waiting for boot setup to finish...");
+        const uint32_t waitStart = millis();
+        while ((!s_setupComplete.load(std::memory_order_acquire) || !hal::wifi::taskBooted()) &&
+               (uint32_t)(millis() - waitStart) < 10000u) {
+            core::watchdog::feed();
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (!s_setupComplete.load(std::memory_order_acquire)) {
+            Serial.println("[power-shutdown-test] deferred: setup() not complete");
+            return;
+        }
+    }
     s_shutdownTestWakeUs = (uint64_t)wakeSeconds * 1000000ULL;
     Serial.printf("[power-shutdown-test] real shutdown; automatic wake in %lu seconds epoch=%ld\n",
                   (unsigned long)wakeSeconds, (long)time(nullptr));
@@ -269,6 +435,10 @@ void testScheduledDeepSleep(uint32_t seconds) {
 #endif
 
 bool servicePowerSwitch(uint32_t nowMs) {
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    serviceWakeReport(nowMs);
+    serviceSleepSoak(nowMs);
+#endif
     static bool initialized = false;
     static bool candidate = false;
     static bool stable = false;
@@ -277,7 +447,14 @@ bool servicePowerSwitch(uint32_t nowMs) {
     if ((uint32_t)(nowMs - lastPoll) < 15u) return false;
     lastPoll = nowMs;
 
-    const bool raw = hal::io::readPowerSwitch();
+    bool raw = false;
+    if (services::sys_hw::running()) {
+        const auto snap = services::sys_hw::buttonsSnapshot();
+        if (!snap.valid) return false;
+        raw = snap.powerSwitch;
+    } else {
+        raw = hal::io::readPowerSwitch();
+    }
     if (!initialized) {
         initialized = true;
         candidate = stable = raw;
@@ -344,22 +521,21 @@ static int64_t msUntilAlarm() {
 
 // Upload work that justifies keeping Wi-Fi up with the screen dark.
 static bool uploadWorkPending() {
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+    if (!s_sleepDrainForTest) return false;
+#endif
     auto* queue = services::uploads::readyQueue();
     if (!queue) return false;
     const auto c = queue->counts();
     return core::sleep_wake::uploadDrainWanted(c.active, c.pending, c.retrying);
 }
 
-// Close the eyes and switch off what a dark device does not need. Wi-Fi is the
-// caller's decision. Undone by brightenAfterSleep().
+// Close the eyes and switch off what a dark device does not need. Radios
+// (Wi-Fi stop before BLE controller shutdown) are the caller's decision after
+// RadioPause succeeds. Undone by brightenAfterSleep().
 static void darkenForSleep() {
     hal::display::clearContentArea(TFT_WHITE);
     ui::home_eyes::sleepTransition(hal::display::tft());
-    // Fully deinit the NimBLE controller (not just stop advertising) before light
-    // sleep so the BT controller isn't running through the sleep transition — the
-    // documented coexistence abort cause. Brought back by the wifi-task reconcile
-    // on wake only if actually needed (provisioning).
-    hal::ble::deinit();
     hal::display::setBacklight(false);
     hal::display::setPanelSleep(true);
     // Held in hardware reset; the wake chime's normal re-init releases it.
@@ -428,6 +604,7 @@ static bool drainUploadsDark(core::sleep_wake::Inputs& before) {
 static void finishWake(services::background_network::RadioPause* network, bool watchdogParked) {
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     s_sleepTestWakeAt=0;
+    s_wakeAt = millis() | 1u; s_wakeBleAt = s_wakeWifiAt = 0; s_wakeReportAt = 0;
 #endif
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
@@ -439,8 +616,13 @@ static void finishWake(services::background_network::RadioPause* network, bool w
     core::watchdog::feed();
 
     brightenAfterSleep();
-    if (network) hal::wifi::restore();
-    hal::ble::restoreAfterSleep();
+    if (network) {
+        // Restore BT controller BEFORE Wi-Fi allocates runtime DRAM pools so
+        // s_controllerHold hands back a contiguous block and Wi-Fi modem-sleep
+        // policy immediately sees hal::ble::controllerActive() == true.
+        hal::ble::restoreAfterSleep();
+        hal::wifi::restore();
+    }
 
     // The sleep loop has been reading the expander on this bus since the CPU
     // woke, so a full bus restart (and its 100 ms of settling) is only needed
@@ -453,6 +635,7 @@ static void finishWake(services::background_network::RadioPause* network, bool w
         if (hal::io::reinitAfterI2CRestart()) delay(50);
     }
     hal::io::restoreParkedInputs();
+    services::sys_hw::resumeAfterSleep();
 
     hal::input::resetRotaryEncoderPins();
     hal::input::beginRotaryInterrupts();
@@ -484,6 +667,7 @@ bool doBatterySleep() {
     if (shallowTest) { onExt = false; shallowLimitMs = s_shallowTestMs; s_shallowTestMs = 0; }
 #endif
     hal::power::saveFuelWorkaroundBeforeSleep();
+    (void)core::store::flushSync(2000u);
     Serial.printf("[services] sleep (timer=%lu s, extPower=%d)\n",
                   (unsigned long)core::sleep_timer::seconds(), (int)onExt);
 
@@ -509,6 +693,7 @@ bool doBatterySleep() {
         }
     }
 
+    services::phone_link::prepareForSleep();   // checkpoint link work before radios go
     services::background_network::RadioPause network;
     auto paused = network.acquire();
     // Already dark: a briefly busy consumer gets a few more chances rather than
@@ -535,10 +720,26 @@ bool doBatterySleep() {
         return false;
     }
     Serial.println("[services] sleep network quiescent");
+    services::sys_hw::pauseForSleep();
     services::automation::prepareForBatterySleep();
+    (void)services::storage_actor::flush(3000u);
 
     if (!dark) darkenForSleep();
+    // Stop Wi-Fi FIRST so its ~45 KiB internal DRAM pools are freed before
+    // shutting down the BT controller and reserving s_controllerHold.
     hal::wifi::stop();
+    vTaskDelay(pdMS_TO_TICKS(20));
+    if (onExt) {
+        // On USB power we stay awake in the busy-wait loop (no CPU light sleep),
+        // so keep the permanent BT controller intact and only suspend advertising.
+        hal::ble::suspend();
+    } else {
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+        hal::ble::shutdownForSleep(s_sleepReserveForTest);   // dev: off forces the unreserved wake
+#else
+        hal::ble::shutdownForSleep(true);
+#endif
+    }
 
     // Ignore a stuck-low button read left over from the wake gesture.
     // The power-off hold must be released before it can count as a new wake.
@@ -584,7 +785,10 @@ bool doBatterySleep() {
             esp_sleep_enable_timer_wakeup((uint64_t)nap * 1000ULL);
             if (timerOnly) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
             else (void)hal::sleep_pins::armExpanderWake();
+            Serial.flush();
+            hal::sleep_pins::holdForLightSleep();
             esp_light_sleep_start();
+            hal::sleep_pins::releaseAfterLightSleep();
             const bool interruptWake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
 
             core::sleep_wake::Inputs now = inputs;
@@ -637,76 +841,47 @@ bool doBatterySleep() {
 }
 
 // ---------------------------------------------------------------------------
-// svc_task — Core 0, NO I2C, NO NavHandler, NO display.
-//
-// Runs quote completion, deferred OTA scheduling and upload-manager work.
-// Upload initiation can wait for network ownership; the admission guard covers
-// the whole iteration, including that wait. BLE remains on ui_task.
-//
-// Everything that uses Wire/I2C (automation button reads, IMU, power gauge,
-// IO expander) stays in ui_task to avoid concurrent Wire access corrupting
-// the I2C bus and hanging camera init (SCCB = same bus).
+// Periodic service housekeeping — runs inside Core-0 `net_task` (replaces
+// retired 6 KiB `svc` task). NO I2C, NO NavHandler, NO display.
 // ---------------------------------------------------------------------------
 
-static void svcTask(void*) {
-    core::watchdog::subscribe();   // freeze detection for the background task
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-        core::watchdog::feed();
-        const uint32_t now = millis();
-        services::background_network::ServiceWork work;
-        if (!work) continue; // Still feed the watchdog while radio ownership is elsewhere.
+static void serviceHousekeepingStep(uint32_t now) {
+    services::background_network::ServiceWork work;
+    if (!work) return;
 
-        // Process completed agent text replies and persist quotes off ui_task.
-        services::morning_quote::serviceBackground(now);
+    // Process completed agent text replies and persist quotes off ui_task.
+    services::morning_quote::serviceBackground(now);
 
-        // BLE service was moved back to ui_task (see main_menu.cpp) to keep
-        // all SPI-touching work sequential with hal::display::flush().
+    const auto backgroundPolicy = core::health::backgroundPolicy();
 
-        const auto backgroundPolicy = core::health::backgroundPolicy();
-
-        // ---- OTA auto-check -----------------------------------------------
-        // svc_task has only 6 KB of stack. A TLS handshake to api.github.com
-        // needs ~12–16 KB (mbedTLS cert parsing + bignum key exchange).
-        // Calling fetchLatestRelease() here overflows the stack, corrupts
-        // adjacent lwIP state, and causes every TCP connect to return -1.
-        //
-        // Fix: just push the OTA app on the timer. ota_update_app::tick()
-        // runs on ui_task (16 KB stack) and does the HTTPS check safely.
-        // The app shows "Up to date" when already on the latest version.
-        if (core::release_policy::productionOnly) {
-            // Removing Developer hold must not enable unattended production
-            // updates. The user opens Update Firmware and confirms downloads.
-            if (services::automation::otaUpdateRequested()) {
-                services::automation::clearOtaRequest();
-                Serial.println("[ota] remote update ignored: open Update Firmware manually");
-            }
-        } else if (!s_updatePrompt.load()) {
-            if (services::automation::otaUpdateRequested()) {
-                services::automation::clearOtaRequest();
-                // Remote requests only open the confirmation UI, never install.
+    // ---- OTA auto-check ---------------------------------------------------
+    if (core::release_policy::productionOnly) {
+        if (services::automation::otaUpdateRequested()) {
+            services::automation::clearOtaRequest();
+            Serial.println("[ota] remote update ignored: open Update Firmware manually");
+        }
+    } else if (!s_updatePrompt.load()) {
+        if (services::automation::otaUpdateRequested()) {
+            services::automation::clearOtaRequest();
+            s_updatePrompt.store(true);
+        } else if (hal::wifi::connected() &&
+                   backgroundPolicy.allowAutomaticUpdate) {
+            static uint32_t s_otaCheckMs = 0;
+            if (s_otaCheckMs == 0) s_otaCheckMs = now;
+            if ((uint32_t)(now - s_otaCheckMs) >= OTA_AUTO_CHECK_INTERVAL_MS) {
+                s_otaCheckMs = now;
                 s_updatePrompt.store(true);
-            } else if (hal::wifi::connected() &&
-                       backgroundPolicy.allowAutomaticUpdate) {
-                static uint32_t s_otaCheckMs = 0;
-                if (s_otaCheckMs == 0) s_otaCheckMs = now;
-                if ((uint32_t)(now - s_otaCheckMs) >= OTA_AUTO_CHECK_INTERVAL_MS) {
-                    s_otaCheckMs = now;
-                    s_updatePrompt.store(true);
-                }
             }
         }
+    }
 
-        // ---- Upload manager -----------------------------------------------
-        // Initialization and tick may prepare storage or wait for network ownership.
-        // Keep both within ServiceWork admission, not just the worker wakeup.
-        if (core::health::backgroundPolicy().allowUploads) {
-            if ((uint32_t)(now - s_uploadTickMs) >= 250u) {
-                s_uploadTickMs = now;
-                services::uploads::ensureInit();
-                services::uploads::tick();
-                services::background_network::tick();
-            }
+    // ---- Upload discovery & deferred poller admission ---------------------
+    if (core::health::backgroundPolicy().allowUploads) {
+        if ((uint32_t)(now - s_uploadTickMs) >= 250u) {
+            s_uploadTickMs = now;
+            services::uploads::ensureInit();
+            services::uploads::tick();
+            services::background_network::tick();
         }
     }
 }
@@ -732,27 +907,20 @@ void init() {
 }
 
 bool startBackgroundTasks() {
+    (void)services::outbox::init();
     hal::wifi::startTask();
-    if (!hal::tasks::spawn(hal::tasks::Id::Services, svcTask)) {
-        Serial.println("[services] FAILED to start svc_task");
+    services::net_actor::setHousekeepingHook(serviceHousekeepingStep);
+    if (!services::net_actor::start()) {
+        Serial.println("[services] FAILED to start net_task");
+        s_setupComplete.store(true, std::memory_order_release);
         return false;
     }
-    Serial.println("[services] svc_task started on Core 0");
-    // Unified periodic-HTTP task: owns the automations GET (moved off ui_task)
-    // and, in later phases, telemetry/heartbeat/OTA polling.
-    // UI can already hold a Camera/radio reservation when deferred boot starts
-    // these tasks. Let the guarded service tick admit the worker; direct start
-    // would cancel that reservation's stop and occupy the capture stack.
+    // Request periodic polling admission (guarded by ServiceWork so an active
+    // Camera/radio reservation during deferred boot is respected).
     services::net_poll::requestStart();
-    // Without a saved network this is first-time phone setup, which needs its
-    // internal RAM for Wi-Fi beside BLE. Widget storage starts the poller on
-    // demand (installs), and nothing can be synced before Wi-Fi exists.
-    // Phone setup (no network yet, or onboarding unfinished) needs the internal
-    // RAM for Wi-Fi beside BLE; the poller starts on first use instead.
-    // A visit restart needs that RAM too; closing the visit starts the poller.
-    if (core::secrets::wifiNetworkCount() > 0 && services::onboarding_progress::load().completed &&
-        !services::phone_link::bootedForVisit())
+    if (core::secrets::wifiNetworkCount() > 0 && services::onboarding_progress::load().completed)
         widgets::sync::startPolling();
+    s_setupComplete.store(true, std::memory_order_release);
     return true;
 }
 

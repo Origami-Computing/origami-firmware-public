@@ -5,8 +5,9 @@
 #include <stdio.h>
 #include <SD.h>
 #include <TB_TFT_eSPI.h>
-#include <JPEGDecoder.h>
+#include <esp_jpeg_dec.h>
 #include <esp_heap_caps.h>
+#include <limits.h>
 #include "Pins.h"
 #include "config/ui_layout.h"
 #include "config/ui_theme.h"
@@ -112,6 +113,25 @@ static void initFramebuffer() {
 }
 
 
+static void applyPanelTimingLocked() {
+  // PORCTRL — 12-line front/back porch (ST7789 default).
+  s_tft.writecommand(0xB2);
+  s_tft.writedata(0x0C);
+  s_tft.writedata(0x0C);
+  s_tft.writedata(0x00);
+  s_tft.writedata(0x33);
+  s_tft.writedata(0x33);
+
+  // FRCTR2 — 0x13 (~53 Hz) slows panel scan so full-frame SPI push completes
+  // before the scan catches up; 0x1f (~39 Hz) during video playback.
+  s_tft.writecommand(0xC6);
+  s_tft.writedata(s_videoScan ? kVideoFrameRate : kUiFrameRate);
+
+  // TE (tearing effect) output on ST7789 — pulses HIGH during vblank.
+  s_tft.writecommand(0x35);
+  s_tft.writedata(0x00);
+}
+
 bool init() {
   pinMode(LCD_CS_PIN, OUTPUT);
   pinMode(SD_CS, OUTPUT);
@@ -127,23 +147,8 @@ bool init() {
   // light-up can never expose a white controller-default frame.
   s_tft.fillScreen(TFT_BLACK);
 
-  // PORCTRL — 12-line front/back porch (ST7789 default).
-  s_tft.writecommand(0xB2);
-  s_tft.writedata(0x0C);
-  s_tft.writedata(0x0C);
-  s_tft.writedata(0x00);
-  s_tft.writedata(0x33);
-  s_tft.writedata(0x33);
-
-  // FRCTR2 = 0x13 (~53Hz) — slows panel scan so full-frame SPI push
-  // completes before the scan catches up.
-  s_tft.writecommand(0xC6);
-  s_tft.writedata(kUiFrameRate);
   s_videoScan = false;
-
-  // TE (tearing effect) output on ST7789 — pulses HIGH during vblank.
-  s_tft.writecommand(0x35);
-  s_tft.writedata(0x00);
+  applyPanelTimingLocked();
   // Keep TE defined when the display/FPC is absent. The disconnected bare-board
   // input otherwise floats and can generate hundreds of thousands of bogus
   // rising-edge interrupts. The panel's driven TE output easily overrides the
@@ -470,126 +475,235 @@ void printf(const char* fmt, ...) {
   tft().print(buf);
 }
 
+namespace {
+bool parseJpegSofDimensions(const uint8_t* data, size_t len, unsigned& w, unsigned& h) {
+  if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+  size_t i = 2;
+  while (i + 3 < len) {
+    if (data[i++] != 0xFF) return false;
+    while (i < len && data[i] == 0xFF) ++i;
+    if (i >= len) return false;
+    const uint8_t marker = data[i++];
+    if (marker == 0xD9 || marker == 0xDA) return false;
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+    if (i + 2 > len) return false;
+    const size_t segLen = (size_t(data[i]) << 8) | data[i + 1];
+    if (segLen < 2 || segLen > len - i) return false;
+    if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+      if (segLen < 7) return false;
+      h = (unsigned(data[i + 3]) << 8) | data[i + 4];
+      w = (unsigned(data[i + 5]) << 8) | data[i + 6];
+      return w > 0 && h > 0;
+    }
+    i += segLen;
+  }
+  return false;
+}
+
+bool decodeJpegToRgb565(const uint8_t* data, size_t len, jpeg_pixel_format_t fmt,
+                        unsigned targetW, unsigned targetH,
+                        uint16_t** outPixels, unsigned& outW, unsigned& outH) {
+  *outPixels = nullptr;
+  outW = outH = 0;
+  if (!data || len < 4 || len > INT32_MAX) return false;
+
+  unsigned srcW = 0, srcH = 0;
+  const bool haveDims = parseJpegSofDimensions(data, len, srcW, srcH);
+
+  auto tryDecode = [&](uint16_t scaleW, uint16_t scaleH) -> bool {
+    jpeg_dec_config_t cfg{};
+    cfg.output_type = fmt;
+    cfg.scale.width = scaleW;
+    cfg.scale.height = scaleH;
+    cfg.rotate = JPEG_ROTATE_0D;
+    cfg.block_enable = false;
+    jpeg_dec_handle_t dec = nullptr;
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return false;
+
+    jpeg_dec_io_t io{};
+    jpeg_dec_header_info_t hdr{};
+    io.inbuf = const_cast<uint8_t*>(data);
+    io.inbuf_len = static_cast<int>(len);
+    int outLen = 0;
+    if (jpeg_dec_parse_header(dec, &io, &hdr) != JPEG_ERR_OK ||
+        hdr.width == 0 || hdr.height == 0 ||
+        jpeg_dec_get_outbuf_len(dec, &outLen) != JPEG_ERR_OK ||
+        outLen <= 0 || outLen > 4 * 1024 * 1024) {
+      jpeg_dec_close(dec);
+      return false;
+    }
+
+    auto* buf = static_cast<uint16_t*>(
+        heap_caps_aligned_calloc(16, 1, size_t(outLen), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) {
+      jpeg_dec_close(dec);
+      return false;
+    }
+    io.outbuf = reinterpret_cast<uint8_t*>(buf);
+    const bool ok = jpeg_dec_process(dec, &io) == JPEG_ERR_OK && io.out_size == outLen;
+    jpeg_dec_close(dec);
+    if (!ok) {
+      heap_caps_free(buf);
+      return false;
+    }
+    *outPixels = buf;
+    outW = hdr.width;
+    outH = hdr.height;
+    return true;
+  };
+
+  if (haveDims && targetW > 0 && targetH > 0 &&
+      (srcW % 8 == 0) && (srcH % 8 == 0) &&
+      (srcW > targetW * 2 || srcH > targetH * 2)) {
+    unsigned minW = (srcW + 7) / 8;
+    unsigned minH = (srcH + 7) / 8;
+    unsigned sw = targetW > minW ? targetW : minW;
+    unsigned sh = targetH > minH ? targetH : minH;
+    sw = (sw + 7u) & ~7u;
+    sh = (sh + 7u) & ~7u;
+    if (sw > srcW) sw = srcW;
+    if (sh > srcH) sh = srcH;
+    if (sw >= 8 && sh >= 8 && (sw < srcW || sh < srcH)) {
+      if (tryDecode(uint16_t(sw), uint16_t(sh))) return true;
+    }
+  }
+  return tryDecode(0, 0);
+}
+}  // namespace
+
 bool drawJpegFrame(const uint8_t* buf, size_t len, int screenW, int screenH) {
-  if (!buf || len == 0) return false;
-  if (!JpegDec.decodeArray(const_cast<uint8_t*>(buf), len)) return false;
-
-  uint16_t mcu_w = JpegDec.MCUWidth;
-  uint16_t mcu_h = JpegDec.MCUHeight;
-
+  if (!buf || len == 0 || screenW <= 0 || screenH <= 0) return false;
+  uint16_t* pixels = nullptr;
+  unsigned imgW = 0, imgH = 0;
+  if (!decodeJpegToRgb565(buf, len, JPEG_PIXEL_FORMAT_RGB565_BE, 0, 0, &pixels, imgW, imgH)) {
+    return false;
+  }
+  const int drawW = (int)imgW < screenW ? (int)imgW : screenW;
+  const int drawH = (int)imgH < screenH ? (int)imgH : screenH;
   hal::bus::lockSpi();
   s_tft.startWrite();
-  while (JpegDec.readSwappedBytes()) {
-    uint16_t* pImg = (uint16_t*)JpegDec.pImage;
-    uint32_t dx = JpegDec.MCUx * mcu_w;
-    uint32_t dy = JpegDec.MCUy * mcu_h;
-    if (dx < (uint32_t)screenW && dy < (uint32_t)screenH) {
-      s_tft.pushImage(dx, dy, mcu_w, mcu_h, pImg);
-    }
+  for (int y = 0; y < drawH; ++y) {
+    s_tft.pushImage(0, y, drawW, 1, pixels + size_t(y) * imgW);
   }
   s_tft.endWrite();
   hal::bus::unlockSpi();
+  heap_caps_free(pixels);
   return true;
 }
 
-static bool drawDecodedJpegScaled(int32_t dstX,int32_t dstY,int32_t maxW,int32_t maxH,ImageFit fit);
 bool drawJpegFileScaled(const char* path,
                         int32_t dstX, int32_t dstY,
                         int32_t maxW, int32_t maxH, ImageFit fit) {
   if (!path || maxW <= 0 || maxH <= 0) return false;
+  constexpr size_t kMaxBytes = 2u * 1024u * 1024u;
+  uint8_t* data = nullptr;
+  size_t bytes = 0;
 
   hal::bus::lockSpi();
-  if (!JpegDec.decodeSdFile(path)) {
-    hal::bus::unlockSpi();
+  File f = SD.open(path, FILE_READ);
+  if (f) {
+    const size_t sz = f.size();
+    if (sz >= 4 && sz <= kMaxBytes) {
+      data = static_cast<uint8_t*>(
+          heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (data) {
+        size_t got = 0;
+        while (got < sz) {
+          const size_t n = f.read(data + got, sz - got);
+          if (n == 0) break;
+          got += n;
+        }
+        if (got == sz) {
+          bytes = sz;
+        } else {
+          heap_caps_free(data);
+          data = nullptr;
+        }
+      }
+    }
+    f.close();
+  }
+  hal::bus::unlockSpi();
+  if (!data || !bytes) return false;
+
+  const bool ok = drawJpegBufferScaled(data, bytes, dstX, dstY, maxW, maxH, fit);
+  heap_caps_free(data);
+  return ok;
+}
+
+bool drawJpegBufferScaled(const uint8_t* data, size_t bytes,
+                          int32_t dstX, int32_t dstY,
+                          int32_t maxW, int32_t maxH, ImageFit fit) {
+  if (!data || !bytes || maxW <= 0 || maxH <= 0) return false;
+  uint16_t* src = nullptr;
+  unsigned imgW = 0, imgH = 0;
+  if (!decodeJpegToRgb565(data, bytes, JPEG_PIXEL_FORMAT_RGB565_BE,
+                          unsigned(maxW), unsigned(maxH), &src, imgW, imgH)) {
     return false;
   }
 
-  return drawDecodedJpegScaled(dstX,dstY,maxW,maxH,fit);
-}
-bool drawJpegBufferScaled(const uint8_t* data,size_t bytes,int32_t dstX,int32_t dstY,int32_t maxW,int32_t maxH,ImageFit fit) {
-  if(!data || !bytes || maxW<=0 || maxH<=0)return false;
-  hal::bus::lockSpi();
-  if(!JpegDec.decodeArray(const_cast<uint8_t*>(data),bytes)){hal::bus::unlockSpi();return false;}
-  return drawDecodedJpegScaled(dstX,dstY,maxW,maxH,fit);
-}
-// Both file and memory decoders enter with the shared decoder/SPI lock held.
-static bool drawDecodedJpegScaled(int32_t dstX,int32_t dstY,int32_t maxW,int32_t maxH,ImageFit fit) {
-  const int imgW  = (int)JpegDec.width;
-  const int imgH  = (int)JpegDec.height;
-  const int mcu_w = (int)JpegDec.MCUWidth;
-  const int mcu_h = (int)JpegDec.MCUHeight;
-
-  if(fit==ImageFit::Cover){
-    if(imgW<=0||imgH<=0||maxW>280||maxH>240){JpegDec.abort();hal::bus::unlockSpi();return false;}
-    auto* fb=static_cast<uint16_t*>(heap_caps_malloc(size_t(maxW)*maxH*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-    if(!fb){JpegDec.abort();hal::bus::unlockSpi();return false;}
-    core::images::Cover cover(imgW,imgH,maxW,maxH);
-    while(JpegDec.readSwappedBytes()){
-      const int sx0=JpegDec.MCUx*mcu_w,sy0=JpegDec.MCUy*mcu_h;
-      const int x0=cover.boundary(sx0,true),x1=cover.boundary(sx0+mcu_w,true);
-      const int y0=cover.boundary(sy0,false),y1=cover.boundary(sy0+mcu_h,false);
-      const auto* pixels=static_cast<const uint16_t*>(JpegDec.pImage);
-      for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)
-        fb[y*maxW+x]=pixels[(cover.y(y)-sy0)*mcu_w+cover.x(x)-sx0];
+  if (fit == ImageFit::Cover) {
+    if (maxW > 280 || maxH > 240) {
+      heap_caps_free(src);
+      return false;
     }
-    hal::bus::unlockSpi();
-    tft().pushImage(dstX,dstY,maxW,maxH,fb);heap_caps_free(fb);return true;
+    auto* fb = static_cast<uint16_t*>(
+        heap_caps_malloc(size_t(maxW) * size_t(maxH) * 2u, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!fb) {
+      heap_caps_free(src);
+      return false;
+    }
+    core::images::Cover cover((int)imgW, (int)imgH, (int)maxW, (int)maxH);
+    for (int y = 0; y < maxH; ++y) {
+      const int sy = cover.y(y);
+      const uint16_t* srcRow = src + size_t(sy) * imgW;
+      uint16_t* dstRow = fb + size_t(y) * size_t(maxW);
+      for (int x = 0; x < maxW; ++x) {
+        dstRow[x] = srcRow[cover.x(x)];
+      }
+    }
+    heap_caps_free(src);
+    tft().pushImage(dstX, dstY, maxW, maxH, fb);
+    heap_caps_free(fb);
+    return true;
   }
 
   float scaleW = (float)maxW / (float)imgW;
   float scaleH = (float)maxH / (float)imgH;
-  float scale  = (scaleW < scaleH) ? scaleW : scaleH;
+  float scale = (scaleW < scaleH) ? scaleW : scaleH;
   if (scale > 1.0f) scale = 1.0f;
 
   const int dstW = (int)((float)imgW * scale);
   const int dstH = (int)((float)imgH * scale);
+  if (dstW <= 0 || dstH <= 0) {
+    heap_caps_free(src);
+    return false;
+  }
   const int offX = (int)(dstX + (maxW - dstW) / 2);
   const int offY = (int)(dstY + (maxH - dstH) / 2);
 
-  uint16_t* fb = (uint16_t*)heap_caps_malloc(
-      (size_t)dstW * (size_t)dstH * sizeof(uint16_t),
-      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-  TFT_eSPI& c = tft();
-
-  if (fb) {
-    const float invScale = 1.0f / scale;
-    while (JpegDec.readSwappedBytes()) {
-      const uint16_t* pImg = (const uint16_t*)JpegDec.pImage;
-      const int sx0 = (int)JpegDec.MCUx * mcu_w;
-      const int sy0 = (int)JpegDec.MCUy * mcu_h;
-      int dp0x = (int)((float)sx0           * scale);
-      int dp0y = (int)((float)sy0           * scale);
-      int dp1x = (int)((float)(sx0 + mcu_w) * scale);
-      int dp1y = (int)((float)(sy0 + mcu_h) * scale);
-      if (dp1x > dstW) dp1x = dstW;
-      if (dp1y > dstH) dp1y = dstH;
-      for (int py = dp0y; py < dp1y; py++) {
-        int sy = (int)((float)py * invScale) - sy0;
-        if (sy < 0) sy = 0; if (sy >= mcu_h) sy = mcu_h - 1;
-        const uint16_t* srcRow = pImg + sy * mcu_w;
-        uint16_t*       dstRow = fb   + py * dstW;
-        for (int px = dp0x; px < dp1x; px++) {
-          int sx = (int)((float)px * invScale) - sx0;
-          if (sx < 0) sx = 0; if (sx >= mcu_w) sx = mcu_w - 1;
-          dstRow[px] = srcRow[sx];
-        }
-      }
-    }
-    hal::bus::unlockSpi();
-    c.pushImage(offX, offY, dstW, dstH, fb);
-    heap_caps_free(fb);
-  } else {
-    // Fallback: center-crop at native resolution into canvas
-    const int cropOffX = (int)(dstX + (maxW - imgW) / 2);
-    const int cropOffY = (int)(dstY + (maxH - imgH) / 2);
-    while (JpegDec.readSwappedBytes()) {
-      const int dx = (int)(JpegDec.MCUx * mcu_w) + cropOffX;
-      const int dy = (int)(JpegDec.MCUy * mcu_h) + cropOffY;
-      c.pushImage(dx, dy, mcu_w, mcu_h, (uint16_t*)JpegDec.pImage);
-    }
-    hal::bus::unlockSpi();
+  auto* fb = static_cast<uint16_t*>(
+      heap_caps_malloc(size_t(dstW) * size_t(dstH) * sizeof(uint16_t),
+                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!fb) {
+    heap_caps_free(src);
+    return false;
   }
+  const float invScale = 1.0f / scale;
+  for (int py = 0; py < dstH; ++py) {
+    int sy = (int)((float)py * invScale);
+    if (sy >= (int)imgH) sy = (int)imgH - 1;
+    const uint16_t* srcRow = src + size_t(sy) * imgW;
+    uint16_t* dstRow = fb + size_t(py) * size_t(dstW);
+    for (int px = 0; px < dstW; ++px) {
+      int sx = (int)((float)px * invScale);
+      if (sx >= (int)imgW) sx = (int)imgW - 1;
+      dstRow[px] = srcRow[sx];
+    }
+  }
+  heap_caps_free(src);
+  tft().pushImage(offX, offY, dstW, dstH, fb);
+  heap_caps_free(fb);
   return true;
 }
 
@@ -626,6 +740,21 @@ void setBacklight(bool on) {
 #endif
 }
 
+static void restoreControllerStateLocked() {
+  // Defense-in-depth after sleep-out: re-apply critical ST7789 registers so an
+  // unexpected controller reset cannot leave COLMOD=0x66 (RGB666), INVOFF,
+  // TEOFF, or default MADCTL/timing active on wake.
+  s_tft.writecommand(0x13);  // NORON
+  s_tft.writecommand(0xB0);  // RAMCTRL (5-to-6 bit conversion: r0=r5, b0=b5)
+  s_tft.writedata(0x00);
+  s_tft.writedata(0xE0);
+  s_tft.writecommand(0x3A);  // COLMOD (16-bit RGB565)
+  s_tft.writedata(0x55);
+  s_tft.setRotation(s_canvasRedirect ? 0 : 3);
+  applyPanelTimingLocked();
+  s_tft.writecommand(0x21);  // INVON
+}
+
 void setPanelSleep(bool asleep) {
   if (asleep == s_panelAsleep) return;
   const uint32_t since = millis() - s_panelSleepChangedMs;
@@ -638,9 +767,11 @@ void setPanelSleep(bool asleep) {
   } else {
     s_tft.writecommand(0x11);  // SLPOUT
     delay(5);
+    restoreControllerStateLocked();
     s_tft.writecommand(0x29);  // DISPON
   }
   hal::bus::unlockSpi();
+  if (!asleep) markAllDirty();
   s_panelAsleep = asleep;
   s_panelSleepChangedMs = millis();
   if (!s_panelSleepChangedMs) s_panelSleepChangedMs = 1;
@@ -655,15 +786,14 @@ void rampBacklight(uint16_t durationMs) {
   constexpr uint8_t  kRes   = 8;     // 0..255 duty
   constexpr uint32_t kFreq  = 5000;
   constexpr int      kSteps = 32;
-  ledcSetup(kCh, kFreq, kRes);
-  ledcAttachPin(LCD_BACKLIGHT_PIN, kCh);
+  ledcAttachChannel(LCD_BACKLIGHT_PIN, kFreq, kRes, kCh);
   for (int i = 1; i <= kSteps; i++) {
-    ledcWrite(kCh, (255 * i) / kSteps);
+    ledcWrite(LCD_BACKLIGHT_PIN, (255 * i) / kSteps);
     delay(durationMs / kSteps);
   }
-  ledcWrite(kCh, 255);
+  ledcWrite(LCD_BACKLIGHT_PIN, 255);
   // Revert to plain GPIO so setBacklight()/sleep stay digital-consistent.
-  ledcDetachPin(LCD_BACKLIGHT_PIN);
+  ledcDetach(LCD_BACKLIGHT_PIN);
   pinMode(LCD_BACKLIGHT_PIN, OUTPUT);
   digitalWrite(LCD_BACKLIGHT_PIN, HIGH);
 #else

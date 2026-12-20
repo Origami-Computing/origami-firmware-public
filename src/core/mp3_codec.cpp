@@ -1,7 +1,7 @@
 #define MINIMP3_IMPLEMENTATION
 #include "core/mp3_codec.h"
 
-#include <SD.h>
+#include <FS.h>
 #include <cstring>
 #include <esp_heap_caps.h>
 

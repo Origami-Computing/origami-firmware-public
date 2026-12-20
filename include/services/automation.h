@@ -89,6 +89,14 @@ uint32_t morningAlarmSnoozeRemainingMs();
 /** Test the wake-up flow immediately without changing the saved daily alarm. */
 bool previewMorningAlarm(AlertSound sound, uint8_t vibration = 0);
 
+/** Optional composition-wired hooks for morning-alarm lifecycle so standard
+ *  alarms and automation scheduling have zero direct dependency on morning
+ *  quote fetching or the morning routine app. UI-task only; callbacks must
+ *  not navigate directly inside service(). */
+using MorningRingHook = void (*)(time_t fireEpoch);
+using MorningCompleteHook = void (*)();
+void setMorningHooks(MorningRingHook onRing, MorningCompleteHook onComplete);
+
 /** Consume the one-shot handoff raised after the Good Morning animation. */
 bool takeMorningRoutineRequest();
 

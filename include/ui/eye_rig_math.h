@@ -18,7 +18,8 @@ inline const Preset* preset(const char* name) {
   return nullptr;
 }
 inline float bezier(float t,float x1,float y1,float x2,float y2) {
-  if(t<=0) return 0; if(t>=1) return 1;
+  if(t<=0) return 0;
+  if(t>=1) return 1;
   float lo=0,hi=1,u=t;
   for(int i=0;i<14;++i) {
     u=(lo+hi)*.5f;
@@ -42,11 +43,22 @@ inline Lid interpolate(const Lid& a,const Lid& b,float t) {
 inline Pose interpolate(const Pose& a,const Pose& b,float t) {
   return {interpolate(a.left,b.left,t),interpolate(a.right,b.right,t),mix(a.scale,b.scale,t)};
 }
-// A quiet thinking pose from the existing design-language preset. Keep the
-// canonical scale; only the lids settle, with no roaming or curious flashes.
-inline Pose quietThinkingPose(float amount=1) {
+// Lids part of the way to the design-language thinking preset (mix 0..1). Keep
+// the canonical scale; only the lids move, with no roaming or curious flashes.
+constexpr float kQuietThinking=.3f,kDeepThinking=.5f;
+inline Pose thinkingPose(float lidMix) {
   const auto* thinking=preset("thinking");
-  return interpolate(kPresets[0].pose,thinking?thinking->pose:kPresets[0].pose,.3f*clamp(amount,0,1));
+  return interpolate(kPresets[0].pose,thinking?thinking->pose:kPresets[0].pose,clamp(lidMix,0,1));
+}
+inline Pose quietThinkingPose(float amount=1) { return thinkingPose(kQuietThinking*clamp(amount,0,1)); }
+// While Kami reads your words: settle to the quiet pose over 300 ms, deepening
+// and relaxing every kReadingLidMs. Returns thinkingPose's mix.
+constexpr uint32_t kReadingLidMs=2800;
+inline float readingLidMix(uint32_t ageMs) {
+  const float phase=(ageMs%kReadingLidMs)/(kReadingLidMs*.5f);
+  const float loop=phase<1?bezier(phase,.45f,0,.25f,1):1-bezier(phase-1,.45f,0,.25f,1);
+  const float left=1-clamp(ageMs/300.f,0,1);
+  return mix(kQuietThinking,kDeepThinking,loop)*(1-left*left*left);
 }
 struct Span { float a,b; };
 inline int subtract(Span* spans,int n,float a,float b) {

@@ -254,6 +254,17 @@ int main(int argc,char** argv){
  core::avi::Info limitedInfo;
  assert(core::avi::parse(limited.data(),limited.size(),limitedInfo));
  assert(uint64_t(limitedInfo.frames)*limitedInfo.intervalUs==uint64_t(Recording::kMaxDurationMs)*1000);
+ // Size limit: the finished file (header and index included) stays within what the
+ // server accepts, and comes close enough that little recording time is lost.
+ std::vector<uint8_t> big=jpeg;big.insert(big.end()-2,core::avi::kJpegFrameBytes-big.size(),0);
+ assert(r.begin(640,480));waitFor(r,State::Recording);
+ for(uint32_t i=0;r.state()==State::Recording && i<2000;)
+  if(r.submit(big.data(),big.size(),i*100))++i;else std::this_thread::yield();
+ waitFor(r,State::Saved);r.close();join();assert(!allocations);
+ {const auto& full=files.at(r.path());core::avi::Info info;
+  assert(full.size()<=Recording::kMaxFileBytes && full.size()>Recording::kMaxFileBytes-1024*1024);
+  assert(core::avi::parse(full.data(),full.size(),info) && info.frames==r.frames());}
+ files.erase(r.path());
  // Combined recording uses a bounded stream, not a full-duration PCM allocation.
  services::camera::Session camera;
  camera.active=false;assert(!r.beginWithAudio(camera,640,480));camera.active=true;
@@ -356,6 +367,16 @@ int main(int argc,char** argv){
   if(failClose)assert(files.count(std::string(r.path())+".part"));
  }
  failWrite=0;failSeek=failRename=failClose=false;
+ // The same limit with sound: queued pictures and the end of the sound still fit.
+ micLimit=96000;
+ assert(r.beginWithAudio(camera,640,480));waitFor(r,State::Recording);
+ const uint32_t bigStart=millis();
+ for(uint32_t i=1;r.state()==State::Recording && i<2000;)
+  if(r.submit(big.data(),big.size(),bigStart+i*100))++i;else std::this_thread::yield();
+ waitFor(r,State::Saved);r.close();join();assert(!allocations&&!micOwners&&!micLeases);
+ {const auto& full=files.at(r.path());
+  assert(full.size()<=Recording::kMaxFileBytes && full.size()>Recording::kMaxFileBytes-4*1024*1024);}
+ files.erase(r.path());micLimit=9600;
  // Reserving the clip's name can take seconds (counter behind the card's files, each
  // retry saving the manifest in a busy /upload_queue). The microphone must not fill its
  // 1 s ring before the file is open (found 2026-12-03: "Audio buffer overrun", clip lost).
@@ -374,5 +395,5 @@ int main(int argc,char** argv){
  fastMic=false;micLimit=9600;failMicRead=true;
  assert(r.beginWithAudio(camera,640,480));waitFor(r,State::Failed);r.close();join();
  assert(strstr(r.error(),"read failed")&&!allocations&&!micOwners&&!micLeases);failMicRead=false;
- std::cout<<"PASS: recording lifecycle, queue overload, AVI index/padding, allocation/spawn/I/O failures, duration limit and wraparound\n";
+ std::cout<<"PASS: recording lifecycle, queue overload, AVI index/padding, allocation/spawn/I/O failures, duration and size limits, and wraparound\n";
 }

@@ -41,6 +41,7 @@ namespace alarms {void reload(){assert(!preview);operations+='R';++loads;}}
 namespace hal {namespace display {void markAllDirty(){++dirty;}}}
 namespace ui {namespace focused_label {void reset(){}}}
 namespace screen_chrome_layout {const uint16_t kAlarmsListTopBarColor=0;}
+static AppPresentation presentation(){return AppPresentation{true,true,AppPresentation::StatusBar::Hidden};}
 void screenTick(uint32_t){}void onInput(int){}void onDraw(TFT_eSprite&){}
 void buildAlarmListScene(){}void buildAlarmEditScene(){}
 // Telemetry is orthogonal to the lifecycle behavior under test.

@@ -181,6 +181,12 @@ bool WavPlayer::startTrack(const char* path) {
     ring_.reset();
     clearSpectrum();
 
+    if (!hal::audio::ensurePlaybackReady()) {
+        Serial.println("[wav] Codec playback ready failed");
+        stopTrackUnlocked();
+        return false;
+    }
+
     if (!hal::audio::txBegin((uint32_t)info_.hz)) {
         Serial.println("[wav] I2S init failed");
         stopTrackUnlocked();
@@ -215,7 +221,7 @@ bool WavPlayer::startPcm(const int16_t* pcm,uint32_t frames,uint32_t rate,bool l
     info_={};info_.hz=rate;info_.channels=1;info_.durationMs=uint32_t(uint64_t(frames)*1000/rate);
     strncpy(info_.title,"Generated audio",sizeof(info_.title)-1);
     progress_.reset();outputProgress_.reset();outputSampleRemainder_=0;wantsNext_=false;streamFailed_=false;clearSpectrum();
-    if (!hal::audio::txBegin(rate)) {stopTrackUnlocked();return false;}
+    if (!hal::audio::ensurePlaybackReady() || !hal::audio::txBegin(rate)) {stopTrackUnlocked();return false;}
     playing_=true;usageTrackActive_=true;core::usage::emit("recordings","audio.start");return true;
 }
 
@@ -227,7 +233,7 @@ bool WavPlayer::startPcmStream(uint32_t rate) {
     info_={}; info_.hz=rate; info_.channels=1;
     progress_.reset(); outputProgress_.reset(); outputSampleRemainder_=0;
     wantsNext_=false; streamFailed_=false; masterRecording_=false;
-    if(!hal::audio::txBegin(rate)) return false;
+    if(!hal::audio::ensurePlaybackReady() || !hal::audio::txBegin(rate)) return false;
     livePcm_=true; liveFinished_=false; playing_=true;
     return true;
 }

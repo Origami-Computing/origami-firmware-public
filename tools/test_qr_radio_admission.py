@@ -26,7 +26,7 @@ int driverMode=WIFI_OFF; // initialized Wi-Fi driver (1 = STA)
 void vTaskDelay(unsigned ms){assert(ms==80);trace+='T';}
 enum class RadioState{Suspended};
 void setRadioState(RadioState,const char*){trace+='S';}
-namespace hal {namespace ble {bool started(){return ::ble;}void deinit(){trace+='B';}}}
+namespace hal {namespace ble {bool started(){return ::ble;}void suspend(){trace+='B';}}}
 struct {void setAutoReconnect(bool on){assert(!on);trace+='A';}
  bool disconnect(bool off){trace+=off?'D':'d';return disconnectOk;}
  bool mode(int mode){assert(mode==WIFI_OFF);trace+='M';return offOk;}

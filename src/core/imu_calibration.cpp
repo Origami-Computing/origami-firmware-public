@@ -1,6 +1,6 @@
 #include "core/imu_calibration.h"
+#include "core/store.h"
 
-#include <Preferences.h>
 #include <math.h>
 #include <string.h>
 
@@ -119,32 +119,18 @@ bool isValid(const Profile& profile) {
 
 bool load(Profile* out) {
   if (!out) return false;
-  Preferences preferences;
-  // Open read/write so Preferences creates the namespace on first use instead
+  // Open read/write so the namespace is created on first use instead
   // of emitting a misleading NVS NOT_FOUND error for an uncalibrated device.
-  if (!preferences.begin("imu_cal", false)) return false;
-  const size_t stored = preferences.getBytesLength("profile");
-  const size_t read = stored == sizeof(Profile)
-                          ? preferences.getBytes("profile", out, sizeof(Profile)) : 0;
-  preferences.end();
-  return read == sizeof(Profile) && isValid(*out);
+  return core::store::getBlobRw("imu_cal", "profile", out, sizeof(Profile)) && isValid(*out);
 }
 
 bool save(const Profile& source) {
   if (!isValid(source)) return false;
-  Preferences preferences;
-  if (!preferences.begin("imu_cal", false)) return false;
-  const size_t written = preferences.putBytes("profile", &source, sizeof(Profile));
-  preferences.end();
-  return written == sizeof(Profile);
+  return core::store::putBlob("imu_cal", "profile", &source, sizeof(Profile));
 }
 
 bool clear() {
-  Preferences preferences;
-  if (!preferences.begin("imu_cal", false)) return false;
-  const bool removed = preferences.remove("profile");
-  preferences.end();
-  return removed;
+  return core::store::removeKey("imu_cal", "profile");
 }
 
 Vec3 transform(const Profile& profile, Vec3 sensorVector) {

@@ -11,9 +11,17 @@
 #include "core/golf.h"
 #include "ui/golf_render.h"
 
+#ifdef KAMI_KAPP_MODULE
+namespace kapp_kres { class ArtCache; }
+#endif
+
 namespace ui {
 namespace golf {
 using namespace core::golf;
+
+#ifdef KAMI_KAPP_MODULE
+void setDrawKresCache(kapp_kres::ArtCache* cache);
+#endif
 
 constexpr int kScreenW = 280, kScreenH = 240, kTop = 38;   // below the system status bar
 constexpr int kFeedbackX = 2, kFeedbackY = 82, kFeedbackW = 58, kFeedbackH = 104;    // the Shot Meter panel

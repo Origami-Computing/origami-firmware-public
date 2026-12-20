@@ -56,8 +56,9 @@ code = r'''
 struct Log {void println(const char*){} template<class... T>void printf(const char*,T...){}} Serial;
 std::vector<uint8_t> fixture;
 struct Storage {File open(const char*){return File(fixture);}} SD;
-int locks=0,txStarts=0;
-namespace hal {namespace bus {void lockSpi(){++locks;}void unlockSpi(){--locks;}}namespace audio {bool txBegin(unsigned){++txStarts;return true;}}}
+int locks=0,txStarts=0,playbackReadyCalls=0;
+bool playbackReadyOk=true;
+namespace hal {namespace bus {void lockSpi(){++locks;}void unlockSpi(){--locks;}}namespace sd {File openLocked(const char*){return File(fixture);}}namespace audio {bool ensurePlaybackReady(){++playbackReadyCalls;return playbackReadyOk;}bool txBegin(unsigned){++txStarts;return true;}}}
 namespace core {namespace usage {void emit(const char*,const char*){}} namespace dsp {template<class... T>void pushStereoWithVolumeBasisPoints(T...){}}}
 struct Worker {bool cleanupPending(){return false;}};
 struct PlaybackWorker {struct Control {Control(Worker&){}explicit operator bool(){return true;}};};
@@ -66,11 +67,12 @@ struct Progress {unsigned ms=0;void reset(){ms=0;}void add(int n,int hz){ms+=n*1
 struct Mp3Player {
  Worker worker_; Ring ring_; Progress progress_;core::audio::Mp3Codec codec_;
  uint8_t input[16384]{};uint8_t* inBuf_=input;int16_t decodeBuf_[MINIMP3_MAX_SAMPLES_PER_FRAME]{};
- File file_;bool fileOpen_=false,playing_=false,usageTrackActive_=false;
+ File file_;bool fileOpen_=false,playing_=false,usageTrackActive_=false,sessionOpen_=false,sessionReady_=false;
  char currentPath_[192]{};unsigned fileSize_=0,audioStart_=0,lastGoodFilePos_=0,decodeNoProgressCount_=0;
  int detectedRate_=0;unsigned estBitrate_=0;
  struct Info {int hz=0,channels=0;unsigned bitrateKbps=0,durationMs=0;char title[64]{},artist[64]{};} info_;
  Mp3Player(){codec_.init(input,sizeof(input));}
+ bool init(){return true;}bool ensureReady(){return true;}
  bool startTask(){return true;}void stopTrackUnlocked(){playing_=false;fileOpen_=false;file_.close();}
  bool parseID3_();bool startTrack(const char*);void seekRelativeSeconds(int);
  int decodeOneFrame_(){return 0;}int scaledVolumeBasisPoints(){return 1000;}
@@ -135,7 +137,32 @@ int main(){
  // A short track cannot underflow when seeking beyond its estimated duration.
  fixture=tag(Bytes(40000));offset=fixture.size();append(fixture,audio());
  {Mp3Player p;assert(p.startTrack("/short.mp3"));p.file_.seeks.clear();p.seekRelativeSeconds(99);assert(p.file_.seeks.front()==offset&&p.progress_.ms==0);}
- puts("PASS MP3 startup/ID3 bounds, metadata extraction, real MPEG decode, failed-start cleanup and metadata-aware seeking");
+ // Stacked consecutive ID3v2 tags: skip both tags and keep title/artist across tags.
+ {Bytes t1=tag(textFrame("TIT2","First Tag",3),3);
+  Bytes t2=tag(textFrame("TPE1","Second Tag",3),3);
+  Bytes stacked=t1;append(stacked,t2);
+  playable(stacked,stacked.size(),"First Tag","Second Tag");}
+ // Leading zero-padding > 16 KiB before the first MPEG frame still probes cleanly (multi-iteration probe).
+ {Bytes padded(20000,0);append(padded,audio());
+  fixture=padded;Mp3Player p;assert(p.startTrack("/music/padded.mp3"));
+  assert(p.info_.hz==44100&&p.playing_&&locks==0);}
+ // Xing/LAME VBR info header frame before real audio frames probes cleanly.
+ {Bytes vbr=audio(1);const char* xing="Xing";memcpy(vbr.data()+36,xing,4);
+  append(vbr,audio(4));fixture=vbr;Mp3Player p;assert(p.startTrack("/music/vbr.mp3"));
+  assert(p.info_.hz==44100&&p.playing_&&locks==0);}
+ // Multi-track sequential playback ensures codec playback readiness before every track.
+ {Mp3Player p;int beforeReady=playbackReadyCalls,beforeTx=txStarts;
+  for(int track=0;track<3;++track){
+   fixture=tag(textFrame("TIT2",track==0?"Song1":track==1?"Song2":"Song3",3),3);
+   append(fixture,audio());
+   assert(p.startTrack("/music/multi.mp3")&&p.playing_&&p.info_.hz==44100);
+  }
+  assert(playbackReadyCalls==beforeReady+3&&txStarts==beforeTx+3);}
+ // Codec playback-ready failure cleans up file without opening TX.
+ {Mp3Player p;playbackReadyOk=false;int beforeTx=txStarts;fixture=audio();
+  assert(!p.startTrack("/music/nocodec.mp3")&&!p.fileOpen_&&!p.playing_&&txStarts==beforeTx&&locks==0);
+  playbackReadyOk=true;}
+ puts("PASS MP3 startup/ID3 bounds, stacked ID3v2, Xing/padded probe, multi-track ensurePlaybackReady, failed-start cleanup and metadata-aware seeking");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:
@@ -145,7 +172,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (directory / 'esp_heap_caps.h').write_text('#include <cstdlib>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\n#define MALLOC_CAP_INTERNAL 4\ninline void* heap_caps_malloc(size_t n,int){return malloc(n);}\n')
     (directory / 'test.cpp').write_text(code)
     subprocess.run(['c++', '-std=c++17', '-fsanitize=address,undefined',
-                    '-I'+str(directory), '-I'+str(ROOT/'include'),
+                    '-I'+str(directory), '-I'+str(ROOT/'include'), '-I'+str(ROOT/'lib/minimp3/src'),
                     str(directory/'test.cpp'), str(ROOT/'src/core/mp3_codec.cpp'),
                     '-o', str(directory/'test')], check=True)
     subprocess.run([str(directory/'test')], check=True)

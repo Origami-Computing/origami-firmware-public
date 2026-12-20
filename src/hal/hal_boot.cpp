@@ -1,4 +1,5 @@
 #include "hal/hal_boot.h"
+#include "core/store.h"
 
 #include <Arduino.h>
 #include <esp_ota_ops.h>
@@ -37,6 +38,7 @@ bool setBootApp(App app) {
 
 void rebootTo(App app) {
   if (setBootApp(app)) {
+    (void)core::store::flushSync(3000u);
     delay(50);
     ESP.restart();
   }

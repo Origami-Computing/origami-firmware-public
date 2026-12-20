@@ -2,7 +2,7 @@
 #include "config/ui_layout.h"
 // Shared device/preview renderer; native RGB565 animation frames on the MCU.
 // All output is RGB565 at 280x240; no browser font or enlarged tiny sprites.
-#if defined(ARDUINO) || defined(ONBOARDING_BAKED_TEST)
+#if defined(ARDUINO) || defined(ONBOARDING_BAKED_TEST) || defined(KRES_HOST_TEST)
 #include "assets/onboarding_animations.h"
 #endif
 #include <cmath>
@@ -154,7 +154,9 @@ template<class C> void cornerIcon(C& c,float x0,float y0,float scale,float press
  }
 }
 template<class C> void buttonDemo(C& c,unsigned ms) {
-#if defined(ARDUINO) || defined(ONBOARDING_BAKED_TEST)
+#if !defined(KAMI_EMBED_STATIC_ART) && (defined(ARDUINO) || defined(KRES_HOST_TEST))
+ if(ui::onboarding_baked::shoulder(c,ms))return;
+#elif defined(ONBOARDING_BAKED_TEST)
  ui::onboarding_baked::shoulder(c,ms);return;
 #endif
  const unsigned t=ms%2600;
@@ -183,7 +185,9 @@ template<class C> struct Mirror {
  void fillRect(int x,int y,int w,int h,uint16_t color){target.fillRect(280-x-w,y,w,h,color);}
 };
 template<class C> void dialDemo(C& c,unsigned ms,bool rotate) {
-#if defined(ARDUINO) || defined(ONBOARDING_BAKED_TEST)
+#if !defined(KAMI_EMBED_STATIC_ART) && (defined(ARDUINO) || defined(KRES_HOST_TEST))
+ if(rotate?ui::onboarding_baked::rotate(c,ms):ui::onboarding_baked::press(c,ms))return;
+#elif defined(ONBOARDING_BAKED_TEST)
  if(rotate)ui::onboarding_baked::rotate(c,ms);else ui::onboarding_baked::press(c,ms);return;
 #endif
  const unsigned t=ms%(rotate?6400:2600);
@@ -208,7 +212,9 @@ template<class C> void dialDemo(C& c,unsigned ms,bool rotate) {
 template<class C> void render(C& c,unsigned ms,unsigned page=0) {
  page=std::min(page,6u);
  c.fillRect(0,0,280,240,kUiBg);
-#if defined(ARDUINO) || defined(ONBOARDING_BAKED_TEST)
+#if !defined(KAMI_EMBED_STATIC_ART) && (defined(ARDUINO) || defined(KRES_HOST_TEST))
+ if(page==0&&ms<kArriveAt&&ui::onboarding_baked::entrance(c,ms))return;
+#elif defined(ONBOARDING_BAKED_TEST)
  if(page==0&&ms<kArriveAt){ui::onboarding_baked::entrance(c,ms);return;}
 #endif
  const float u=page?1:ease((float(ms)-kMoveAt)/(kArriveAt-kMoveAt));

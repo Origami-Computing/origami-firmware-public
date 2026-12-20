@@ -177,10 +177,9 @@ def native_frames(image, output, shutter_us=16667):
             "namespace hal { namespace display { Canvas& canvas() { assert(false); static Canvas c; return c; } }}\n"
             "namespace ui {\nconstexpr int kWifiIconSize=22;\n"
             "static TextField s_clockField;\n"
-            # This fixture renders disconnected states with no queued transfers.
-            "static void drawSyncGlyph(TFT_eSPI&, int, int, uint8_t, uint8_t, uint8_t count, uint16_t) { assert(count == 0); }\n"
             "enum BarPart : uint8_t { WifiPart=1, BatteryPart=2, ClockPart=4, AllParts=7 };\n"
             "uint32_t batteryAnimationTime() { return 1200; }\n"
+            "static void drawSyncGlyph(TFT_eSPI&, int, int, uint8_t, uint8_t, uint16_t, uint16_t, uint8_t = 255) {}\n"
             + function(wifi, "static uint16_t blendWifiInk(")
             + "\n"
             + function(wifi, "void drawWifiIcon(").replace(
@@ -225,6 +224,26 @@ def native_frames(image, output, shutter_us=16667):
     return {f.stem: Image.open(f).convert("RGB") for f in output.glob("*.ppm")}
 
 
+def _load_font(size, bold=False):
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
 def focused_sheet(frames, screen_scale=2, transparent=False):
     """Show the core interaction loops, preserving native screenshot pixels."""
     ratio = screen_scale / 2
@@ -234,13 +253,10 @@ def focused_sheet(frames, screen_scale=2, transparent=False):
     border = ink if transparent else "#555555"
     sheet = Image.new("RGBA", (width, height), (0, 0, 0, 0)) if transparent else Image.new("RGB", (width, height), "black")
     draw = ImageDraw.Draw(sheet)
-    fontroot = Path("/usr/share/fonts/truetype/dejavu")
     states = []
 
     def font(size, bold=False):
-        return ImageFont.truetype(
-            str(fontroot / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")), q(size)
-        )
+        return _load_font(q(size), bold)
 
     def text(x, y, value, size=23, bold=False):
         draw.text((q(x), q(y)), value, font=font(size, bold), fill=ink)
@@ -475,13 +491,8 @@ def render(
         line = "#b7c3cd"
         accent = "#205eaa"
         teal = "#17665f"
-        fontroot = Path("/usr/share/fonts/truetype/dejavu")
-
         def font(size, bold=False):
-            return ImageFont.truetype(
-                str(fontroot / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")),
-                size,
-            )
+            return _load_font(size, bold)
 
         def text(x, y, s, size=24, color=ink, bold=False):
             draw.text((x, y), s, font=font(size, bold), fill=color)

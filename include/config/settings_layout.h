@@ -42,4 +42,7 @@ static constexpr int16_t kSettingsSubListScrollbarPad = ui::layout::kListScrollb
 static constexpr int16_t kSettingsSubListScrollbarRight = ui::layout::kListRightInset;
 // END apply_ui_source_edits.py settings/sub-list
 
+// Failed uploads: reason and control hint under a shorter list.
+static constexpr int16_t kSettingsFailedHintH = 36;
+
 }  // namespace settings_layout

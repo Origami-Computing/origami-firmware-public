@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
 #include <freertos/task.h>
@@ -142,15 +143,19 @@ bool appendHistory(const Record& record, const char* date) {
   doc["kind"] = record.kind == Kind::Motivational ? "motivational" : "philosophical";
   if (record.idLen) doc["id"] = record.backendId;
   doc["cached_at"] = (uint32_t)time(nullptr);
-  char line[512];
-  const size_t len = serializeJson(doc, line, sizeof(line) - 2);
-  if (len == 0 || len + 1 >= sizeof(line)) return false;
+  char* line = static_cast<char*>(heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!line) line = static_cast<char*>(malloc(512));
+  if (!line) return false;
+  const size_t len = serializeJson(doc, line, 510);
+  if (len == 0 || len + 1 >= 512) { heap_caps_free(line); return false; }
   line[len] = '\n';
   const char* path=kHistoryPath;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
   if (s_fixtureActive) path=kFixtureHistoryPath;
 #endif
-  return hal::sd::appendFile(path, (const uint8_t*)line, len + 1);
+  const bool ok = hal::sd::appendFile(path, (const uint8_t*)line, len + 1);
+  heap_caps_free(line);
+  return ok;
 }
 
 }  // namespace
@@ -299,9 +304,12 @@ void serviceBackground(uint32_t nowMs) {
     }
     s_requestGeneration=next;
   }
-  char requestId[81],prompt[600];
+  char requestId[81];
+  char* prompt = static_cast<char*>(heap_caps_malloc(600, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!prompt) prompt = static_cast<char*>(malloc(600));
+  if (!prompt) { deferAttempt(revision,nowMs+kResourceRetryMs,nullptr); return; }
   snprintf(requestId,sizeof(requestId),"mq2:%lu:%lu",(unsigned long)day,(unsigned long)s_requestGeneration);
-  snprintf(prompt,sizeof(prompt),
+  snprintf(prompt,600,
       "Automatic request for my morning routine on %s. Give me one brief, relevant piece of wisdom "
       "to start that day, using what you know about me when helpful. Write one original sentence of "
       "12 to 180 characters, printable ASCII only. Return only the sentence, no heading, quotation "
@@ -309,7 +317,9 @@ void serviceBackground(uint32_t nowMs) {
       "The device needs a reply even if you answered today; resend it instead of staying silent. "
       "This is advance preparation, not something I just said or an event that already happened.",date);
   s_requestedDay=day; memcpy(s_requestedDate,date,sizeof(date));
-  if (core::device_agent_text::submit(requestId,prompt)) {
+  const bool submitted = core::device_agent_text::submit(requestId,prompt);
+  heap_caps_free(prompt);
+  if (submitted) {
     Serial.printf("[morning-quote] requested day=%lu source=agent-text id=%s\n",(unsigned long)day,requestId);
   } else {
     deferAttempt(revision,nowMs+kResourceRetryMs,nullptr);

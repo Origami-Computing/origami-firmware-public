@@ -8,6 +8,9 @@
 
 #include "assets/bowling_art.h"
 #include "games/bowling_help.h"
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+#include "kapp_kres_art.h"
+#endif
 
 namespace games {
 namespace bowling_view {
@@ -15,7 +18,106 @@ namespace bowling_view {
 namespace A = bowling_art;
 namespace B = core::bowling;
 
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
 namespace {
+kapp_kres::ArtCache* g_kres = nullptr;
+doodle_art::Sprite g_pinSprites[11] = {};
+doodle_art::Sprite g_pinFarSprite = {};
+doodle_art::Sprite g_bowlerSprites[2] = {};
+doodle_art::Font g_font11 = {};
+doodle_art::Font g_font13 = {};
+doodle_art::Font g_font16 = {};
+doodle_art::Font g_font30 = {};
+}  // namespace
+
+void setKresCache(kapp_kres::ArtCache* cache) {
+  g_kres = cache;
+  for (int i = 0; i < 11; ++i) g_pinSprites[i] = {};
+  g_pinFarSprite = {};
+  g_bowlerSprites[0] = {};
+  g_bowlerSprites[1] = {};
+  g_font11 = {};
+  g_font13 = {};
+  g_font16 = {};
+  g_font30 = {};
+}
+#elif defined(KAMI_KAPP_MODULE)
+void setKresCache(kapp_kres::ArtCache*) {}
+#endif
+
+namespace {
+
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+struct PinDim { uint8_t w, h; const char* pxId; const char* aId; };
+constexpr PinDim kPinDims[11] = {
+    {20, 65, "bowling/pin0_px", "bowling/pin0_a"},
+    {20, 58, "bowling/pin1_px", "bowling/pin1_a"},
+    {38, 56, "bowling/pin2_px", "bowling/pin2_a"},
+    {51, 50, "bowling/pin3_px", "bowling/pin3_a"},
+    {40, 45, "bowling/pin4_px", "bowling/pin4_a"},
+    {20, 41, "bowling/pin5_px", "bowling/pin5_a"},
+    {20, 26, "bowling/pin6_px", "bowling/pin6_a"},
+    {49, 24, "bowling/pin7_px", "bowling/pin7_a"},
+    {64, 21, "bowling/pin8_px", "bowling/pin8_a"},
+    {52, 25, "bowling/pin9_px", "bowling/pin9_a"},
+    {20, 29, "bowling/pin10_px", "bowling/pin10_a"},
+};
+const doodle_art::Sprite& getPin(int i) {
+  if (!g_pinSprites[i].pixels && g_kres) {
+    const size_t n = (size_t)kPinDims[i].w * (size_t)kPinDims[i].h;
+    g_pinSprites[i] = {g_kres->loadU16(kPinDims[i].pxId, n), g_kres->loadU8(kPinDims[i].aId, n),
+                       kPinDims[i].w, kPinDims[i].h};
+  }
+  return g_pinSprites[i];
+}
+const doodle_art::Sprite& getPinFar() {
+  if (!g_pinFarSprite.pixels && g_kres) {
+    const size_t n = 4u * 9u;
+    g_pinFarSprite = {g_kres->loadU16("bowling/farpin_px", n), g_kres->loadU8("bowling/farpin_a", n), 4, 9};
+  }
+  return g_pinFarSprite;
+}
+const doodle_art::Sprite& getBowler(int i) {
+  static const PinDim kB[2] = {
+      {44, 109, "bowling/bowler0_px", "bowling/bowler0_a"},
+      {52, 92, "bowling/bowler1_px", "bowling/bowler1_a"},
+  };
+  if (!g_bowlerSprites[i].pixels && g_kres) {
+    const size_t n = (size_t)kB[i].w * (size_t)kB[i].h;
+    g_bowlerSprites[i] = {g_kres->loadU16(kB[i].pxId, n), g_kres->loadU8(kB[i].aId, n), kB[i].w, kB[i].h};
+  }
+  return g_bowlerSprites[i];
+}
+const uint16_t* getBg(bool deck) {
+  if (!g_kres) return nullptr;
+  return g_kres->loadU16(deck ? "bowling/kDeckBg" : "bowling/kApproachBg", 280u * 202u);
+}
+const doodle_art::Font& getFont11() {
+  if (!g_font11.glyphs) g_font11 = {g_kres ? g_kres->loadU8("doodle/alpha11", sizeof(doodle_art::alpha11)) : nullptr, doodle_art::glyphs11};
+  return g_font11;
+}
+const doodle_art::Font& getFont13() {
+  if (!g_font13.glyphs) g_font13 = {g_kres ? g_kres->loadU8("doodle/alpha13", sizeof(doodle_art::alpha13)) : nullptr, doodle_art::glyphs13};
+  return g_font13;
+}
+const doodle_art::Font& getFont16() {
+  if (!g_font16.glyphs) g_font16 = {g_kres ? g_kres->loadU8("doodle/alpha16", sizeof(doodle_art::alpha16)) : nullptr, doodle_art::glyphs16};
+  return g_font16;
+}
+const doodle_art::Font& getFont30() {
+  if (!g_font30.glyphs) g_font30 = {g_kres ? g_kres->loadU8("doodle/alpha30", sizeof(doodle_art::alpha30)) : nullptr, doodle_art::glyphs30};
+  return g_font30;
+}
+#else
+inline const doodle_art::Sprite& getPin(int i) { return A::kPin[i]; }
+inline const doodle_art::Sprite& getPinFar() { return A::kPinFar; }
+inline const doodle_art::Sprite& getBowler(int i) { return A::kBowler[i]; }
+inline const uint16_t* getBg(bool deck) { return deck ? A::kDeckBg : A::kApproachBg; }
+inline const doodle_art::Font& getFont11() { return doodle_art::font11; }
+inline const doodle_art::Font& getFont13() { return doodle_art::font13; }
+inline const doodle_art::Font& getFont16() { return doodle_art::font16; }
+inline const doodle_art::Font& getFont30() { return doodle_art::font30; }
+#endif
 
 constexpr int kW = 280, kH = 240, kTop = 38;
 constexpr float kPi = 3.14159265f;
@@ -145,6 +247,7 @@ void panel(int x, int y, int w, int h, uint16_t col, unsigned a, int r = 4) {
 }
 
 void blit(const doodle_art::Sprite& s, int bx, int by) {
+  if (!s.pixels || !s.alpha) return;
   int x0 = bx, y0 = by, x1 = bx + s.w, y1 = by + s.h;
   if (!claim(x0, y0, x1, y1, Hash(3).p(&s).u(bx).u(by).v)) return;
   for (int y = y0; y < y1; ++y) {
@@ -160,7 +263,7 @@ void blit(const doodle_art::Sprite& s, int bx, int by) {
 // (a reflection in the lane), fading with distance.
 void blitScaled(const doodle_art::Sprite& s, int ax, int ay, float sx, float sy, float scale, bool mirror, bool flipY,
                 unsigned alphaMul) {
-  if (scale <= 0.05f) return;
+  if (!s.pixels || !s.alpha || scale <= 0.05f) return;
   const float inv = 1.0f / scale;
   const float left = mirror ? sx - (s.w - 1 - ax + 0.5f) * scale : sx - (ax + 0.5f) * scale;
   const float top = flipY ? sy - (s.h - 1 - ay) * scale : sy - (ay + 0.5f) * scale;
@@ -331,6 +434,7 @@ int textW(const char* t, const doodle_art::Font& f) {
 }
 
 void text(const char* t, int x, int base, const doodle_art::Font& f, uint16_t col, int align = 0, unsigned alpha = 255) {
+  if (!t || !f.alpha || !f.glyphs) return;
   const int w = textW(t, f);
   if (align == 1) x -= w / 2;
   else if (align == 2) x -= w;
@@ -373,6 +477,7 @@ void text(const char* t, int x, int base, const doodle_art::Font& f, uint16_t co
 // once. (Drawing it as 10 text passes wrote every pixel 10 times.)
 uint8_t* g_scratch = nullptr;
 void bigText(const char* t, int x, int base, const doodle_art::Font& f, uint16_t col, uint16_t edge) {
+  if (!t || !f.alpha || !f.glyphs) return;
   const int w = textW(t, f);
   x -= w / 2;
   int gx0 = kW * 2, gy0 = kH * 2, gx1 = -kW, gy1 = -kH, xx = x;
@@ -475,7 +580,7 @@ void aimLine(float x0, float deg) {
 
 void drawBowler(const B::Match& m, const Scene& s) {
   const int bi = s.pose == Pose::FollowThrough ? 1 : 0;
-  const doodle_art::Sprite& spr = A::kBowler[bi];
+  const doodle_art::Sprite& spr = getBowler(bi);
   const int8_t* an = A::kBowlerAnchors[bi];
   const float d = A::kBowlerY - kCamA.y, ppm = kCamA.f / d;
   const float shX = kCamA.cx + m.startX() * ppm;             // the right shoulder is over the ball's line
@@ -525,7 +630,7 @@ void drawApproach(const B::Match& m, const Scene& s) {
     const B::Pin& p = L.pin(kOrder[k]);
     if (p.state != B::PinState::Standing) continue;
     float sx, sy;
-    if (proj(kCamA, p.x, p.y, 0, &sx, &sy)) blit(A::kPinFar, (int)lroundf(sx) - A::kPinFarAx, (int)lroundf(sy) - A::kPinFarAy);
+    if (proj(kCamA, p.x, p.y, 0, &sx, &sy)) blit(getPinFar(), (int)lroundf(sx) - A::kPinFarAx, (int)lroundf(sy) - A::kPinFarAy);
   }
   if (m.phase() == B::Phase::Aiming && s.pose != Pose::FollowThrough) { item(kIAim); aimLine(m.startX(), m.aimDeg()); }
   const B::Ball& b = L.ball();
@@ -577,7 +682,7 @@ void drawDeck(const B::Match& m, const Scene& s) {
     bool mir;
     const int si = pinSprite(p, &mir);
     proj(kCamD, p.x, p.y, 0, &sx, &sy);
-    blitScaled(A::kPin[si], A::kPinAx[si], A::kPinAy[si], sx, sy, A::kPinD0 / (p.y - kCamD.y), mir, true, 70);
+    blitScaled(getPin(si), A::kPinAx[si], A::kPinAy[si], sx, sy, A::kPinD0 / (p.y - kCamD.y), mir, true, 70);
   }
   for (int k = 0; k < n; ++k) {
     float sx, sy;
@@ -612,7 +717,7 @@ void drawDeck(const B::Match& m, const Scene& s) {
     const float lift = p.state == B::PinState::Standing || p.out ? 0.0f : clampf((sp - 1.5f) * 0.035f, 0.0f, 0.14f);
     proj(kCamD, p.x, p.y, p.out ? -0.05f : lift, &sx, &sy);
     if (p.wobble > 0 && p.state == B::PinState::Standing) sx += sinf(wob + items[k].pin) * 1.6f * p.wobble;
-    blitScaled(A::kPin[si], A::kPinAx[si], A::kPinAy[si], sx, sy, A::kPinD0 / (p.y - kCamD.y), mir, false, 255);
+    blitScaled(getPin(si), A::kPinAx[si], A::kPinAy[si], sx, sy, A::kPinD0 / (p.y - kCamD.y), mir, false, 255);
   }
 }
 
@@ -634,7 +739,7 @@ void scorecard(const B::Scorecard& c, int y) {
       const char ch[2] = {mk[k], 0};
       const int cx = f == 9 ? x + 5 + k * 8 : (nm == 1 && mk[0] == 'X' ? x + 17 : x + 6 + k * 11);
       const uint16_t col = mk[k] == 'X' ? rgb(210, 40, 40) : (mk[k] == '/' ? rgb(40, 90, 200) : rgb(40, 40, 50));
-      text(ch, cx, y + 10, doodle_art::font11, col, 1);
+      text(ch, cx, y + 10, getFont11(), col, 1);
       int qx0 = cx - 7, qy0 = y - 1, qx1 = cx + 8, qy1 = y + 14;
       if (c.splitAt(f, k) && claim(qx0, qy0, qx1, qy1, Hash(10).u(cx).u(y).v)) {   // a split: circle the count
         for (int a = 0; a < 20; ++a) {
@@ -647,13 +752,13 @@ void scorecard(const B::Scorecard& c, int y) {
     if (tot >= 0) {
       char buf[6];
       snprintf(buf, sizeof(buf), "%d", tot);
-      text(buf, x + bw / 2, y + 23, doodle_art::font11, rgb(30, 30, 40), 1);
+      text(buf, x + bw / 2, y + 23, getFont11(), rgb(30, 30, 40), 1);
     }
   }
   fillRect(250, y + 2, 1, h - 4, rgb(80, 80, 90), 230);
   char buf[6];
   snprintf(buf, sizeof(buf), "%d", c.score());
-  text(buf, 265, y + 18, doodle_art::font13, rgb(30, 30, 40), 1);
+  text(buf, 265, y + 18, getFont13(), rgb(30, 30, 40), 1);
 }
 
 void pinDiagram(uint16_t rack, uint16_t standing, int x, int y) {
@@ -670,15 +775,15 @@ void pinDiagram(uint16_t rack, uint16_t standing, int x, int y) {
 }
 
 void bottomHint(const char* msg) {
-  const int w = textW(msg, doodle_art::font11) + 12;
+  const int w = textW(msg, getFont11()) + 12;
   panel(kW - w - 4, 219, w, 17, rgb(16, 24, 44), 180, 4);
-  text(msg, kW - 10, 231, doodle_art::font11, rgb(255, 255, 255), 2);
+  text(msg, kW - 10, 231, getFont11(), rgb(255, 255, 255), 2);
 }
 
 void centerPanel(const char* msg, int y) {
-  const int w = textW(msg, doodle_art::font16) + 24;
+  const int w = textW(msg, getFont16()) + 24;
   panel(kW / 2 - w / 2, y, w, 28, rgb(16, 24, 44), 205, 6);
-  text(msg, kW / 2, y + 19, doodle_art::font16, rgb(255, 255, 255), 1);
+  text(msg, kW / 2, y + 19, getFont16(), rgb(255, 255, 255), 1);
 }
 
 void sparkle(float cx, float cy, float r, uint16_t col, unsigned a) {
@@ -708,11 +813,11 @@ void banner(const B::Match& m, const Scene& s) {
       break;
   }
   const uint32_t age = s.resultMs;
-  const int pw = textW(t, doodle_art::font30) + 70, slide = 0;
+  const int pw = textW(t, getFont30()) + 70, slide = 0;
   panel(kW / 2 - pw / 2, 92, pw, 44, rgb(10, 16, 34), 175, 6);
   fillRect(kW / 2 - pw / 2 + 6, 92, pw - 12, 2, col, 200);
   fillRect(kW / 2 - pw / 2 + 6, 134, pw - 12, 2, col, 200);
-  bigText(t, kW / 2 + slide, 125, doodle_art::font30, col, edge);
+  bigText(t, kW / 2 + slide, 125, getFont30(), col, edge);
   if (m.outcome() == B::Outcome::Strike) {
     // sparkles twinkle in place around the word (moving ones would repaint the whole banner every frame)
     static const int8_t kAt[6][2] = {{-78, -12}, {-58, 10}, {-36, -18}, {40, 12}, {62, -16}, {82, 6}};
@@ -729,13 +834,13 @@ void banner(const B::Match& m, const Scene& s) {
 void gameOver(const B::Match& m, const Scene& s) {
   panel(40, 88, 200, 104, rgb(10, 16, 34), 215, 8);
   fillRect(52, 118, 176, 1, rgb(255, 214, 90), 200);
-  text("GAME OVER", kW / 2, 112, doodle_art::font16, rgb(255, 214, 90), 1);
+  text("GAME OVER", kW / 2, 112, getFont16(), rgb(255, 214, 90), 1);
   char buf[32];
   snprintf(buf, sizeof(buf), "%d", m.card().score());
-  bigText(buf, kW / 2, 158, doodle_art::font30, rgb(255, 255, 255), rgb(20, 30, 60));
+  bigText(buf, kW / 2, 158, getFont30(), rgb(255, 255, 255), rgb(20, 30, 60));
   snprintf(buf, sizeof(buf), "best %d", s.best);
-  text(buf, kW / 2, 174, doodle_art::font11, rgb(190, 200, 220), 1);
-  text("press the dial to play again", kW / 2, 187, doodle_art::font11, rgb(255, 255, 255), 1);
+  text(buf, kW / 2, 174, getFont11(), rgb(190, 200, 220), 1);
+  text("press the dial to play again", kW / 2, 187, getFont11(), rgb(255, 255, 255), 1);
 }
 
 // ---- how to play (hold A) ----
@@ -784,16 +889,16 @@ void helpPanel(int page) {
   panel(kHelpX, kHelpY, kHelpW, kHelpH, rgb(16, 26, 56), 255, 10);
   fillRect(kHelpX + 10, kHelpY + 4, kHelpW - 20, 26, rgb(26, 42, 86), 255);             // title band
   fillRect(kHelpX + 12, kHelpY + 30, kHelpW - 24, 1, rgb(120, 200, 255), 255);
-  text("How to play: Bowling", kW / 2, kHelpY + 22, doodle_art::font16, rgb(255, 255, 255), 1);
+  text("How to play: Bowling", kW / 2, kHelpY + 22, getFont16(), rgb(255, 255, 255), 1);
   item(kIHelpText);
   int y = kHelpY + 50;
   for (const char* line : kHelp[page]) {
     if (!line) break;
     if (*line == '#') {
-      text(line + 1, kHelpX + 12, y, doodle_art::font13, rgb(255, 214, 90));
+      text(line + 1, kHelpX + 12, y, getFont13(), rgb(255, 214, 90));
       y += 17;
     } else {
-      text(line, kHelpX + 12, y, doodle_art::font11, rgb(235, 240, 250));
+      text(line, kHelpX + 12, y, getFont11(), rgb(235, 240, 250));
       y += 13;
     }
   }
@@ -801,8 +906,8 @@ void helpPanel(int page) {
   const int n = games::bowling_help::kPages, dy = kHelpY + kHelpH - 20;
   for (int i = 0; i < n; ++i)
     softEllipse(kW / 2 - (n - 1) * 6 + i * 12, dy, 3.0f, 3.0f, i == page ? rgb(255, 214, 90) : rgb(90, 104, 130), 255);
-  text("dial: page", kHelpX + 12, dy + 4, doodle_art::font11, rgb(150, 170, 200));
-  text("tap: close", kHelpX + kHelpW - 12, dy + 4, doodle_art::font11, rgb(150, 170, 200), 2);
+  text("dial: page", kHelpX + 12, dy + 4, getFont11(), rgb(150, 170, 200));
+  text("tap: close", kHelpX + kHelpW - 12, dy + 4, getFont11(), rgb(150, 170, 200), 2);
 }
 
 bool g_onlyHelp = false;                                       // paint pass: this rectangle is all opaque card
@@ -830,7 +935,7 @@ void drawHud(const B::Match& m, const Scene& s) {
     snprintf(buf, sizeof(buf), "%.0f mph", s.speedMph);
     const int y = s.view == View::Approach || s.resultMs ? 66 : 42;
     panel(kW - 62, y, 58, 18, rgb(16, 24, 44), 170, 4);
-    text(buf, kW - 33, y + 13, doodle_art::font11, rgb(255, 255, 255), 1);
+    text(buf, kW - 33, y + 13, getFont11(), rgb(255, 255, 255), 1);
   }
   item(kIBanner);
   if (s.resultMs && !over) banner(m, s);
@@ -867,7 +972,7 @@ int helpWidestLine() {
   for (const auto& page : kHelp)
     for (const char* line : page) {
       if (!line) break;
-      const int w = *line == '#' ? textW(line + 1, doodle_art::font13) : textW(line, doodle_art::font11);
+      const int w = *line == '#' ? textW(line + 1, getFont13()) : textW(line, getFont11());
       if (w > widest) widest = w;
     }
   return widest;
@@ -913,7 +1018,7 @@ void draw(uint16_t* canvas, const B::Match& m, const Scene& s, Retained* R, Timi
   }
   const uint32_t t1 = tm ? tm->clockUs() : 0;
   // 3) background back where things changed
-  const uint16_t* bg = s.view == View::Deck ? A::kDeckBg : A::kApproachBg;
+  const uint16_t* bg = getBg(s.view == View::Deck);
   uint32_t px = 0;
   const Rect inner = helpInner();
   auto underCard = [&](const Rect& r) {
@@ -923,8 +1028,10 @@ void draw(uint16_t* canvas, const B::Match& m, const Scene& s, Retained* R, Timi
     const Rect& r = rects[k];
     if (underCard(r)) continue;                                // the opaque card repaints it whole
     const int w = r.x1 - r.x0;
-    for (int y = r.y0; y < r.y1; ++y)
-      memcpy(canvas + y * kW + r.x0, bg + (y - kTop) * kW + r.x0, (size_t)w * 2);
+    for (int y = r.y0; y < r.y1; ++y) {
+      if (bg) memcpy(canvas + y * kW + r.x0, bg + (y - kTop) * kW + r.x0, (size_t)w * 2);
+      else memset(canvas + y * kW + r.x0, 0, (size_t)w * 2);
+    }
     px += (uint32_t)area(r);
   }
   const uint32_t t2 = tm ? tm->clockUs() : 0;

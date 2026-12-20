@@ -22,14 +22,23 @@ int fetches=0,downloads=0,activations=0,cancels=0,pops=0;
 uint32_t clockMs=100;uint32_t millis(){return clockMs;}
 void delay(int){}struct Esp{void restart(){assert(false);}}ESP;
 struct Release{char tag[32];}s_release;
-struct Session{void cancel(){++cancels;}}s_session;
-bool reserveNetwork(){return true;}
+namespace services {namespace firmware_update {
+struct Session {
+ enum class Result{Ready,Waiting,BackgroundBusy,AgentBusy};
+ Result result=Result::Ready;
+ Result pollNetwork(){return result;}
+ void cancel(){++cancels;}
+};
+}}
+services::firmware_update::Session s_session;
+using Admission=services::firmware_update::Session::Result;
 static bool isListState(State st);  // real definition extracted below
 // Mirrors the app: list screens keep focus within a state; every change repaints.
 void setState(State st){if(st!=s_state||!isListState(st))s_topFocus=true;s_state=st;s_needRedraw=true;}
 namespace sfx{struct SfxDef{};constexpr SfxDef kSfxAlarmNavigate{};void play(const SfxDef&){}}
+namespace core{namespace store{inline bool flushSync(uint32_t=0){return true;}}}
 namespace services {
-namespace firmware_update{bool noticeBusy(){return busy;}bool settingsUpdateAvailable(){return cached;}
+namespace firmware_update{bool noticeBusy(){return busy;}bool cancelPendingNotice(){return false;}bool settingsUpdateAvailable(){return cached;}
 void copySettingsRelease(Release*){}}
 namespace ota_client{
 enum class ReleaseChannel{Production,Staging};
@@ -45,14 +54,14 @@ bool finishFlash(){++activations;return true;}
 services::ota_client::ReleaseChannel s_channel=services::ota_client::ReleaseChannel::Production;
 namespace hal {
 namespace display{void markAllDirty(){}}
-namespace wifi{bool connected(){return ::wifi;}}
+namespace wifi{bool connected(){return ::wifi;}enum class WifiNeed:unsigned char{VideoUpload=1,Ota=2,Setup=4};inline void setWifiNeeded(WifiNeed,bool){}inline void setPhoneCarries(bool){}inline bool parkedForPhone(){return false;}inline bool connecting(){return false;}}
 namespace input{enum class EventType{ButtonA_Tap,ButtonC_Tap,Scroll,Other};struct InputEvent{EventType type;int delta;};}}
 namespace ui{namespace nav{
 bool isEnterTap(hal::input::InputEvent e){return e.type==hal::input::EventType::ButtonC_Tap;}
 bool isBackTap(hal::input::InputEvent e){return e.type==hal::input::EventType::ButtonA_Tap;}
 }}
 struct NavHandler{static NavHandler& instance(){static NavHandler n;return n;}void pop(){++pops;}};
-'''+function('static bool isListState(State st)')+function('void enter()')+function('void tick()')+function('void onInput(')+r'''
+'''+function('static bool isListState(State st)')+function('void enter()')+function('static bool reserveNetwork()')+function('void tick()')+function('void onInput(')+r'''
 // One displayed frame: the view paints (clearing the redraw), then the screen ticks.
 void frame(){s_needRedraw=false;tick();}
 int main(){
@@ -60,11 +69,18 @@ int main(){
  enter();assert(s_state==ST_CONFIRM);for(int i=0;i<100;++i)tick();assert(!fetches&&!downloads);
  onInput({E::ButtonC_Tap});tick();assert(s_state==ST_CHECKING&&!fetches); // Checking... paints before the blocking fetch
  onInput({E::ButtonC_Tap});assert(s_state==ST_CHECKING&&!fetches&&!downloads); // C on Checking... waits
+ s_session.result=Admission::Waiting;
+ for(int i=0;i<10;++i)frame();
+ assert(!fetches&&s_state==ST_CHECKING&&!s_resourceError);
+ s_session.result=Admission::Ready;
  frame();assert(fetches==1&&s_state==ST_FOUND&&!downloads);
  for(int i=0;i<100;++i)tick();onInput({E::Other});assert(!downloads&&!activations);
  onInput({E::ButtonA_Tap});assert(pops==1&&!downloads);
  cached=true;enter();assert(s_state==ST_FOUND);for(int i=0;i<100;++i)tick();assert(!downloads);
  onInput({E::ButtonC_Tap});assert(s_state==ST_DOWNLOADING&&!downloads);
+ s_session.result=Admission::Waiting;
+ tick();tick();assert(!downloads&&s_state==ST_DOWNLOADING);
+ s_session.result=Admission::Ready;
  tick();tick();assert(downloads==1&&!activations);
  running=false;tick();assert(s_state==ST_FLASHING&&!activations);
  tick();assert(activations==1&&s_state==ST_SUCCESS);
@@ -80,6 +96,12 @@ int main(){
  onInput({E::ButtonC_Tap});for(int i=0;i<10;++i)frame();assert(pops==before+1&&fetches==3&&s_state==ST_CONFIRM);
  cached=true;enter();assert(s_state==ST_FOUND&&s_topFocus);onInput({E::Scroll,1});onInput({E::ButtonC_Tap});
  for(int i=0;i<10;++i)frame();assert(pops==before+2&&downloads==1&&s_state==ST_FOUND);
+ cached=false;enter();onInput({E::ButtonC_Tap});
+ s_session.result=Admission::BackgroundBusy;frame();
+ assert(s_state==ST_ERROR&&s_resourceError&&fetches==3);
+ onInput({E::ButtonC_Tap});s_session.result=Admission::Waiting;frame();
+ assert(s_state==ST_CHECKING&&!s_resourceError);
+ s_session.result=Admission::Ready;frame();assert(fetches==4&&s_state==ST_FOUND);
 }
 '''
 with tempfile.TemporaryDirectory() as folder:

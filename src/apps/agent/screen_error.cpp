@@ -33,7 +33,7 @@ void onInput(AgentState& s,hal::input::InputEvent ev) {
     using ET=hal::input::EventType;
     if(!s.noticeInput.armed)return;
     if(ev.type==ET::ButtonA_Tap){flow::dismissNotice();return;}
-    if(ev.type==ET::ButtonB_Tap && (notice::needsWifi(s.noticeKind)||s.noticeKind==notice::Kind::Auth)){
+    if(!s.onboardingTalk && ev.type==ET::ButtonB_Tap && (notice::offersWifi(s.noticeKind)||s.noticeKind==notice::Kind::Auth)){
         flow::openNoticeSettings();return;
     }
 }

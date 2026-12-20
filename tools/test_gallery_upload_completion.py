@@ -16,19 +16,22 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <cstdio>
 #include <initializer_list>
 size_t strlcpy(char* d,const char* s,size_t n){snprintf(d,n,"%s",s);return strlen(s);}
-bool metadata=true,persist=true,changeAccount=false,retire=true,claimOk=true;uint32_t revision=1;
+bool known=true,cardIn=true;int fileState=0;bool metadata=true,persist=true,changeAccount=false,retire=true,claimOk=true;uint32_t revision=1;
 size_t fileBytes=123;unsigned requests=0,receipts=0,forgets=0,claims=0;int response=200;
 struct QueueItem {char id[32]="IMG_00001.jpg",type[8]="image",filePath[64]="/photos/test.jpg",lastError[96]{};bool deleteAfterUpload=false;};
 class UploadQueue {public:
- enum class UploadResultKind{HttpResponse,GlobalDeferral,Withdrawn};
+ enum class UploadResultKind{HttpResponse,GlobalDeferral,Withdrawn,LocalFailure,PermanentItemFailure};
  struct UploadResult{UploadResultKind kind;int httpCode;bool requestStarted;uint32_t delay;};
  UploadResult uploadWithGalleryReceipt(QueueItem&);
- UploadResult doUpload(QueueItem&){++requests;if(changeAccount)++revision;return {UploadResultKind::HttpResponse,response,true,0};}
+ UploadResult doUpload(QueueItem&,const void* =nullptr){++requests;if(changeAccount)++revision;return {UploadResultKind::HttpResponse,response,true,0};}
  UploadResult doVideoUpload(QueueItem& i){return doUpload(i);}
 };
 namespace core {namespace secrets {struct Request{uint32_t revision;};Request backendRequest(){return {::revision};}}}
-namespace hal {namespace sd {bool fileInfo(const char*,size_t& bytes,uint32_t& modified){bytes=fileBytes;modified=42;return metadata;}}}
+namespace hal {namespace sd {enum class PathState{Present,Absent,Error};bool mounted(){return cardIn;}
+PathState pathState(const char*,size_t* n=nullptr){if(n)*n=fileBytes;return PathState(fileState);}
+bool fileInfo(const char*,size_t& bytes,uint32_t& modified){bytes=fileBytes;modified=42;return metadata;}}}
 namespace services {
+namespace video_upload_accounts {bool identityKnown(){return known;}}
 namespace media_upload_index {bool forget(const char*){++forgets;return retire;}}
 namespace media_upload {struct Progress{void set(int,int){}};Progress& current(){static Progress p;return p;}}
 namespace video_upload {struct Resume{char backendBinding[65]{};};enum class Load{Ready,Missing};bool haveResume=false;
@@ -52,27 +55,36 @@ int main(){
  auto& owner=services::gallery_receipt::owner;
  UploadQueue queue;QueueItem item;
  auto deferred=[&](){auto r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::GlobalDeferral&&!r.requestStarted&&r.delay==5000);};
- // Unidentifiable original or no account: defer, never send.
- metadata=false;deferred();assert(!requests&&!receipts);metadata=true;
- fileBytes=0;deferred();assert(!requests&&!receipts);fileBytes=123;
- owner=Own::Unavailable;deferred();assert(!requests);owner=Own::Mine;
+ // One attempt for this item; the queue goes on with the others.
+ auto charged=[&](const char* reason){auto r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::LocalFailure&&!r.requestStarted&&!strcmp(item.lastError,reason));};
+ // No card: wait. Unreadable file: charged. File gone: dropped. Empty: refused.
+ cardIn=false;deferred();cardIn=true;
+ fileState=2;charged("Cannot read media file");
+ fileState=1;{auto r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::Withdrawn&&forgets==1);}
+ retire=false;charged("Cannot retire pending request");retire=true;fileState=0;
+ fileBytes=0;{auto r=queue.uploadWithGalleryReceipt(item);assert(r.kind==Kind::PermanentItemFailure&&!strcmp(item.lastError,"File is empty"));}fileBytes=123;
+ // Unidentifiable original: charged, never sent. While the account itself is not
+ // identified yet, the same failure says nothing about the item.
+ metadata=false;charged("Cannot identify upload original");assert(!requests&&!receipts);metadata=true;
+ owner=Own::Unavailable;charged("Cannot identify upload original");
+ known=false;deferred();known=true;assert(!requests);owner=Own::Mine;
  // Receipt write failure or account change during the request: no success.
- persist=false;deferred();assert(requests==1&&receipts==1);persist=true;
+ persist=false;charged("Cannot persist upload receipt");assert(requests==1&&receipts==1);persist=true;
  changeAccount=true;deferred();assert(requests==2&&receipts==1);changeAccount=false;
  auto r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==200&&r.kind==Kind::HttpResponse&&receipts==2);
  response=503;r=queue.uploadWithGalleryReceipt(item);assert(r.httpCode==503&&receipts==2);response=200;
- retire=false;deferred();retire=true; // Server success cannot hide a failed index retirement.
+ retire=false;charged("Cannot persist upload receipt");retire=true; // Server success cannot hide a failed index retirement.
  unsigned before=requests,f=forgets;
  // Already delivered to this account: retired without a request; the index forgets it.
  owner=Own::SentHere;r=queue.uploadWithGalleryReceipt(item);
  assert(r.kind==Kind::HttpResponse&&r.httpCode==200&&!r.requestStarted&&requests==before&&forgets==f+1);
- retire=false;deferred();assert(requests==before);retire=true;
+ retire=false;charged("Cannot retire pending request");assert(requests==before);retire=true;
  // Another account's media (not adopted) and declined media: withdrawn, never sent.
  for(Own o:{Own::Foreign,Own::Declined}){owner=o;f=forgets;r=queue.uploadWithGalleryReceipt(item);
    assert(r.kind==Kind::Withdrawn&&!r.requestStarted&&requests==before&&forgets==f+1&&!strcmp(item.lastError,"Owned by another account"));
-   retire=false;deferred();assert(requests==before);retire=true;}
+   retire=false;charged("Cannot retire pending request");assert(requests==before);retire=true;}
  // Unowned: claimed for this account first, then sent; a failed claim sends nothing.
- owner=Own::Unowned;claimOk=false;deferred();assert(requests==before&&claims==1);claimOk=true;
+ owner=Own::Unowned;claimOk=false;charged("Cannot record media owner");assert(requests==before&&claims==1);claimOk=true;
  r=queue.uploadWithGalleryReceipt(item);assert(claims==2&&requests==before+1&&r.httpCode==200);
  // Videos are never short-circuited: admission returns any existing receipt first.
  owner=Own::SentHere;strcpy(item.type,"video");strcpy(item.filePath,"/videos/VID.avi");

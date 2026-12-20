@@ -69,9 +69,15 @@ KamiAliveTune getKamiAliveTune();
 void setEyeOffset(float x, float y);
 void setHomeMotion(float squeeze, bool contact);
 // Centered conversation actor uses the same cached geometry and natural blink.
-bool drawConversationEyes(TFT_eSPI& tft, float x, float y, uint32_t now, bool onlyChanged = false);
+// floorY > 0: the caller's text owns rows floorY..bottom; no eye paint (open,
+// posed, blinking or emotion transition) touches them during this call. UI task.
+bool drawConversationEyes(TFT_eSPI& tft, float x, float y, uint32_t now, bool onlyChanged = false, int floorY = 0);
 // The natural-blink closure shared by every Kami eye view (1 open … 0 closed).
 // Advances the same blink schedule the Home and conversation eyes use. UI task.
+// Prepare at most one frame of the active preset per idle UI tick.
+void prepareReactionFrame(const char* name);
+// One Home-size rig, lifted and posed by the reaction animation.
+void drawReactionEyes(TFT_eSPI& t, const char* name, float amount, uint32_t now);
 float sharedBlink(uint32_t now);
 // The caller cleared the panel: the next eye paint restores its whole rectangle
 // instead of only the band it last touched.
@@ -79,11 +85,21 @@ void invalidatePaint();
 // A sheet drawn over Home owns rows y..bottom: the open-eye paint leaves them alone
 // (no raster, no dirty rows). 0 removes the floor; call invalidatePaint() after.
 void setPaintFloor(int y);
+// Home's timekeeping readout owns rows y..bottom (ui/home_readout.h). Kept apart
+// from the sheet floor; while either is set every Home eye paint is clipped above
+// the higher one. 0 removes it. UI task.
+void setReadoutFloor(int y);
+// Vertical offset range the open-eye paint accepts (default -23.25..23.25); Home
+// narrows it to match home_motion::Model while a readout shows. UI task.
+void setVerticalTravel(float minY,float maxY);
 // Pure UI paint using the wake face/hand, starting open before the happy wave.
 // Does not start a wake action or mutate home expression/blink state.
 void drawOutroWave(TFT_eSPI& target,uint32_t age);
 bool drawTravelEyes(TFT_eSPI& tft, float avatar, float offsetX=0, float offsetY=0);
-bool drawThinkingEyes(TFT_eSPI& tft, float settle, uint32_t now, bool onlyChanged);
+// lidMix: eye_rig::thinkingPose() amount (readingLidMix() while Kami reads).
+bool drawThinkingEyes(TFT_eSPI& tft, float lidMix, uint32_t now, bool onlyChanged);
+// Eases to a preset (false if `name` has none). Repeating the current target is
+// a no-op, so it may be called every frame; immediate snaps. UI task.
 bool setEmotion(const char* name, bool immediate = false);
 void sleepTransition(TFT_eSPI& tft);
 /** One still frame of the sleeping pose sleepTransition() ends on, flushed at
@@ -184,6 +200,24 @@ void fillBmpBottomLetterbox(TFT_eSPI& tft);
  * advance drew the full eye BMP band. Skips redundant full-width fills after partial occluder-only updates.
  */
 void fillBmpBottomLetterboxAfterAdvance(TFT_eSPI& tft);
+
+/**
+ * Direct canonical raster entry points invoked exclusively by KamiEyeRenderer.
+ * Callers should use ui::eyeRenderer() or the public home_eyes API above so
+ * runtime ui::setEyeRenderer(...) swaps intercept all eye presentation.
+ */
+namespace detail {
+bool paintFrame(TFT_eSPI& tft, float blink, int yOffset, uint32_t now);
+bool serviceEyesShellDirect(TFT_eSPI& tft, int yOffset);
+bool drawConversationEyesDirect(TFT_eSPI& tft, float x, float y, uint32_t now, bool onlyChanged, int floorY);
+bool drawThinkingEyesDirect(TFT_eSPI& tft, float lidMix, uint32_t now, bool onlyChanged);
+bool drawTravelEyesDirect(TFT_eSPI& tft, float avatar, float offsetX, float offsetY);
+bool drawFrameToPanelDirect(TFT_eSPI& tft, int frameIndex, int x, int y, int w, int h, uint16_t bgColor);
+bool drawMiniFrameToPanelDirect(TFT_eSPI& tft, int frameIndex, int x, int y, int w, int h, uint16_t bgColor);
+void drawOutroWaveDirect(TFT_eSPI& target, uint32_t age);
+void drawSleepingPoseDirect(TFT_eSPI& tft);
+bool paintSleepFrameDirect(TFT_eSPI& tft, uint32_t elapsedMs, int yOffset);
+}  // namespace detail
 
 }  // namespace home_eyes
 }  // namespace ui

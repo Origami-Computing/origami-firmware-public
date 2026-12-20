@@ -56,5 +56,46 @@ void unlockI2c() {
   if (auto mutex = s_i2cMutex.load()) xSemaphoreGive(mutex);
 }
 
+namespace {
+std::atomic<uint32_t> s_wire1CameraPauseDepth{0};
+Wire1PauseHandler s_wire1PauseHandler{nullptr, nullptr};
+}  // namespace
+
+void setWire1PauseHandler(const Wire1PauseHandler* handler) {
+  portENTER_CRITICAL(&initializationMux);
+  if (handler) {
+    s_wire1PauseHandler = *handler;
+  } else {
+    s_wire1PauseHandler = {nullptr, nullptr};
+  }
+  portEXIT_CRITICAL(&initializationMux);
+}
+
+void pauseWire1ForCamera() {
+  s_wire1CameraPauseDepth.fetch_add(1u, std::memory_order_acq_rel);
+  void (*pauseFn)() = nullptr;
+  portENTER_CRITICAL(&initializationMux);
+  pauseFn = s_wire1PauseHandler.pause;
+  portEXIT_CRITICAL(&initializationMux);
+  if (pauseFn) pauseFn();
+}
+
+void resumeWire1AfterCamera() {
+  uint32_t prev = s_wire1CameraPauseDepth.load(std::memory_order_acquire);
+  while (prev > 0u &&
+         !s_wire1CameraPauseDepth.compare_exchange_weak(
+             prev, prev - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+  }
+  void (*resumeFn)() = nullptr;
+  portENTER_CRITICAL(&initializationMux);
+  resumeFn = s_wire1PauseHandler.resume;
+  portEXIT_CRITICAL(&initializationMux);
+  if (resumeFn) resumeFn();
+}
+
+bool isWire1PausedForCamera() {
+  return s_wire1CameraPauseDepth.load(std::memory_order_acquire) > 0u;
+}
+
 } // namespace bus
 } // namespace hal

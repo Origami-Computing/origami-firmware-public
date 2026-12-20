@@ -1,9 +1,6 @@
 #pragma once
 
-#include <Arduino.h>
-#include <SPI.h>
-#include <LSM6DSLSensor.h>
-
+#include <stdint.h>
 #include "core/imu_sensor_calibration.h"
 
 namespace hal {
@@ -36,6 +33,7 @@ bool isGyroscopeEnabled();
 bool startGyroFifo();
 int readGyroFifo(int32_t outMdps[][3], int maxSamples);
 void stopGyroFifo();
+bool isGyroFifoActive();
 
 /** Temporarily route accelerometer data-ready to INT1 for an electrical
  *  continuity diagnostic. Disable it afterward; INT1 is otherwise unused. */

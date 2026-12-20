@@ -14,8 +14,16 @@
 #include "core/tennis.h"
 #include "games/dirty_rects.h"
 
+#ifdef KAMI_KAPP_MODULE
+namespace kapp_kres { class ArtCache; }
+#endif
+
 namespace games {
 namespace tennis_view {
+
+#ifdef KAMI_KAPP_MODULE
+void setKresCache(kapp_kres::ArtCache* cache);
+#endif
 
 using Rect = games::dirty::Rect;
 

@@ -1,4 +1,4 @@
-"""Real Photos sync/cover policy: watching an upload survives idle return."""
+"""Real Photos lifecycle/cover/runtime policy from src/apps/photos_app.cpp."""
 from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1];source=(root/'src/apps/photos_app.cpp').read_text()
@@ -12,31 +12,49 @@ with tempfile.TemporaryDirectory() as temp:
  code=r'''
 #include <cassert>
 #include <cstring>
+#include "apps/photos_flow.h"
 #include "core/health_policy.h"
-enum {PH_EMPTY,PH_VIEWING,PH_SYNCING};
-int s_state=PH_VIEWING,s_count=1,s_idx=0,s_thumbnailIndex=0,closed=0,cleared=0;
-bool s_scrollPending=false,s_presentPending=false;
-namespace hal {namespace display {void setFlushObserver(void*){}}}
-struct Preview {void close(){}} s_preview;
-bool s_browsePending=false,s_actionsOpen=true;char s_resumePath[96]={};
+namespace flow = apps::photos::flow;
+static flow::Model s_m;
+static int s_thumbnailIndex=0,closed=0,cleared=0,saved=0,previewClosed=0;
+static bool s_loaderPainted=true,s_browsePending=false;
+static uint32_t s_noticeUntil=123;
+static char s_resumePath[272]={};
+struct Preview {void close(){++previewClosed;}} s_preview;
 struct File {const char* path="/videos/fixture.avi";};
 struct Library {File file;const File& operator[](int){return file;}void close(){++closed;}} s_library;
 struct Thumbnail {void clear(){++cleared;}} s_thumbnail;
-size_t strlcpy(char* out,const char* in,size_t n){if(n){std::strncpy(out,in,n-1);out[n-1]=0;}return std::strlen(in);}
+static const File& current(){return s_library[s_m.index];}
+static void saveCards(){++saved;}
+#if !defined(__APPLE__) && !defined(__FreeBSD__)
+static size_t strlcpy(char* out,const char* in,size_t n){if(n){std::strncpy(out,in,n-1);out[n-1]=0;}return std::strlen(in);}
+#endif
 '''
- for name in ['static void exitApp()', 'static void coverGallery()', 'static core::health::RuntimePolicy runtimePolicy()']:code+=function(name)+'\n'
+ for name in ['static void closeGallery(bool save)', 'static void exitApp()', 'static void coverGallery()', 'static core::health::RuntimePolicy runtimePolicy()']:
+  code+=function(name)+'\n'
  code+=r'''
 int main(){
- auto policy=runtimePolicy();assert(policy.allowIdleReturn&&!policy.reportActivity);
- s_browsePending=true;policy=runtimePolicy();assert(policy.allowIdleReturn&&policy.reportActivity);
- s_browsePending=false;s_state=PH_SYNCING;policy=runtimePolicy();
- assert(!policy.allowIdleReturn&&policy.reportActivity&&policy.allowBackgroundUploads&&policy.allowPowerSleep);
- coverGallery();policy=runtimePolicy();assert(policy.allowIdleReturn&&!policy.reportActivity&&closed==1&&cleared==1&&s_count==0&&!s_actionsOpen);
- s_state=PH_VIEWING;s_count=1;coverGallery();assert(!std::strcmp(s_resumePath,"/videos/fixture.avi"));
- s_state=PH_SYNCING;exitApp();assert(runtimePolicy().allowIdleReturn&&!runtimePolicy().reportActivity);
+ flow::loaded(s_m, 1, 0);
+ auto policy=runtimePolicy();
+ assert(policy.allowIdleReturn && !policy.reportActivity && policy.allowBackgroundUploads && policy.allowPowerSleep);
+ s_browsePending=true;
+ policy=runtimePolicy();
+ assert(policy.allowIdleReturn && policy.reportActivity && policy.allowBackgroundUploads && policy.allowPowerSleep);
+ coverGallery();
+ policy=runtimePolicy();
+ assert(policy.allowIdleReturn && !policy.reportActivity);
+ assert(closed==1 && cleared==1 && previewClosed==1 && saved==0);
+ assert(s_m.count==0 && !s_m.viewing() && s_thumbnailIndex==-1 && !s_loaderPainted && s_noticeUntil==0);
+ assert(!std::strcmp(s_resumePath,"/videos/fixture.avi"));
+ flow::loaded(s_m, 2, 0);
+ s_browsePending=true;
+ exitApp();
+ policy=runtimePolicy();
+ assert(policy.allowIdleReturn && !policy.reportActivity);
+ assert(closed==2 && cleared==2 && previewClosed==2 && saved==1 && s_m.count==0);
 }
 '''
  (p/'test.cpp').write_text(code)
  subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-I'+str(root/'include'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
-print('PASS actual Photos policy: sync survives idle timeout; manual sleep/background uploads stay allowed; cover/exit release activity and preserve selection')
+print('PASS actual Photos policy: browse activity reporting, background uploads/sleep allowed, cover preserves resume path without saving cards, exit saves cards and releases resources')

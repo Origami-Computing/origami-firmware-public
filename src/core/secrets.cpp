@@ -1,8 +1,8 @@
 #include "core/secrets.h"
 #include "core/release_policy.h"
+#include "core/store.h"
 
 #include <Arduino.h>
-#include <Preferences.h>
 #include <string.h>
 
 #include <atomic>
@@ -11,6 +11,7 @@
 #include <freertos/semphr.h>
 
 #include "core/menu_config.h"  // WIFI_SSID, WIFI_PASS, BACKEND_URL, AUTH_TOKEN compile-time fallbacks
+#include "config/backend_host.h"
 
 namespace core {
 namespace secrets {
@@ -29,6 +30,9 @@ constexpr char kKeyServerMode[] = "server_mode";
 constexpr char kKeyDevMode[]  = "dev_mode";
 constexpr char kKeyBackendDev[] = "backend_dev";
 constexpr char kKeyWifiLastOk[] = "wifi_last_ok";
+// Video hotspot password, stable per pairing (see hotspotPassword()).
+constexpr char kKeyApPass[]   = "ap_pass";
+constexpr char kKeyApBonds[]  = "ap_bonds";
 
 // Per-slot WiFi credential keys. Format: `wifi_s_<i>` / `wifi_p_<i>`. NVS keys
 // must be ≤15 chars including NUL, so the short prefix matters.
@@ -50,26 +54,51 @@ char g_deviceToken[192] = {0};  // empty until the device registers
 char g_backendDev[192] = {0};   // dev URL (local IP)
 ServerMode g_serverMode = release_policy::stagingBuild ? ServerMode::Staging : ServerMode::Prod;
 const char* serverUrl(ServerMode mode) {
+#if ORIGAMI_PRODUCTION_BUILD
+  (void)mode;
+  return KAMI_PRODUCTION_API_URL;
+#else
   return mode == ServerMode::Dev ? g_backendDev :
          mode == ServerMode::Staging ? KAMI_STAGING_API_URL : KAMI_PRODUCTION_API_URL;
+#endif
 }
 
 bool g_loaded = false;
+
+portMUX_TYPE g_backendMux = portMUX_INITIALIZER_UNLOCKED;
+struct BackendGuard {
+  BackendGuard() { portENTER_CRITICAL(&g_backendMux); }
+  ~BackendGuard() { portEXIT_CRITICAL(&g_backendMux); }
+};
 
 // Serializes backend persistence with conditional response publication. Never
 // held across HTTP. Readers of a request context wait for a complete setter.
 StaticSemaphore_t g_backendWriteStorage;
 SemaphoreHandle_t g_backendWriteMutex = nullptr;
 uint32_t g_backendRevision = 0;
-struct BackendWriteGuard {
-  BackendWriteGuard() { xSemaphoreTake(g_backendWriteMutex, portMAX_DELAY); }
-  ~BackendWriteGuard() { xSemaphoreGive(g_backendWriteMutex); }
-};
 
-portMUX_TYPE g_backendMux = portMUX_INITIALIZER_UNLOCKED;
-struct BackendGuard {
-  BackendGuard() { portENTER_CRITICAL(&g_backendMux); }
-  ~BackendGuard() { portEXIT_CRITICAL(&g_backendMux); }
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+#define KAMI_DEV_BACKEND_OVERRIDE 1
+// Development only: a RAM-only backend (URL + account key + the token it
+// issues). Never persisted, never logged; a reset returns to the NVS config.
+bool g_ovActive = false;
+char g_ovUrl[192] = {0};
+char g_ovKey[192] = {0};
+char g_ovToken[192] = {0};
+#endif
+void ensureBackendWriteMutex() {
+  portENTER_CRITICAL(&g_backendMux);
+  if (!g_backendWriteMutex) {
+    g_backendWriteMutex = xSemaphoreCreateMutexStatic(&g_backendWriteStorage);
+  }
+  portEXIT_CRITICAL(&g_backendMux);
+}
+struct BackendWriteGuard {
+  BackendWriteGuard() {
+    ensureBackendWriteMutex();
+    xSemaphoreTake(g_backendWriteMutex, portMAX_DELAY);
+  }
+  ~BackendWriteGuard() { xSemaphoreGive(g_backendWriteMutex); }
 };
 
 // Trim is intentionally NOT done here — leading/trailing whitespace in a
@@ -86,31 +115,25 @@ void copyClamped(char* dst, size_t dstCap, const char* src) {
   dst[dstCap - 1] = '\0';
 }
 
-bool readStringFromNvs(Preferences& p, const char* key, char* dst, size_t dstCap) {
-  if (!p.isKey(key)) return false;
-  String v = p.getString(key, String());
-  if (v.length() == 0 && strcmp(key, kKeyApi)) return false;
-  copyClamped(dst, dstCap, v.c_str());
+bool readStringFromNvs(const char* key, char* dst, size_t dstCap, bool readOnly = false) {
+  char buf[256];
+  if (!core::store::getString(kNs, key, buf, sizeof(buf), readOnly)) return false;
+  if (buf[0] == '\0' && strcmp(key, kKeyApi)) return false;
+  copyClamped(dst, dstCap, buf);
   return true;
 }
 
 bool writeStringToNvs(const char* key, const char* value) {
-  Preferences p;
-  if (!p.begin(kNs, false)) return false;
-  bool ok;
   if (value && value[0] != '\0') {
-    ok = (p.putString(key, value) > 0);
+    return core::store::putString(kNs, key, value);
   } else if (!strcmp(key, kKeyApi)) {
     // Explicit sign-out must survive reboot even with a compiled auth default.
-    p.putString(key, "");
-    ok = p.isKey(key) && p.getString(key, String("missing")).length() == 0;
+    return core::store::putString(kNs, key, "");
   } else {
     // Empty value -> remove the key so the next boot falls back to the macro
     // default. This is what `factoryReset()` relies on.
-    ok = p.remove(key) || !p.isKey(key);
+    return core::store::removeKeyIfPresent(kNs, key);
   }
-  p.end();
-  return ok;
 }
 
 // Caller holds BackendWriteGuard; keep NVS and logs outside the cache spinlock.
@@ -144,7 +167,7 @@ bool persistSlot(int i) {
 }  // namespace
 
 void init() {
-  if (!g_backendWriteMutex) g_backendWriteMutex = xSemaphoreCreateMutexStatic(&g_backendWriteStorage);
+  ensureBackendWriteMutex();
   ++g_backendRevision;
   // Reset RAM cache.
   for (int i = 0; i < kMaxWifiNetworks; i++) {
@@ -162,8 +185,7 @@ void init() {
   // Read-write open: creates the namespace on first boot. Read-only open fails
   // with NOT_FOUND until at least one key has been written — that broke fresh
   // devices and spammed Preferences errors in the log.
-  Preferences p;
-  if (!p.begin(kNs, false)) {
+  if (!core::store::ensureNamespace(kNs)) {
     Serial.println("[secrets] NVS open (rw) failed — using compile-time defaults");
     g_wifiLastOk[0] = '\0';
     if (WIFI_SSID[0]) {
@@ -183,9 +205,9 @@ void init() {
     slotKeys(i, sk, pk);
     char tmpSsid[33] = {0};
     char tmpPass[65] = {0};
-    bool gotS = readStringFromNvs(p, sk, tmpSsid, sizeof(tmpSsid));
+    bool gotS = readStringFromNvs(sk, tmpSsid, sizeof(tmpSsid));
     if (!gotS) break;
-    readStringFromNvs(p, pk, tmpPass, sizeof(tmpPass));
+    readStringFromNvs(pk, tmpPass, sizeof(tmpPass));
     copyClamped(g_wifiSsid[g_wifiCount], sizeof(g_wifiSsid[0]), tmpSsid);
     copyClamped(g_wifiPass[g_wifiCount], sizeof(g_wifiPass[0]), tmpPass);
     g_wifiCount++;
@@ -197,9 +219,9 @@ void init() {
   if (g_wifiCount == 0) {
     char legacySsid[33] = {0};
     char legacyPass[65] = {0};
-    bool gotL = readStringFromNvs(p, kKeyWifiSsid, legacySsid, sizeof(legacySsid));
+    bool gotL = readStringFromNvs(kKeyWifiSsid, legacySsid, sizeof(legacySsid));
     if (gotL) {
-      readStringFromNvs(p, kKeyWifiPass, legacyPass, sizeof(legacyPass));
+      readStringFromNvs(kKeyWifiPass, legacyPass, sizeof(legacyPass));
       copyClamped(g_wifiSsid[0], sizeof(g_wifiSsid[0]), legacySsid);
       copyClamped(g_wifiPass[0], sizeof(g_wifiPass[0]), legacyPass);
       g_wifiCount = 1;
@@ -216,26 +238,26 @@ void init() {
     g_wifiCount = 1;
   }
 
-  bool ovDev = readStringFromNvs(p, kKeyBackendDev, g_backendDev, sizeof(g_backendDev));
-  bool ovApi = readStringFromNvs(p, kKeyApi,        g_apiKey,     sizeof(g_apiKey));
+  bool ovDev = readStringFromNvs(kKeyBackendDev, g_backendDev, sizeof(g_backendDev));
+  bool ovApi = readStringFromNvs(kKeyApi,        g_apiKey,     sizeof(g_apiKey));
   // Per-device token has no compile-time default — empty means "not yet registered".
-  (void)readStringFromNvs(p, kKeyDevToken, g_deviceToken, sizeof(g_deviceToken));
+  (void)readStringFromNvs(kKeyDevToken, g_deviceToken, sizeof(g_deviceToken));
 
   // Read the old boolean only when no explicit selection has been saved.
-  if (p.getBool(kKeyDevMode, false)) g_serverMode = ServerMode::Dev;
+  if (core::store::getBool(kNs, kKeyDevMode, false)) g_serverMode = ServerMode::Dev;
   char savedMode[12] = {};
-  if (readStringFromNvs(p, kKeyServerMode, savedMode, sizeof(savedMode))) {
+  if (readStringFromNvs(kKeyServerMode, savedMode, sizeof(savedMode))) {
     if (!strcmp(savedMode, "Prod")) g_serverMode = ServerMode::Prod;
     else if (!strcmp(savedMode, "Staging")) g_serverMode = ServerMode::Staging;
     else if (!strcmp(savedMode, "Dev")) g_serverMode = ServerMode::Dev;
   }
   if (release_policy::productionOnly ||
-      (!release_policy::stagingBuild && g_serverMode == ServerMode::Staging)) {
+      (!release_policy::allowStagingServer && g_serverMode == ServerMode::Staging)) {
     // Never reuse another environment's registration token on production.
     if (g_serverMode != ServerMode::Prod) {
       g_deviceToken[0] = '\0';
-      if (p.remove(kKeyDevToken) || !p.isKey(kKeyDevToken)) {
-        if (p.putString(kKeyServerMode, "Prod") == 0)
+      if (core::store::removeKeyIfPresent(kNs, kKeyDevToken)) {
+        if (!core::store::putString(kNs, kKeyServerMode, "Prod"))
           Serial.println("[secrets] production migration: mode persistence failed");
       } else Serial.println("[secrets] production migration: token removal failed");
     }
@@ -243,24 +265,17 @@ void init() {
   }
   copyClamped(g_backendUrl, sizeof(g_backendUrl), serverUrl(g_serverMode));
 
-  (void)readStringFromNvs(p, kKeyWifiLastOk, g_wifiLastOk, sizeof(g_wifiLastOk));
-
-  p.end();
+  (void)readStringFromNvs(kKeyWifiLastOk, g_wifiLastOk, sizeof(g_wifiLastOk));
 
   // Migration write-back: if we promoted legacy creds (or seeded from macros),
   // persist them into the slot keys so the legacy keys can stop being read.
   // We do this best-effort and only when slot 0 isn't already in NVS.
   {
-    Preferences chk;
-    if (chk.begin(kNs, false)) {
-      char sk[16], pk[16];
-      slotKeys(0, sk, pk);
-      bool slot0Present = chk.isKey(sk);
-      chk.end();
-      if (!slot0Present && g_wifiCount > 0) {
-        persistSlot(0);
-        Serial.println("[secrets] persisted slot 0 (post-migration write-back)");
-      }
+    char sk[16], pk[16];
+    slotKeys(0, sk, pk);
+    if (!core::store::hasKey(kNs, sk, false) && g_wifiCount > 0) {
+      persistSlot(0);
+      Serial.println("[secrets] persisted slot 0 (post-migration write-back)");
     }
   }
 
@@ -273,10 +288,7 @@ void init() {
 
 bool factoryReset() {
   BackendWriteGuard writeGuard;
-  Preferences p;
-  if (!p.begin(kNs, false)) return false;
-  p.clear();
-  p.end();
+  if (!core::store::clearNamespace(kNs)) return false;
   // Repopulate from macros so the running session keeps working.
   for (int i = 0; i < kMaxWifiNetworks; i++) {
     g_wifiSsid[i][0] = '\0';
@@ -300,6 +312,7 @@ bool factoryReset() {
     g_serverMode = release_policy::productionOnly ? ServerMode::Prod : ServerMode::Dev;
     ++g_backendRevision;
   }
+  (void)core::store::flushSync(3000u);
   Serial.println("[secrets] factoryReset: cleared NVS, restored compile-time defaults");
   return true;
 }
@@ -431,12 +444,25 @@ const char* wifiPassword() { return g_wifiCount > 0 ? g_wifiPass[0] : ""; }
 BackendConfig backendConfig() {
   BackendGuard guard;
   BackendConfig result;
+#ifdef KAMI_DEV_BACKEND_OVERRIDE
+  if (g_ovActive) {
+    memcpy(result.url, g_ovUrl, sizeof(result.url));
+    memcpy(result.apiKey, g_ovKey, sizeof(result.apiKey));
+    return result;
+  }
+#endif
   memcpy(result.url, g_backendUrl, sizeof(result.url));
   memcpy(result.apiKey, g_apiKey, sizeof(result.apiKey));
   return result;
 }
 
-bool hasDeviceToken() { BackendGuard guard; return g_deviceToken[0] != '\0'; }
+bool hasDeviceToken() {
+  BackendGuard guard;
+#ifdef KAMI_DEV_BACKEND_OVERRIDE
+  if (g_ovActive) return g_ovToken[0] != '\0';
+#endif
+  return g_deviceToken[0] != '\0';
+}
 
 BackendRequest backendRequest() {
   BackendWriteGuard writeGuard;
@@ -445,6 +471,13 @@ BackendRequest backendRequest() {
   memcpy(result.backend.url, g_backendUrl, sizeof(result.backend.url));
   memcpy(result.backend.apiKey, g_apiKey, sizeof(result.backend.apiKey));
   memcpy(result.token, g_deviceToken, sizeof(result.token));
+#ifdef KAMI_DEV_BACKEND_OVERRIDE
+  if (g_ovActive) {
+    memcpy(result.backend.url, g_ovUrl, sizeof(result.backend.url));
+    memcpy(result.backend.apiKey, g_ovKey, sizeof(result.backend.apiKey));
+    memcpy(result.token, g_ovToken, sizeof(result.token));
+  }
+#endif
   result.revision = g_backendRevision;
   return result;
 }
@@ -452,8 +485,38 @@ BackendRequest backendRequest() {
 bool setDeviceTokenFor(const BackendRequest& request, const char* token) {
   BackendWriteGuard writeGuard;
   { BackendGuard guard; if (request.revision != g_backendRevision) return false; }
+#ifdef KAMI_DEV_BACKEND_OVERRIDE
+  {
+    BackendGuard guard;
+    if (g_ovActive) {   // RAM only: a test token never reaches NVS
+      if (strcmp(g_ovToken, token ? token : "") != 0) ++g_backendRevision;
+      copyClamped(g_ovToken, sizeof(g_ovToken), token ? token : "");
+      return true;
+    }
+  }
+#endif
   return writeDeviceToken(token);
 }
+
+#ifdef KAMI_DEV_BACKEND_OVERRIDE
+bool setDevBackendOverride(const char* url, const char* apiKey) {
+  BackendWriteGuard writeGuard;
+  if (url && (!apiKey || !apiKey[0] || strlen(url) >= sizeof(g_ovUrl) || strlen(apiKey) >= sizeof(g_ovKey) ||
+              (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)))) return false;
+  {
+    BackendGuard guard;
+    g_ovActive = url != nullptr;
+    copyClamped(g_ovUrl, sizeof(g_ovUrl), url ? url : "");
+    copyClamped(g_ovKey, sizeof(g_ovKey), apiKey && url ? apiKey : "");
+    g_ovToken[0] = '\0';
+    ++g_backendRevision;
+  }
+  ++g_apiKeyRevision;   // workers reconnect with the new identity
+  Serial.printf("[secrets] dev backend override %s%s (RAM only)\n", url ? "on: " : "off", url ? url : "");
+  return true;
+}
+bool devBackendOverrideActive() { BackendGuard guard; return g_ovActive; }
+#endif
 
 bool setWifi(const char* ssid, const char* password) {
   // Old single-credential entry point. Just funnel into the multi API so the
@@ -491,6 +554,8 @@ static bool writeApiKey(const char* key) {
   bool changed;
   { BackendGuard guard; changed = strcmp(g_apiKey, key) != 0; }
   if (changed && !writeDeviceToken("")) return false;
+  // An account change rotates the per-pairing hotspot password.
+  if (changed && (!writeStringToNvs(kKeyApPass, "") || !writeStringToNvs(kKeyApBonds, ""))) return false;
   if (!writeStringToNvs(kKeyApi, key)) return false;
   unsigned length;
   {
@@ -502,6 +567,21 @@ static bool writeApiKey(const char* key) {
   Serial.printf("[secrets] setApiKey: <set, %u chars>\n", length);
   return true;
 }
+
+bool hotspotPassword(char* out, size_t cap, char (&bondSet)[17]) {
+  bondSet[0] = '\0';
+  if (!out || cap < 2) return false;
+  out[0] = '\0';
+  if (!readStringFromNvs(kKeyApPass, out, cap, /*readOnly=*/true) || strlen(out) < 16) { out[0] = '\0'; return false; }
+  // Absent or old-format (a bond count) reads as a mismatch: rotate once.
+  (void)readStringFromNvs(kKeyApBonds, bondSet, sizeof(bondSet), /*readOnly=*/true);
+  return true;
+}
+bool setHotspotPassword(const char* password, const char* bondSet) {
+  if (!password || strlen(password) < 16 || strlen(password) > 63 || !bondSet || !bondSet[0]) return false;
+  return writeStringToNvs(kKeyApPass, password) && writeStringToNvs(kKeyApBonds, bondSet);
+}
+bool clearHotspotPassword() { return writeStringToNvs(kKeyApPass, "") && writeStringToNvs(kKeyApBonds, ""); }
 
 bool setApiKey(const char* key) {
   BackendWriteGuard writeGuard;
@@ -532,11 +612,7 @@ bool linkAccountIfUnlinked(const char* key, const char* token, bool* accepted) {
 constexpr char kKeyApiParked[] = "api_parked";
 static bool readParkedKey(char* out, size_t cap) {
   out[0] = '\0';
-  Preferences p;
-  if (!p.begin(kNs, true)) return false;
-  const bool ok = readStringFromNvs(p, kKeyApiParked, out, cap) && out[0];
-  p.end();
-  return ok;
+  return readStringFromNvs(kKeyApiParked, out, cap, /*readOnly=*/true) && out[0];
 }
 bool suspendAccountForDevelopment() {
   BackendWriteGuard writeGuard;
@@ -587,12 +663,12 @@ const char* serverModeName(ServerMode mode) {
 bool setServerMode(ServerMode mode) {
   if (mode != ServerMode::Prod && mode != ServerMode::Staging && mode != ServerMode::Dev) return false;
   if (release_policy::productionOnly && mode != ServerMode::Prod) return false;
-  if (!release_policy::stagingBuild && mode == ServerMode::Staging) return false;
+  if (!release_policy::allowStagingServer && mode == ServerMode::Staging) return false;
   BackendWriteGuard writeGuard;
   const char* url = serverUrl(mode);
   bool changed;
   { BackendGuard guard; changed = g_serverMode != mode || strcmp(g_backendUrl, url) != 0; }
-  if (changed && !writeDeviceToken("")) return false;
+  if (changed && (!writeApiKey("") || !writeDeviceToken(""))) return false;
   if (!writeStringToNvs(kKeyServerMode, serverModeName(mode))) return false;
   {
     BackendGuard guard;
@@ -607,6 +683,42 @@ bool isDevMode() { return serverMode() == ServerMode::Dev; }
 bool setDevMode(bool dev) {
   return setServerMode(dev ? ServerMode::Dev :
       release_policy::stagingBuild ? ServerMode::Staging : ServerMode::Prod);
+}
+
+bool isStagingServerActive() {
+#if ORIGAMI_PRODUCTION_BUILD
+  return false;
+#else
+  return serverMode() == ServerMode::Staging;
+#endif
+}
+const char* onboardingWebUrl() {
+#if ORIGAMI_PRODUCTION_BUILD
+  return KAMI_PRODUCTION_ONBOARDING_WEB_URL;
+#else
+  return isStagingServerActive() ? KAMI_STAGING_ONBOARDING_WEB_URL : KAMI_PRODUCTION_ONBOARDING_WEB_URL;
+#endif
+}
+const char* onboardingHostLabel() {
+#if ORIGAMI_PRODUCTION_BUILD
+  return KAMI_PRODUCTION_ONBOARDING_HOST_LABEL;
+#else
+  return isStagingServerActive() ? KAMI_STAGING_ONBOARDING_HOST_LABEL : KAMI_PRODUCTION_ONBOARDING_HOST_LABEL;
+#endif
+}
+const char* phoneSetupUrl() {
+#if ORIGAMI_PRODUCTION_BUILD
+  return KAMI_PRODUCTION_PHONE_SETUP_URL;
+#else
+  return isStagingServerActive() ? KAMI_STAGING_PHONE_SETUP_URL : KAMI_PRODUCTION_PHONE_SETUP_URL;
+#endif
+}
+const char* appStoreUrl() {
+#if ORIGAMI_PRODUCTION_BUILD
+  return KAMI_PRODUCTION_APP_STORE_URL;
+#else
+  return isStagingServerActive() ? KAMI_STAGING_APP_STORE_URL : KAMI_PRODUCTION_APP_STORE_URL;
+#endif
 }
 
 }  // namespace secrets

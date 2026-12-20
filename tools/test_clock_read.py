@@ -17,7 +17,11 @@ code=r'''
 #include <cstring>
 #include <cassert>
 #include <cstdlib>
+#include "core/clock_retention.h"
 static time_t epoch=1801856040; // Fixed synchronized epoch; expected below uses localtime.
+static int64_t lastSyncEpoch=1801856040;
+static int64_t lastNetworkSyncEpoch(){return lastSyncEpoch;}
+using core::time::clockDisplayFresh;
 extern "C" time_t time(time_t* p){if(p)*p=epoch;return epoch;}
 static uint32_t ticks=1000,step=0;
 uint32_t millis(){uint32_t result=ticks;ticks+=step;return result;}
@@ -39,12 +43,15 @@ int main(){
 code+= 'assert(!out[0]);\n' if args.expect_glitch else 'assert(!strcmp(out,expected));\n'
 code+=r'''
  step=0;formatClockHHMM(out,sizeof(out));assert(!strcmp(out,expected));
- epoch+=60;localtime_r(&epoch,&t);snprintf(expected,sizeof(expected),"%02d:%02d",t.tm_hour,t.tm_min);formatClockHHMM(out,sizeof(out));assert(!strcmp(out,expected));
+ epoch+=60;lastSyncEpoch=epoch;localtime_r(&epoch,&t);snprintf(expected,sizeof(expected),"%02d:%02d",t.tm_hour,t.tm_min);formatClockHHMM(out,sizeof(out));assert(!strcmp(out,expected));
+ // Stale clock past freshness window blanks out.
+ lastSyncEpoch=0;formatClockHHMM(out,sizeof(out));assert(!out[0]);
+ lastSyncEpoch=epoch;
  epoch=0;formatClockHHMM(out,sizeof(out));assert(!out[0]);
  formatClockHHMM(nullptr,8);char guard[]="abc";formatClockHHMM(guard,4);assert(!strcmp(guard,"abc"));
  puts("RESULT");}
 '''.replace('RESULT','REPRODUCED synchronized clock -> blank -> clock on millisecond boundary' if args.expect_glitch else 'PASS clock survives millisecond boundary, updates minute, stays unavailable before synchronization')
 with tempfile.TemporaryDirectory() as d:
  d=Path(d);(d/'test.cpp').write_text(code)
- subprocess.run(['c++','-std=c++14','-fsanitize=address,undefined',str(d/'test.cpp'),'-o',str(d/'test')],check=True)
+ subprocess.run(['c++','-std=c++14','-fsanitize=address,undefined','-I'+str(ROOT/'include'),str(d/'test.cpp'),'-o',str(d/'test')],check=True)
  subprocess.run([str(d/'test')],check=True)

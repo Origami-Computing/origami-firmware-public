@@ -52,6 +52,7 @@ struct AgentState {
     Stage prevStageForIdle  = Stage::Eyes;  // tracks transition for menu idle-pulse
     bool  pulseMenuActivity = false;
     bool  sendJustFinished  = false;
+    bool  onboardingTalk    = false;
 
     // ── Buffers ──────────────────────────────────────────────────────────────
     core::ConversationBuffer conv;
@@ -80,6 +81,9 @@ struct AgentState {
     uint32_t lastTranscriptMs = 0;
     bool handsFree = false, handsFreeReady = false; // UI-owned; never persisted.
     bool followReply = true;
+    uint8_t reaction = 0; // Local icon index, zero until a supported tapback arrives.
+    uint8_t reactionPainted = 0;
+    uint32_t reactionSince = 0;
     uint32_t replyRevision = 0, replyPainted = 0;
     uint32_t conversationPaintMs = 0;
     uint32_t voiceEntryMs = 0;
@@ -153,12 +157,13 @@ struct AgentState {
     int previousMsgIndex = 0, previousScrollLines = 0;
     bool listeningReplyFollowTail = false;
     // Conversation view (UI task). viewMode is render's Mode; eyes ease from
-    // viewFromT toward the mode's size starting at viewSinceMs.
-    bool viewInit = false; uint8_t viewMode = 0, viewLayer = 0; float viewFromT = 0, levelSmooth = 0;
+    // viewFromT toward viewTarget (0 Home size, 1 small) starting at viewSinceMs.
+    bool viewInit = false; uint8_t viewMode = 0, viewLayer = 0; float viewFromT = 0, viewTarget = 0, levelSmooth = 0;
     // Once a long reply moved the eyes up they stay up for the rest of the
     // conversation (follow-ups, agent-mode turns); cleared only on Home.
     bool eyesUp = false;
     uint32_t viewSinceMs = 0, viewPaintMs = 0, viewSignature = 0, viewContentSig = 0;
+    uint32_t bandPaintMs = 0;   // last repaint of the animated bottom row alone
     uint32_t typingCueMs = 0; bool replyDoneCue = false;
     // A+B gesture: the mic opens at once with the session start held; a release
     // within kTapHoldMs switches that same session to agent mode.

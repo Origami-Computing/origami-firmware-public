@@ -21,6 +21,24 @@ struct ListItem {
     uint8_t iconSize = 20; ///< Native square mask size; no runtime scaling.
     uint8_t iconSlotSize = 20; ///< Stable slot while animated frames change size.
     uint16_t iconColor = 0; ///< Zero inherits row foreground.
+    /** Optional right-aligned secondary text (menu_list only): grey #949494
+     *  unselected, white in the pill, kUiEdit while editing. Replaces the
+     *  chevron/dot; the label clips 8px before it. Must outlive the draw. */
+    const char* value = nullptr;
+    /** menu_list only. With a value, keep the caret too (value ends at x 238). */
+    bool valueCaret = false;
+    /** menu_list only. Nonzero: the focused row draws its 20 px `icon`
+     *  turning, in this colour (ui::icon_motion), like the Main Menu. Rows
+     *  with a left icon set it; zero keeps the still grey icon. */
+    uint16_t spinColor = 0;
+    /** menu_list only. The label is always drawn whole and the value takes
+     *  the room after it (valueGap): a value that does not fit ends in "..."
+     *  and, on the focused row, scrolls instead of the label. For short fixed
+     *  labels beside long setting values (Timer's Sound and Haptics). */
+    bool valueScrolls = false;
+    /** menu_list only. The icon and label are centred together in the row,
+     *  with no right-hand cue (Timer's Start). */
+    bool centered = false;
 };
 
 // Shared content, style and anchors. Pass fitted position/width and the

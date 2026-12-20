@@ -1,3 +1,4 @@
+#include "ui/reaction_keys.h"
 #include "core/memory.h"
 #include "services/agent_speech.h"
 #include "services/agent_transport.h"
@@ -56,6 +57,7 @@ namespace transport = services::agent_transport;
 // ─── Transition table ────────────────────────────────────────────────────────
 
 void goTo(Stage next) {
+    if (next==Stage::Eyes || next==Stage::Error) s_state.reaction=0;
     if(next==Stage::Eyes || next==Stage::Error) s_state.handsFree=s_state.handsFreeReady=false;
     if (s_state.stage == next) return;
     if(next==Stage::Eyes || next==Stage::Error)services::agent_speech::stop();
@@ -84,7 +86,8 @@ bool wifiReady(){
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     if(s_state.wifiOverride>=0)return s_state.wifiOverride==1;
 #endif
-    return hal::wifi::connected()&&!hal::wifi::suspended();
+    // A phone carrying the agent over Kami Link is a ready network too.
+    return (hal::wifi::connected()&&!hal::wifi::suspended()) || services::agent_transport::relayAvailable();
 }
 void dismissNotice(){
     auto& s=s_state;
@@ -116,7 +119,10 @@ void serviceNotice(uint32_t now){
 void startRecording() {
     if(s_state.suppressHeldChord) return;
     s_state.handsFreeReady=false;
+    s_state.pendingCue=0;
+    s_state.reaction=0; s_state.reactionPainted=0; s_state.reactionSince=0;
     s_state.documentReceived=false;
+    s_state.agentWorking=false;
     services::agent_speech::stop();
     services::agent_transport::setDocumentId(s_state.documentVisible?s_state.documentId:"");
     s_state.continuous = s_state.handsFree;
@@ -133,7 +139,12 @@ void startRecording() {
         s_state.previousMsgIndex=s_state.msgIndex;
         s_state.previousScrollLines=s_state.scrollLines;
     }
-    if(!wifiReady()){
+    // No link: like staging, say so, except that a push-to-talk take records
+    // while home Wi-Fi is already joining (the transport sends it once joined,
+    // within the connect grace). Hands-free always needs a live link.
+    if(!wifiReady() && !s_state.handsFree && hal::wifi::connecting()){
+        Serial.println("[agent] Wi-Fi joining at record start: recording; sent once joined");
+    } else if(!wifiReady()){
         s_state.handsFree=s_state.handsFreeReady=false;
         s_state.recStartedByChord=false;s_state.chordHoldDeadlineMs=0;
         const bool pending=hal::wifi::connecting()||hal::wifi::suspended();
@@ -174,7 +185,7 @@ void startRecording() {
     }
 
     s_state.pcmN = 0;
-    if (!ensureTransport()) {
+    if (!ensureTransport(!wifiReady())) {   // no link: join a saved network meanwhile (flow 7 step 3)
         LOGD("agent", "startRecording BAIL: ensureTransport failed");
         services::agent_voice::finish();
         services::agent_voice::release();
@@ -221,9 +232,9 @@ void finishRecording() {
     s_state.recStartedByChord = false;
     services::agent_voice::finish();
     services::agent_latency::milestone("mic_stopped");
+    sfx::typewriterTeardown();
     if (!s_state.continuous) cue((uint8_t)sfx::product::Sound::Send);
     s_state.pcmN = services::agent_voice::samples();
-    sfx::typewriterTeardown();
     startSend();
     if (s_state.stage == Stage::Error) return;
     goTo(Stage::Thinking);
@@ -231,7 +242,7 @@ void finishRecording() {
 
 namespace {
 using SendOutcome = services::agent_transport::Outcome;
-SendOutcome finishTransport(SendOutcome outcome, const char* error, uint32_t sentSamples) {
+SendOutcome finishTransport(SendOutcome outcome, const char* error, uint32_t sentSamples, uint8_t pendingTasks) {
     AgentState& s = s_state;
     SendOutcome finalOutcome = outcome;
     if (outcome == SendOutcome::Cancelled) {
@@ -239,8 +250,8 @@ SendOutcome finishTransport(SendOutcome outcome, const char* error, uint32_t sen
         s.errBuf[0] = '\0';
         s.conv.release();
     } else if (outcome == SendOutcome::Ok) {
-        LOGD("agent", "WS reply: segments=%d\n", s.conv.segmentCount());
-        if (!s.conv.anyNonEmpty() && !s.documentReceived) {
+        LOGD("agent", "WS reply: segments=%d pendingTasks=%u\n", s.conv.segmentCount(), (unsigned)pendingTasks);
+        if (!s.conv.anyNonEmpty() && !s.documentReceived && !s.reaction && pendingTasks == 0) {
             snprintf(s.errBuf, sizeof(s.errBuf), "%s", cfg::agent::kErrEmptyReply);
             finalOutcome = SendOutcome::NetworkError;
             s.conv.release();
@@ -252,12 +263,13 @@ SendOutcome finishTransport(SendOutcome outcome, const char* error, uint32_t sen
         s.conv.release();
     }
 
-    Serial.printf("[agent] finishSession outcome=%s final=%s err='%s' segments=%d nonempty=%d sent=%lu\n",
+    Serial.printf("[agent] finishSession outcome=%s final=%s err='%s' segments=%d nonempty=%d pending=%u sent=%lu\n",
                   services::agent_transport::outcomeName(outcome),
                   services::agent_transport::outcomeName(finalOutcome),
                   s.errBuf,
                   s.conv.segmentCount(),
                   s.conv.anyNonEmpty() ? 1 : 0,
+                  (unsigned)pendingTasks,
                   (unsigned long)sentSamples);
 
     if (services::agent_voice::isCapturing()) {
@@ -290,6 +302,15 @@ void transportEvent(const char* json) {
     JsonDocument doc;
     if (!deserializeJson(doc,json)) {
         if (!strcmp(doc["type"] | "", "delivery")) services::agent_delivery::bind(doc["receiptId"] | "",doc["segment"] | -1);
+        else if (!strcmp(doc["type"] | "", "reaction")) {
+            const unsigned icon = ui::reactions::lookup(doc["emoji"] | "");
+            if (icon && !s_state.reaction) {
+                s_state.reaction = icon;
+                s_state.reactionSince = 0;
+                s_state.reactionPainted = 0;
+                ++s_state.replyRevision;
+            }
+        }
         else if (!strcmp(doc["type"] | "", "transcript")) {
             const uint32_t revision=doc["revision"] | 0u;
             if(revision>s_state.transcriptRevision) {
@@ -323,13 +344,17 @@ void transportEvent(const char* json) {
             s_state.transcriptPainted=UINT32_MAX;
         }
         else if(!strcmp(doc["type"] | "", "endpoint")) {
-            if(s_state.stage==Stage::Recording) s_state.endpointRequested=true;
+            // A pause in speech is not a release of a held A+B chord. The tap
+            // path clears recStartedByChord when it enters hands-free mode.
+            if (s_state.stage == Stage::Recording && !s_state.recStartedByChord)
+                s_state.endpointRequested = true;
         }
         else if(!strncmp(doc["type"] | "", "speech_", 7)) services::agent_speech::receive(json);
         else if(!strcmp(doc["type"] | "", "input_begin")) {
+            s_state.reaction=0;
             // Keep the opening lines readable as chunks arrive. Wheel scrolling
             // to the current end explicitly enables following subsequent text.
-            s_state.conv.clear(); s_state.previousScrollLines=0; s_state.listeningReplyFollowTail=false; ++s_state.replyRevision; s_state.agentWorking=true;
+            s_state.conv.clear(); s_state.msgIndex=0; s_state.previousScrollLines=0; s_state.listeningReplyFollowTail=false; ++s_state.replyRevision; s_state.agentWorking=true;
         }
         else if(!strcmp(doc["type"] | "", "input_done")) { s_state.agentWorking=false; ++s_state.replyRevision; s_state.agentActivityMs=millis(); }
         else if(!strcmp(doc["type"] | "", "input_state")) {
@@ -451,6 +476,19 @@ void pollThinking(uint32_t visibleSinceMs) {
         return;
     }
     if (pollCompletion()) return;
+    if (waitingForDelegation()) {
+        if (showInboxReply()) return;
+        const uint32_t nowMs = millis();
+        const uint32_t waitedMs = nowMs >= s_delegationStarted ? (nowMs - s_delegationStarted) : 0u;
+        if (waitedMs > 90000u) {
+            cancelDelegation();
+            services::agent_latency::fail();
+            snprintf(s_state.errBuf, sizeof(s_state.errBuf), "%s", cfg::agent::kErrEmptyReply);
+            restoreAudio();
+            goTo(Stage::Error);
+        }
+        return;
+    }
 
     const uint32_t timeoutNowMs = millis();
     const uint32_t elapsedMs = timeoutNowMs >= visibleSinceMs
@@ -487,6 +525,7 @@ bool pollCompletion() {
 
     switch (r.outcome) {
         case SendOutcome::Cancelled:
+            cancelDelegation();
             restoreAudio();
             if (r.cancelTag == static_cast<uint8_t>(CancelTarget::Menu)) {
                 goTo(Stage::Eyes);
@@ -500,10 +539,17 @@ bool pollCompletion() {
             s.handsFreeReady=s.handsFree && s.transcript[0];
             if(!s.transcript[0]) s.handsFree=false;
             awaitDelegatedReplies(r.pendingTasks);
-            s.returnHomeAfterReply = false;
+            s.returnHomeAfterReply = s.reaction && !s.documentReceived && !s.conv.anyNonEmpty() && !r.pendingTasks;
             s.returnHomeAtMs = 0;
             if (s.stage == Stage::Reply) {
                 transport::clearDone();
+                return true;
+            }
+            if (!s.documentReceived && !s.conv.anyNonEmpty() && r.pendingTasks > 0) {
+                // Server delegated the turn without an inline acknowledgement: stay on
+                // Thinking until the delegated reply arrives in agent_inbox.
+                restoreAudio();
+                if (s.stage != Stage::Thinking) goTo(Stage::Thinking);
                 return true;
             }
             if (!s.documentReceived && !s.conv.ensure()) {
@@ -531,6 +577,8 @@ bool pollCompletion() {
 
 void returnToHome() {
     s_state.handsFree=s_state.handsFreeReady=false;
+    s_state.pendingCue=0;
+    s_state.continuous=false; s_state.agentWorking=false; s_state.endpointRequested=false;
     s_state.gestureDeciding=false; transport::holdStart(false);
     s_state.viewInit=false; s_state.eyesUp=false; s_state.chordHoldDeadlineMs=0; s_state.agentStartAtMs=0;
     services::agent_latency::cancel();
@@ -571,7 +619,8 @@ void returnToHome() {
 
 bool showInboxReply() {
     AgentState& s = s_state;
-    if ((s.stage != Stage::Eyes && s.stage != Stage::Reply) || s.chordHoldDeadlineMs != 0 || isSessionActive()) return false;
+    const bool allowThinking = s.stage == Stage::Thinking && waitingForDelegation();
+    if ((s.stage != Stage::Eyes && s.stage != Stage::Reply && !allowThinking) || s.chordHoldDeadlineMs != 0 || isSessionActive()) return false;
     if (!services::agent_inbox::hasReply() || !s.conv.ensure()) return false;
     return services::agent_inbox::takeReply([](const char* text, const char* receiptId) {
         AgentState& state = s_state;
@@ -582,6 +631,7 @@ bool showInboxReply() {
         emotion::bind(0);
         services::agent_delivery::bind(receiptId,0);
         if(s_pendingDelegations && --s_pendingDelegations==0) services::agent_voice::releaseResources();
+        state.reaction = 0;
         state.returnHomeAfterReply = false;
         state.returnHomeAtMs = 0;
         services::notifyUserActivity();
@@ -701,8 +751,8 @@ bool serviceTurnGesture(uint32_t now) {
 }
 
 void leaveAgentMode() {
-    cue((uint8_t)sfx::product::Sound::Cancel);       // plays once returnToHome closes the mic
     returnToHome();
+    cue((uint8_t)sfx::product::Sound::Cancel);
 }
 
 void serviceAgentSilence(uint32_t now) {

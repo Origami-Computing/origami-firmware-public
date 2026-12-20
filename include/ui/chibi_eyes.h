@@ -19,4 +19,10 @@ const char* name(Expression expression);
 void draw(TFT_eSPI& display, Expression expression, int16_t x, int16_t y,
           uint16_t foreground = 0x0000, uint16_t background = 0xffff);
 
+/** Direct non-reentrant bitmap painter called by KamiEyeRenderer (EyeMode::Alarms). */
+namespace detail {
+void drawDirect(TFT_eSPI& display, Expression expression, int16_t x, int16_t y,
+                uint16_t foreground = 0x0000, uint16_t background = 0xffff);
+}  // namespace detail
+
 } } // namespace ui::chibi_eyes

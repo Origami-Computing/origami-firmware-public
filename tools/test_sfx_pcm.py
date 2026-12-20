@@ -20,7 +20,7 @@ uint32_t millis();
 #include <Arduino.h>
 namespace hal { namespace audio {
 bool codecReady(); void hardwareReset(); bool initCodec(uint8_t);
-bool configureForPlayback(); uint32_t codecConfigGeneration();
+bool configureForPlayback(); bool ensurePlaybackReady(); uint32_t codecConfigGeneration();
 bool micReady(); bool txReady(); uint32_t txGeneration();
 bool txBegin(uint32_t); void txEnd();
 int txWrite(const int16_t*, size_t, size_t*, unsigned);
@@ -34,7 +34,7 @@ bool txFinishBuffer(unsigned);
 #include "sfx/camera_shutter.h"
 uint32_t now=100,gen=0,codecGen=1;
 uint32_t millis(){return now;}
-int gain=10000,writes=0,finishes=0,begins=0,ends=0,failAt=0;
+int gain=10000,gainAfterConfig=-1,writes=0,finishes=0,begins=0,ends=0,configs=0,failAt=0;
 bool mic=false,tx=false,codec=true,initOk=true,configOk=true,beginOk=true;
 bool partial=false,finishOk=true;
 std::vector<int16_t> output;
@@ -42,7 +42,8 @@ namespace sfx { int scaledVolumeBasisPoints(){return gain;} }
 namespace hal { namespace audio {
 bool codecReady(){return codec;} void hardwareReset(){}
 bool initCodec(uint8_t){return codec=initOk;}
-bool configureForPlayback(){++codecGen;return configOk;}
+bool configureForPlayback(){++configs;++codecGen;if(gainAfterConfig>=0)gain=gainAfterConfig;return configOk;}
+bool ensurePlaybackReady(){if(!codec){hardwareReset();if(!initCodec(0x18))return false;}return configureForPlayback();}
 uint32_t codecConfigGeneration(){return codecGen;}
 bool micReady(){return mic;} bool txReady(){return tx;}
 uint32_t txGeneration(){return gen;}
@@ -57,7 +58,7 @@ int txWrite(const int16_t* p,size_t n,size_t* bytes,unsigned timeout){
 bool txFinishBuffer(unsigned timeout){assert(timeout==40);++finishes;return finishOk;}
 }}
 void reset(){sfx::resetPlaybackSessionState();tx=mic=false;codec=true;
- gain=10000;writes=finishes=begins=ends=failAt=0;partial=false;
+ gain=10000;gainAfterConfig=-1;writes=finishes=begins=ends=configs=failAt=0;partial=false;
  initOk=configOk=beginOk=finishOk=true;output.clear();}
 int main(){
  const auto clip=sfx::kCameraShutter;
@@ -75,6 +76,12 @@ int main(){
  assert(sfx::play(clip)&&begins==1); // same owned session reused
  sfx::endPlaybackSessionIfIdle(now+7999);assert(!ends);
  sfx::endPlaybackSessionIfIdle(now+8000);assert(ends==1);
+ // Idle TX teardown must NOT clear s_playbackConfigured (avoids redundant 30 ms I2C reconfigure).
+ assert(configs==1);
+ assert(sfx::play(clip)&&begins==2&&configs==1);
+ // Codec config generation change (e.g. mic/wake) invalidates cache and re-runs ensurePlaybackReady.
+ sfx::endPlaybackSessionIfIdle(now+16000);++codecGen;
+ assert(sfx::play(clip)&&begins==3&&configs==2);
  for(int g:{0,2000,5000,10000}){
   reset();gain=g;assert(sfx::play(clip));
   if(!g){assert(!begins&&output.empty());continue;}
@@ -105,6 +112,17 @@ int main(){
  reset();assert(sfx::beginPlaybackSession());sfx::SfxVoice voice;
  voice.start({SFX_SQUARE,1000,1000,0.01f,0.5f,0,0,0,0});
  while(voice.pump()){}assert(output.size()==440&&finishes==1);
+ // Route resolution during beginPlaybackSession() (e.g., stale HeadphonesOnly 3000 bp -> SpeakerOnly 2000 bp)
+ // must govern playPcm() scaling rather than pre-session gain.
+ reset();gain=3000;gainAfterConfig=2000;
+ assert(sfx::play(clip));assert(configs==1&&output.size()==clip.frames*2);
+ for(size_t i=0;i<clip.frames;++i)assert(output[2*i]==int32_t(clip.samples[i])*2000/10000);
+ // If beginPlaybackSession() drops resolved gain to 0, playPcm() must emit silence without failing.
+ reset();gain=2000;gainAfterConfig=0;
+ assert(sfx::play(clip));assert(configs==1&&writes==0&&output.empty());
+ // If codecGen changes while TX is held by SFX, beginPlaybackSession() re-runs ensurePlaybackReady().
+ reset();assert(sfx::play(clip));assert(configs==1&&begins==1);
+ ++codecGen;assert(sfx::play(clip));assert(configs==2&&begins==1);
 }
 ''')
     subprocess.run([
@@ -114,5 +132,4 @@ int main(){
         str(temp / 'test.cpp'), '-o', str(temp / 'test'),
     ], check=True)
     subprocess.run([str(temp / 'test')], check=True)
-
 print('PASS real PCM/synth rendering, gains, session ownership/reuse, mute and output failures')

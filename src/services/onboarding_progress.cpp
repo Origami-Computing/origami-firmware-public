@@ -1,7 +1,6 @@
 #include "services/onboarding_progress.h"
 #include "services/onboarding_legacy_progress.h"
 #include "core/store.h"
-#include <Preferences.h>
 
 namespace services { namespace onboarding_progress {
 namespace {
@@ -11,15 +10,16 @@ constexpr const char* kKey = "guide_v7";
 uint32_t s_saved = 0;
 }
 Progress load() {
-    Progress progress; Preferences prefs;
-    if (!prefs.begin(kNamespace,true)) return progress;
-    const uint32_t word=prefs.getUInt(kKey,0);
-    const uint32_t v6=prefs.getUInt("guide_v6",0);
-    const uint32_t old=prefs.getUInt("guide_v5",0),v4=prefs.getUInt("guide_v4",0),v3=prefs.getUInt("guide_v3",0);
-    progress.offered=prefs.getBool("offered",false)||word||v6||old||v4||v3;
-    prefs.end();s_saved=word;
+    Progress progress;
+    if (!core::store::namespaceExists(kNamespace)) return progress;
+    const uint32_t word=core::store::getU32Ro(kNamespace,kKey,0);
+    const uint32_t v6=core::store::getU32Ro(kNamespace,"guide_v6",0);
+    const uint32_t old=core::store::getU32Ro(kNamespace,"guide_v5",0),v4=core::store::getU32Ro(kNamespace,"guide_v4",0),v3=core::store::getU32Ro(kNamespace,"guide_v3",0);
+    progress.offered=core::store::getBoolRo(kNamespace,"offered",false)||word||v6||old||v4||v3;
+    s_saved=word;
     if((word&0xFFFF8000u)==kTag && ((word&255u)<=143||(word&255u)==160||(word&255u)==165) && (word&255u)!=44){
       progress.page=word&255;progress.completed=word&0x100;
+      if(progress.page>=50&&progress.page<=52)progress.page=0; // phone-only home lessons resume via setup.sync
       progress.interest=(word>>9)&3; if(progress.interest>2)progress.interest=0;
       progress.account=word&0x800;progress.joinWifi=word&0x1000;progress.setupPublished=word&0x2000;progress.connected=word&0x4000;
     }else{
@@ -30,7 +30,7 @@ Progress load() {
 }
 bool markOffered() { return core::store::putBool(kNamespace, "offered", true); }
 bool save(unsigned page,bool completed,unsigned interest,bool account,bool joinWifi,bool setupPublished,bool connected) {
-    if(page==150||page==151)page=0; // phone setup pages resume at welcome
+    if(page==150||page==151||(page>=50&&page<=52))page=0; // phone setup/home-lesson pages resume at welcome
     if((page>143&&page!=160&&page!=161&&page!=162&&page!=165)||page==44||interest>2)return false;
     if(page==161||page==162)page=160;
     if(page==12)page=setupPublished||account&&interest?40:41;

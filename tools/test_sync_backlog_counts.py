@@ -10,16 +10,24 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <cassert>
 #include <cstdint>
 #define UPLOAD_QUEUE_MAX_ITEMS 20
+#define UPLOAD_QUEUE_CAPACITY 24
 constexpr uint8_t kSyncProgressNone=255,kSyncProgressWidth=31;constexpr uint16_t kSyncCountCap=1000;
-constexpr uint8_t kSyncBlocked=3,kSyncNoAccount=4;
-struct UploadQueue {struct Counts{int total=0,photos=0,pending=0,active=0,failed=0,retrying=0,stalled=0;};struct ItemProgress{bool valid=false;uint32_t sent=0,total=0;};Counts value;ItemProgress progress;Counts counts()const{return value;}ItemProgress itemProgress()const{return progress;}} queue;
+constexpr uint8_t kSyncBlocked=3,kSyncNoAccount=4,kSyncHeldWifi=5,kSyncHeldCharger=6;
+struct UploadQueue {struct Counts{int total=0,photos=0,pending=0,active=0,failed=0,retrying=0,stalled=0,videos=0;};struct ItemProgress{bool valid=false;uint32_t sent=0,total=0;};Counts value;ItemProgress progress;Counts counts()const{return value;}ItemProgress itemProgress()const{return progress;}} queue;
 uint32_t backlog=0;bool linked=true;
 namespace services {
-namespace uploads {UploadQueue* readyQueue(){return &queue;}bool accountLinked(){return linked;}}
+namespace uploads {enum class Route:uint8_t{None,Wifi,Hotspot,Phone};enum class VideoHold:uint8_t{None,Wifi,Charger};
+struct Routing{Route route=Route::None;VideoHold videoHold=VideoHold::None;bool wifi=false;};
+UploadQueue* readyQueue(){return &queue;}bool accountLinked(){return linked;}}
 namespace photo_upload_backlog {uint32_t pending(const UploadQueue::Counts&){return backlog;}}
 namespace device_fs {struct SyncStatus {enum class Direction {None,Upload,Download};uint32_t remaining=0;bool ok=true,active=false;Direction direction=Direction::None;};SyncStatus current;void getSyncStatus(SyncStatus& s){s=current;}}
 }
 '''+code+r'''
+// The Wi-Fi route as services::uploads publishes it (online) or no route (offline).
+static services::uploads::Routing wifiRouting(bool online){services::uploads::Routing r;r.wifi=online;
+ r.route=online?services::uploads::Route::Wifi:services::uploads::Route::None;
+ r.videoHold=online?services::uploads::VideoHold::None:services::uploads::VideoHold::Wifi;return r;}
+static SyncIndicatorState syncIndicatorState(bool online,uint32_t now){return syncIndicatorState(wifiRouting(online),now);}
 int main(){
  queue.value.total=queue.value.photos=queue.value.pending=20;backlog=30;
  auto s=syncIndicatorState(true,250);assert(s.count==30&&s.direction==1&&s.frame==15);
@@ -59,9 +67,9 @@ int main(){
  queue.value.total=1;queue.value.pending=1;queue.value.stalled=1;services::device_fs::current.remaining=1;
  assert(syncIndicatorState(true,250).direction==1);services::device_fs::current={};
  // Backlog photos advance only while the bounded queue has a free slot.
- queue.value={};queue.value.total=queue.value.photos=queue.value.pending=queue.value.stalled=20;backlog=25;
+ queue.value={};queue.value.total=queue.value.photos=queue.value.pending=queue.value.stalled=UPLOAD_QUEUE_CAPACITY;backlog=UPLOAD_QUEUE_CAPACITY+5;
  assert(syncIndicatorState(true,250).direction==3);
- queue.value.total=queue.value.photos=queue.value.pending=queue.value.stalled=19;assert(syncIndicatorState(true,250).direction==1);
+ queue.value.total=queue.value.photos=queue.value.pending=queue.value.stalled=UPLOAD_QUEUE_CAPACITY-1;assert(syncIndicatorState(true,250).direction==1);
  queue.progress={};
  backlog=300;assert(syncIndicatorState(true,250).count==300);
  backlog=1300;assert(syncIndicatorState(true,250).count==1000); // painted as "1k+"
@@ -75,6 +83,14 @@ int main(){
  assert(syncIndicatorState(false,250).direction==kSyncNoAccount);
  // Signing back in restores the normal state immediately.
  linked=true;s=syncIndicatorState(true,250);assert(s.direction==1&&s.count==34&&s.progress==15);
+ // Held videos alone are grey (held for Wi-Fi), never red; beside a moving photo
+ // the badge stays blue, counts only moving items and adds the held mark.
+ queue.value={};queue.progress={};backlog=0;services::device_fs::current={};queue.value.total=queue.value.pending=queue.value.videos=3;
+ s=syncIndicatorState(false,250);assert(s.direction==kSyncHeldWifi&&s.count==3);
+ {auto r=wifiRouting(false);r.route=services::uploads::Route::Phone;queue.value.total=queue.value.pending=4;
+  s=syncIndicatorState(r,250);assert(s.direction==1&&s.count==1&&s.heldMark);}
+ {auto r=wifiRouting(true);r.videoHold=services::uploads::VideoHold::Charger;queue.value.total=queue.value.pending=3;
+  assert(syncIndicatorState(r,250).direction==kSyncHeldCharger);}
 }
 ''')
     subprocess.run(['c++','-std=c++11',str(p/'check.cpp'),'-o',str(p/'check')],check=True)

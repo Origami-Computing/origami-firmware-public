@@ -48,6 +48,7 @@ constexpr int LSM6DSL_ACC_GYRO_INT1_WU_DISABLED=0;
 void LSM6DSL_ACC_GYRO_W_WUEvOnInt1(void*,int){}
 void* heap_caps_malloc(size_t n,int){return malloc(n);} void heap_caps_free(void* p){free(p);}
 namespace hal {namespace imu {
+struct Wire1Guard { explicit Wire1Guard(uint32_t = 0) {} explicit operator bool() const { return true; } };
 LSM6DSLSensor* s_imu=nullptr; bool s_pedoEnabled=false; uint8_t s_gyroUsers=0;
 bool startGyroFifo(){return s_gyroUsers==1;} void stopGyroFifo(){}
 """

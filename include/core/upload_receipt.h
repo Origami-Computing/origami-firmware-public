@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <string.h>
 #include <strings.h>
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+#include <esp_heap_caps.h>
+#include <stdlib.h>
+#endif
 
 namespace core { namespace uploads {
 // Parse only a bounded, explicitly framed response. The caller owns transport,
@@ -13,7 +17,16 @@ namespace core { namespace uploads {
 template<size_t LineCapacity=256,class ReadByte>
 bool readReceiptBody(ReadByte readByte, char* body, size_t capacity, size_t& length) {
     length=0;
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+    // Keep large header line scratch (e.g. 1024 B on video receipt paths) in
+    // PSRAM instead of net_task's 10 KiB internal stack.
+    char* line = static_cast<char*>(heap_caps_malloc(LineCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!line) line = static_cast<char*>(malloc(LineCapacity));
+    if (!line) return false;
+    struct LineFree { char* p; ~LineFree() { heap_caps_free(p); } } lineGuard{line};
+#else
     char line[LineCapacity];
+#endif
     size_t envelopeBytes=0;
     auto readLine=[&](bool allowLongHeader=false) {
         size_t n=0;
@@ -40,7 +53,7 @@ bool readReceiptBody(ReadByte readByte, char* body, size_t capacity, size_t& len
             }
             if (!c) return false;
             previous=c;
-            if (n<sizeof(line)-1) line[n++]=char(c);
+            if (n<LineCapacity-1) line[n++]=char(c);
             else overflow=true;
         }
     };

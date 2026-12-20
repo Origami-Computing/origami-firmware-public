@@ -21,7 +21,7 @@ enum class Stage { Eyes, Recording, Thinking, Reply, Error };
 enum class SendOutcome { Ok, Cancelled, NetworkError };
 enum class CancelTarget { None, Menu };
 struct Conv {bool nonempty=true,allocate=true;void release(){nonempty=false;}void buildLog(){}bool anyNonEmpty(){return nonempty;}int segmentCount(){return nonempty;}bool ensure(){return allocate;} };
-struct AgentState {bool gestureDeciding=false;bool continuous=false;bool documentReceived=false;bool handsFree=false,handsFreeReady=false;char transcript[1536]={};Conv conv;Stage stage=Stage::Recording;CancelTarget cancelResult=CancelTarget::None;char errBuf[128]={};bool sendJustFinished=false,recStartedByChord=true,returnHomeAfterReply=false;uint32_t returnHomeAtMs=0;unsigned pcmN=0;} s_state;
+struct AgentState {unsigned reaction=0,reactionPainted=0,reactionSince=0;bool gestureDeciding=false;bool continuous=false;bool documentReceived=false;bool handsFree=false,handsFreeReady=false;char transcript[1536]={};Conv conv;Stage stage=Stage::Recording;CancelTarget cancelResult=CancelTarget::None;char errBuf[128]={};bool sendJustFinished=false,recStartedByChord=true,returnHomeAfterReply=false;uint32_t returnHomeAtMs=0;unsigned pcmN=0;} s_state;
 int releases=0,commits=0,stops=0;bool capturing=true,releasePending=false;
 namespace services {namespace agent_latency {void submit(){}void milestone(const char*){}} namespace agent_voice {
 bool isCapturing(){return capturing;}
@@ -40,7 +40,9 @@ struct Logger {template<class... T> void printf(const char*,T...){} } Serial;
 namespace sfx {void typewriterTeardown(){} namespace product {enum class Sound:uint8_t{WaterDrop,AddMenu,Typing,TalkStart,Send,Cancel,Lock,LibraryOpen,LibraryClose};}}
 int cues=0;void cue(uint8_t sound){assert(sound==(uint8_t)sfx::product::Sound::Send);++cues;}
 void restoreAudio(){}void requestExitToMenu(){}void goTo(Stage s){s_state.stage=s;}
-void awaitDelegatedReplies(uint8_t count){assert(count==0);}
+int delegated=0,cancelDelegations=0;
+void awaitDelegatedReplies(uint8_t count){delegated=count;}
+void cancelDelegation(){++cancelDelegations;delegated=0;}
 void startSend(){++commits;}
 '''
 def extract(signature):
@@ -49,8 +51,10 @@ def extract(signature):
         depth+=(source[i]=='{')-(source[i]=='}');i+=1
     return source[start:i]
 tests=r'''
-void complete(SendOutcome outcome,const char* error=""){
- transport::completed={finishTransport(outcome,error,12),0};transport::done=true;
+void complete(SendOutcome outcome,const char* error="",uint8_t pendingTasks=0){
+ const SendOutcome fin=finishTransport(outcome,error,12,pendingTasks);
+ transport::completed={fin,0,fin==SendOutcome::Ok ? pendingTasks : uint8_t(0)};
+ transport::done=true;
 }
 int main(){
  complete(SendOutcome::NetworkError,"Sign-in failed");
@@ -65,13 +69,25 @@ int main(){
  complete(SendOutcome::Ok);assert(pollCompletion());
  assert(s_state.stage==Stage::Reply&&releases==3&&stops==2);
  s_state.stage=Stage::Thinking;s_state.conv.nonempty=false;
- complete(SendOutcome::Ok);pollCompletion();assert(s_state.stage==Stage::Error&&!strcmp(s_state.errBuf,"empty"));
+ complete(SendOutcome::Ok);pollCompletion();assert(s_state.stage==Stage::Error&&!strcmp(s_state.errBuf,"empty")&&delegated==0);
+ s_state.stage=Stage::Thinking;s_state.reaction=3;
+ complete(SendOutcome::Ok);pollCompletion();assert(s_state.stage==Stage::Reply&&s_state.returnHomeAfterReply);
+ s_state.reaction=0;
+ // Delegated turn with pendingTasks=1 and zero inline segments must stay on Thinking and await inbox reply (never Empty reply error).
+ s_state.stage=Stage::Thinking;s_state.conv.nonempty=false;s_state.documentReceived=false;s_state.errBuf[0]=0;
+ complete(SendOutcome::Ok,"",1);assert(pollCompletion());
+ assert(s_state.stage==Stage::Thinking&&delegated==1&&s_state.errBuf[0]==0);
+ // Cancelling while awaiting a delegated reply cancels delegation and returns to Eyes.
+ complete(SendOutcome::Cancelled);assert(pollCompletion());
+ assert(s_state.stage==Stage::Eyes&&delegated==0&&cancelDelegations>=1);
  s_state.stage=Stage::Thinking;s_state.conv.nonempty=true;s_state.conv.allocate=false;
  complete(SendOutcome::Ok);pollCompletion();assert(s_state.stage==Stage::Error&&!strcmp(s_state.errBuf,"ui"));
  s_state.stage=Stage::Thinking;s_state.conv.nonempty=false;s_state.documentReceived=true;
  complete(SendOutcome::Ok);pollCompletion();assert(s_state.stage==Stage::Reply); // Document-only success needs no text buffer.
  s_state.documentReceived=false;s_state.stage=Stage::Thinking;
  complete(SendOutcome::Ok);pollCompletion();assert(s_state.stage==Stage::Error); // An old document cannot hide an empty turn.
+ s_state.stage=Stage::Thinking;s_state.conv.nonempty=false;
+ complete(SendOutcome::Ok,"",0);pollCompletion();assert(s_state.stage==Stage::Error); // nothing pending: still empty
  capturing=true;s_state.stage=Stage::Recording;s_state.conv.allocate=true;
  finishRecording();assert(!capturing&&commits==1&&s_state.stage==Stage::Thinking&&cues==1); // push-to-talk send cue
 }

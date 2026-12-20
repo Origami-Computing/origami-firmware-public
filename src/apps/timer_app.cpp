@@ -29,6 +29,9 @@
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
 #include "ui/edit_field.h"
+#include "ui/menu_list.h"
+#include "assets/menu_icons.h"
+#include "assets/settings_icons.h"
 #include "ui/morning_style.h"
 #include "ui/source_layout.h"
 
@@ -166,6 +169,67 @@ static void updateRunningFromClock() {
 }
 
 
+// Sound, Haptics and Start are menu rows (docs/architecture/menu-rows.md) at
+// 32 px: the focused row is a pill and its icon turns. Labels stay whole; a
+// long value ends in "..." and scrolls while focused. Start is centred.
+constexpr ui::menu_list::Layout kRows{128, 36, 32, 232};
+static uint32_t s_rowFocusAt = 0, s_rowKey = UINT32_MAX;
+static int s_rowFrame = -1;
+static bool s_rowsDirty = false;
+
+static int focusedRow() {
+  const int row = (int)s_editField - (int)EditField::Sound;
+  return row >= 0 && row < 3 ? row : -1;
+}
+
+static ui::ListItem rowItem(int index) {
+  namespace color = ui::icon_motion::color;
+  ui::ListItem item;
+  item.fg = kUiFg;
+  item.opensScreen = false;
+  if (index == 0) {
+    item.label = "Sound";
+    item.value = sfx::alarms::preset((uint8_t)s_sound).name;
+    item.icon = assets::settings_icons::kBellStill;
+    item.spinColor = color::kYellow;
+  } else if (index == 1) {
+    item.label = "Haptics";
+    item.value = core::alert_vibration::name(s_vibration);
+    item.icon = assets::settings_icons::kToggleStill;
+    item.spinColor = color::kBlue;
+  } else {
+    item.label = "Start";
+    item.icon = assets::menu_icons::kTimer;
+    item.spinColor = color::kAmber;
+    item.centered = true;
+  }
+  item.valueScrolls = index < 2;
+  item.editing = s_adjusting && focusedRow() == index;
+  item.blinkOn = s_blink;
+  return item;
+}
+
+static void paintRows(TFT_eSprite& canvas, uint32_t now) {
+  const int selected = focusedRow();
+  const float top = float(kRows.top + (selected < 0 ? 0 : selected) * kRows.pitch);
+  ui::menu_list::paint(canvas, ui::menu_list::Pose{top, top + kRows.height, 0}, 3, selected, rowItem,
+                       now - s_rowFocusAt, kRows, ui::menu_list::Band{kRows.top, kRows.bottom});
+}
+
+// UI task. Restarts the focused row's motion when focus or its value changes,
+// and asks for a row-band repaint when its icon frame or marquee moves.
+static void tickRows(uint32_t now) {
+  const uint32_t key = (uint32_t)s_editField << 16 | (uint32_t)s_sound << 8 | s_vibration;
+  if (key != s_rowKey) { s_rowKey = key; s_rowFocusAt = now; }
+  const int selected = focusedRow();
+  if (selected < 0) { s_rowFrame = -1; return; }
+  const auto item = rowItem(selected);
+  const unsigned elapsed = now - s_rowFocusAt;
+  const int frame = (ui::menu_list::spins(item) ? ui::icon_motion::frameAt(elapsed) : 0) * 1024 +
+                    ui::menu_list::textOffset(item, elapsed);
+  if (frame != s_rowFrame) { s_rowFrame = frame; s_rowsDirty = true; }
+}
+
 static void drawScene(TFT_eSprite& canvas,
                       void (*build)(ui::scene::Scene&, int16_t, int16_t)) {
   ui::scene::Scene& scene = ui::scene::scratchScene();
@@ -178,20 +242,28 @@ static void buildSetScene(ui::scene::Scene& scene, int16_t width, int16_t height
   const bool physicalSurface = width==ui::safe_area::kWidth && height==ui::safe_area::kHeight;
   scene.clear();
   ui::scene::Builder builder(scene,width,height); builder.clearContent(kUiBg);
-  char minutes[8],seconds[8],sound[48];
+  char minutes[8],seconds[8];
   snprintf(minutes,sizeof(minutes),"%02u",s_setMinutes);
   snprintf(seconds,sizeof(seconds),"%02u",s_setSeconds);
-  snprintf(sound,sizeof(sound),"Sound: %s",sfx::alarms::preset((uint8_t)s_sound).name);
   scene.addLabel("timer.units",{0,42,width,20},"Minutes : Seconds",kUiFg,kUiBg,2,ui::scene::TextAlign::MiddleCenter,2);
   const int x=width/2-72;
-  ui::editField(scene,physicalSurface,"timer.minutes",{(int16_t)x,70,60,44},minutes,s_editField==EditField::Minutes,s_adjusting,s_blink,4);
+  ui::editField(scene,physicalSurface,"timer.minutes",{(int16_t)x,70,60,44},minutes,s_editField==EditField::Minutes,s_adjusting,s_blink,4,10);
   scene.addLabel("timer.colon",{(int16_t)(x+60),70,24,44},":",kUiFg,kUiBg,4,ui::scene::TextAlign::MiddleCenter,2);
-  ui::editField(scene,physicalSurface,"timer.seconds",{(int16_t)(x+84),70,60,44},seconds,s_editField==EditField::Seconds,s_adjusting,s_blink,4);
-  ui::editField(scene,physicalSurface,"timer.sound",{14,132,(int16_t)(width-28),32},sound,s_editField==EditField::Sound,s_adjusting,s_blink);
-  char vibration[40];snprintf(vibration,sizeof(vibration),"Buzz: %s",core::alert_vibration::name(s_vibration));
-  ui::editField(scene,physicalSurface,"timer.vibration",{14,168,(int16_t)(width-28),28},vibration,s_editField==EditField::Vibration,s_adjusting,s_blink,1);
-  ui::editField(scene,physicalSurface,"timer.start",{14,200,(int16_t)(width-28),28},"Start",s_editField==EditField::Start,false,true);
-  if(s_editField==EditField::Vibration)scene.addLabel("timer.vibration.test",{16,229,(int16_t)(width-32),10},"B: Test / stop",kUiFg,kUiBg,1,ui::scene::TextAlign::MiddleCenter,2);
+  ui::editField(scene,physicalSurface,"timer.seconds",{(int16_t)(x+84),70,60,44},seconds,s_editField==EditField::Seconds,s_adjusting,s_blink,4,10);
+  // Sound, Haptics and Start are painted by paintRows() after the scene. These
+  // invisible nodes keep the stable tooling ids and texts in the scene dump
+  // (device checks read them); blue ink marks the row being adjusted.
+  char sound[48],vibration[48];
+  snprintf(sound,sizeof(sound),"Sound: %s",sfx::alarms::preset((uint8_t)s_sound).name);
+  snprintf(vibration,sizeof(vibration),"Haptics: %s",core::alert_vibration::name(s_vibration));
+  const char* const rowIds[3]={"timer.sound","timer.vibration","timer.start"};
+  const char* const rowTexts[3]={sound,vibration,"Start"};
+  for(int i=0;i<3;++i){
+    const bool editing=s_adjusting&&focusedRow()==i;
+    if(auto* node=scene.addLabel(rowIds[i],{12,(int16_t)(kRows.top+i*kRows.pitch),256,(int16_t)kRows.height},rowTexts[i],
+                                 editing?kUiEdit:kUiFg,kUiBg,2,ui::scene::TextAlign::MiddleCenter,2))
+      node->visible=false;
+  }
     if(s_status[0]) scene.addLabel("timer.status",{14,114,(int16_t)(width-28),16},s_status,kUiFg,kUiBg,1,ui::scene::TextAlign::MiddleCenter,2);
 }
 
@@ -238,6 +310,7 @@ void tick(uint32_t now) {
     s_blinkMs=now; s_blink=!s_blink; markRedraw();
   }
   updateRunningFromClock();
+  if (s_active && s_mode == ScreenMode::Set) tickRows(now);
   if (!s_active || s_mode != ScreenMode::Run) return;
 
   const uint32_t minute=(uint32_t)time(nullptr)/60;
@@ -331,8 +404,18 @@ void onInput(hal::input::InputEvent event) {
 }
 
 void onDraw(TFT_eSprite& canvas) {
-  if (!s_active || !s_needRedraw) return;
+  if (!s_active) return;
+  if (!s_needRedraw) {
+    // Only the focused row's icon or marquee moved: repaint and send its band.
+    if (s_rowsDirty && s_mode == ScreenMode::Set) {
+      s_rowsDirty = false;
+      paintRows(canvas, millis());
+      hal::display::markDirty(kRows.top, kRows.bottom - kRows.top);
+    }
+    return;
+  }
   s_needRedraw = false;
+  s_rowsDirty = false;
 
   if (s_mode == ScreenMode::Run) {
     drawScene(canvas, buildRunScene);
@@ -341,7 +424,7 @@ void onDraw(TFT_eSprite& canvas) {
     ui::timer_controls::playback(canvas,s_state==TimerState::Running);
   }
   else if (s_mode == ScreenMode::Done) drawScene(canvas, buildDoneScene);
-  else drawScene(canvas, buildSetScene);
+  else { drawScene(canvas, buildSetScene); paintRows(canvas, millis()); }
 }
 
 static void screenTick(uint32_t now) {

@@ -16,6 +16,7 @@ code=r'''
 bool locked=false,eraseOk=true;
 namespace services {namespace video_upload {bool erase(const char*){return eraseOk;}}}
 namespace services {namespace media_upload_index {bool prepareMutation(const char*,bool){return true;}}}
+namespace services {namespace outbox {void cancelSubtree(const char*){}}}
 struct MutexGuard {bool taken=true;MutexGuard(int){assert(!locked);locked=true;}~MutexGuard(){locked=false;}};
 enum QueueItemStatus:uint8_t{QSTATUS_PENDING,QSTATUS_UPLOADING,QSTATUS_COMPLETED,QSTATUS_FAILED};
 '''+block(h,'struct QueueItem {')+';\nclass UploadQueue {public:\n'+block(h,'    enum class MutationResult')+';\n'+block(h,'    class FileMutation {')+r''';

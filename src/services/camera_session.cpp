@@ -1,5 +1,6 @@
 #include "services/camera_session.h"
 #include "services/agent_coordination.h"
+#include "services/net_actor.h"
 #include "hal/hal_wifi.h"
 #include "hal/hal_io.h"
 #include <assert.h>
@@ -74,6 +75,7 @@ void Session::restoreUi(Resume mode) {
         if (mode == Resume::Immediate) hal::wifi::restore();
         else hal::wifi::scheduleRestore();
         releaseBackground();
+        services::net_actor::wake();
     }
     if (mode == Resume::DeferredWithInputRecovery && inputRecoveryPending_) {
         // Preserve the existing rev-4 recovery after camera SCCB/I2C use.

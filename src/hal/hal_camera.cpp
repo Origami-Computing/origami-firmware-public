@@ -7,12 +7,12 @@
 #include <esp_heap_caps.h>
 #include "ESP32_OV5640_AF.h"
 #include "Pins.h"
+#include "hal/hal_audio.h"
 #include "hal/hal_bus.h"
 #include "hal/hal_io.h"
 #include "hal/hal_sd.h"
 #include "core/telemetry.h"
 #include "core/jpeg_envelope.h"
-#include "camera_event_diagnostics.h"
 #include "core/cine_shutter.h"
 #include "core/cine_isp.h"
 
@@ -28,7 +28,23 @@ static unsigned s_frameBufferCount = 0;
 static uint16_t s_detectedPid = 0;
 bool supportsAutofocus() { return s_detectedPid == 0x5640; }
 static camera_fb_t* s_lastFb = nullptr;
+static bool s_wire1PausedByCamera = false;
 static constexpr TickType_t kI2cLockTimeout = pdMS_TO_TICKS(600);
+
+static void ensureCameraWire1Paused() {
+  if (!s_wire1PausedByCamera) {
+    hal::audio::prepareForCameraWire1Pause();
+    hal::bus::pauseWire1ForCamera();
+    s_wire1PausedByCamera = true;
+  }
+}
+
+static void releaseCameraWire1Pause() {
+  if (s_wire1PausedByCamera) {
+    s_wire1PausedByCamera = false;
+    hal::bus::resumeWire1AfterCamera();
+  }
+}
 
 static void restartAccessoryBus() {
   Wire1.end();
@@ -51,17 +67,8 @@ struct StartupFailure {
 };
 
 // Caller holds I2C. Keep cold initialization and live switches on one profile.
-static bool applyVideoResolutionProfile(sensor_t* sensor, int size) {
-#if defined(ORIGAMI_VIDEO_HD_CROP_TRIAL)
-  // Preserve the existing native 1280x720 crop and 30Hz readout timing.
-  if (size == FRAMESIZE_HD && sensor && sensor->pixformat == PIXFORMAT_JPEG &&
-      sensor->id.PID == 0x3660) {
-    const int result = sensor->set_res_raw ? sensor->set_res_raw(
-        sensor, 384, 408, 1695, 1139, 16, 6, 1604, 1247, 1280, 720, false, false) : -1;
-    Serial.printf("[camera-hd-crop] result=%d window=1280x720 hts=1604 vts=1247\n", result);
-    return result == 0;
-  }
-#endif
+// BUG-3: video prioritizes full-sensor 4:3 VGA (640x480 @ ~30 fps) for FOV parity with still photos.
+static bool applyVideoResolutionProfile(sensor_t* /*sensor*/, int /*size*/) {
   return true;
 }
 
@@ -227,9 +234,6 @@ static bool initAttempt(int frameSize, int pixelFormat, const Tuning* tuning,
     // Also cover partial driver initialization. Deinit is safe when the driver
     // already cleaned itself up; never retry over a remaining allocation.
     esp_camera_deinit();
-#if defined(ORIGAMI_CAMERA_EVENT_DIAGNOSTICS)
-    cameraEventFinish();
-#endif
     // SCCB borrows the already-installed Wire1 controller, so failure must not
     // tear down the shared IMU/codec bus.
     hal::io::setCameraPwdn(true);
@@ -266,20 +270,6 @@ static bool initAttempt(int frameSize, int pixelFormat, const Tuning* tuning,
   s_reportedJoinedFrame = false;
 #endif
   s_frameBufferCount = fbcount;
-#if defined(ORIGAMI_CAMERA_EVENT_DIAGNOSTICS)
-  // Read only during initialization under the accessory I2C lock, before a
-  // caller can acquire frames. OV3660 datasheet v1.3 DVP/VFIFO controls let
-  // pulse-width observations be compared with actual sensor configuration.
-  if (detectedSensor && detectedSensor->id.PID == 0x3660 && detectedSensor->get_reg) {
-    const uint16_t registers[] = {0x4709, 0x470a, 0x470b, 0x4713, 0x471d,
-                                  0x4740, 0x4600, 0x4602, 0x4603, 0x460c};
-    for (uint16_t reg : registers) {
-      const int value = detectedSensor->get_reg(detectedSensor, reg, 0xff);
-      Serial.printf("[camera-dvp-probe] reg=0x%04X value=%d\n", unsigned(reg), value);
-    }
-  }
-  cameraEventBegin();
-#endif
   Serial.println("[camera] Initialized");
   hal::bus::unlockI2c();
   if (!tuningOk) {
@@ -321,6 +311,9 @@ bool init(int frameSize, int pixelFormat, const Tuning* tuning, int jpegQualityO
     // both cores a scheduling opportunity before allocating camera DMA memory.
     s_detectedPid = 0;
     delay(20);
+    // Synchronously quiesce sys_hw_task Wire1 IMU polling BEFORE locking I2C
+    // or touching OV5640/OV3660 SCCB / Wire1.end().
+    ensureCameraWire1Paused();
     logStartupMemory(attempt);
     StartupFailure failure;
     if (initAttempt(frameSize, pixelFormat, tuning, jpegQualityOverride,
@@ -341,24 +334,25 @@ bool init(int frameSize, int pixelFormat, const Tuning* tuning, int jpegQualityO
          failure.stage, (unsigned)failure.code);
     LOGW("camera", "failure memory try=%u dma=%u max=%u", attempt, dmaFree, dmaLargest);
   }
+  releaseCameraWire1Pause();
   LOGE("camera", "init exhausted after 2 attempts elapsed=%lu ms",
        (unsigned long)(millis() - started));
   return false;
 }
 
 void deinit() {
+  const bool wasPaused = s_wire1PausedByCamera;
+  ensureCameraWire1Paused();
   if (!hal::bus::lockI2c(kI2cLockTimeout)) {
     LOGW("camera", "deinit blocked: I2C bus busy");
+    if (!wasPaused && !s_initialized) releaseCameraWire1Pause();
     return;
   }
   returnFrame();
   if (s_initialized) {
     esp_camera_deinit();
-#if defined(ORIGAMI_CAMERA_EVENT_DIAGNOSTICS)
-    cameraEventFinish();
-#endif
     s_initialized = false;
-    }
+  }
   
   // Power down camera
   hal::io::setCameraPwdn(true);
@@ -369,6 +363,7 @@ void deinit() {
   
   Serial.println("[camera] Deinitialized");
   hal::bus::unlockI2c();
+  releaseCameraWire1Pause();
   LOGD("camera", "released driver and frame buffers");
 }
 
@@ -376,10 +371,6 @@ bool getFrame(CameraFrame* out) {
   if (!out || !s_initialized || s_lastFb) return false;
   s_lastFb = esp_camera_fb_get();
   if (!s_lastFb) return false;
-#if defined(ORIGAMI_CAMERA_EVENT_DIAGNOSTICS)
-  if (s_lastFb->format == PIXFORMAT_JPEG)
-    cameraEventObserve(s_lastFb->buf, s_lastFb->len);
-#endif
   size_t bytes=s_lastFb->len;
   if (s_lastFb->format == PIXFORMAT_JPEG) {
     // The SDK searches backward for EOI and can return concatenated sensor
@@ -677,9 +668,19 @@ bool setStillPreviewSize(bool fullResolution) {
   if (!s_initialized || !s_qxgaBuffers || s_detectedPid != 0x3660 || s_lastFb ||
       !hal::bus::lockI2c(kI2cLockTimeout))
     return false;
-  auto* sensor = esp_camera_sensor_get();
-  const auto size = fullResolution ? FRAMESIZE_QXGA : FRAMESIZE_QVGA;
-  const bool ok = sensor && sensor->set_framesize(sensor, size) == 0;
+  bool ok = false;
+  {
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+    struct FastI2cScope {
+      FastI2cScope() { Wire1.setClock(400000); }
+      ~FastI2cScope() { Wire1.setClock(100000); }
+    } fastI2c;
+#endif
+    auto* sensor = esp_camera_sensor_get();
+    const auto size = fullResolution ? FRAMESIZE_QXGA : FRAMESIZE_QVGA;
+    ok = sensor && sensor->set_framesize(sensor, size) == 0 &&
+         sensor->set_quality(sensor, core::cine::jpegQuantizationScale) == 0;
+  }
   hal::bus::unlockI2c();
   return ok;
 }
@@ -707,6 +708,14 @@ bool configureCineIsp(const CineIspRequest &request, CineIspReadback *output) {
   auto *sensor = esp_camera_sensor_get();
   if (!sensor || sensor->pixformat != PIXFORMAT_JPEG || !hal::bus::lockI2c(kI2cLockTimeout))
     return false;
+  bool ok = true;
+  {
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+  struct FastI2cScope {
+    FastI2cScope() { Wire1.setClock(400000); }
+    ~FastI2cScope() { Wire1.setClock(100000); }
+  } fastI2c;
+#endif
   // No OTP, reset, pin, rail or clock writes. These volatile ISP/exposure
   // registers are restored on failure; the next normal init resets the sensor.
   const uint16_t regs[] = {0x3503, 0x3500, 0x3501, 0x3502, 0x350a, 0x350b, 0x380e, 0x380f, 0x3400,
@@ -717,7 +726,6 @@ bool configureCineIsp(const CineIspRequest &request, CineIspReadback *output) {
                            0x5388, 0x5389, 0x538a, 0x538b, 0x3a00, 0x3a02, 0x3a03, 0x3a14, 0x3a15,
                            0x3a18, 0x3a19, 0x3a0f, 0x3a10, 0x3a1b, 0x3a1e, 0x3a11, 0x3a1f};
   uint8_t old[sizeof(regs) / sizeof(regs[0])];
-  bool ok = true;
   for (unsigned i = 0; i < sizeof(old); ++i)
     ok = ovReadReg(regs[i], &old[i]) && ok;
   ShutterInfo shutter;
@@ -850,6 +858,7 @@ bool configureCineIsp(const CineIspRequest &request, CineIspReadback *output) {
       (void)ovWriteReg(regs[i], old[i]);
     (void)ovWriteReg(regs[0], old[0]);
     output->valid = false;
+  }
   }
   hal::bus::unlockI2c();
   return ok;

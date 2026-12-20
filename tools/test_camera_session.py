@@ -31,6 +31,7 @@ bool captureToFile(const char*);bool captureToSd(); const char* lastInitError();
         write('Pins.h','constexpr int SDA_PIN=1, SCL_PIN=2;')
         write('Wire.h','struct FakeWire { void end(); void begin(int,int); }; extern FakeWire Wire;')
         write('services/background_network.h','#include <stdint.h>\nnamespace services { namespace background_network { void requestPeripheralIo();bool peripheralIoReady();bool suspendForPeripheralIo(uint32_t); void resumeAfterPeripheralIo(); } }')
+        write('services/net_actor.h','#pragma once\nnamespace services { namespace net_actor { void wake(); } }')
         write('main.cpp',r'''
 #include "services/camera_session.h"
 #include <cassert>
@@ -49,7 +50,8 @@ void delay(unsigned ms){assert(ms==50||ms==100);trace+=ms==50?'D':'d';}
 bool prepareDecoder(){assert(live);trace+='B';return decoderOk;}
 void closeDecoder(){trace+='b';}
 bool prepareViewfinder(){if(!prepareDecoder())return false;trace+='O';return true;}
-namespace services { namespace background_network {
+namespace services { namespace net_actor { unsigned wakes=0; void wake(){++wakes;} }
+namespace background_network {
 void requestPeripheralIo(){assert(false);}bool peripheralIoReady(){assert(false);return false;}
 bool suspendForPeripheralIo(uint32_t){trace+='P';return peripheralOk;}
 void resumeAfterPeripheralIo(){trace+='p';}
@@ -141,10 +143,10 @@ int main(){
  trace.clear();
  { Session s;s.prepareScan();s.start(8,4,nullptr); }
  assert(trace=="PAISap"); // Driver closes before transport/workers resume.
- trace.clear();
+ trace.clear();services::net_actor::wakes=0;
  { Session s;s.prepareCapture(false);s.start(8,4,nullptr);s.stop();
    s.restoreUi(Session::Resume::DeferredWithInputRecovery); }
- assert(trace=="PAWaISdpebr");
+ assert(trace=="PAWaISdpebr"&&services::net_actor::wakes==1);
  // Settings restores the radio before final app exit. Input recovery remains
  // owed exactly once, without a second radio restore or any new reservation.
  trace.clear();

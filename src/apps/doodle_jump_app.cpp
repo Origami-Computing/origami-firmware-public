@@ -22,6 +22,7 @@
 #include "games/imu_roll_control.h"
 #include "hal/hal_display.h"
 #include "hal/hal_imu.h"
+#include "services/sys_hw.h"
 #include "scene/screen.h"
 #include "ui/scene.h"
 
@@ -210,10 +211,22 @@ static void resetGameWorld() {
   }
 }
 
+static bool readAccelForDoodle(int32_t accel[3]) {
+  if (services::sys_hw::running()) {
+    const auto snap = services::sys_hw::imuSnapshot();
+    if (!snap.ready || !snap.valid || (uint32_t)(millis() - snap.sampledMs) > 250u) return false;
+    accel[0] = snap.accelMg[0];
+    accel[1] = snap.accelMg[1];
+    accel[2] = snap.accelMg[2];
+    return true;
+  }
+  int32_t gyro[3] = {};
+  return hal::imu::readAxes(accel, gyro);
+}
+
 static bool readControl(games::imu_roll::Control* outControl) {
   int32_t accel[3] = {};
-  int32_t gyro[3] = {};
-  s.imuOk = hal::imu::readAxes(accel, gyro);
+  s.imuOk = readAccelForDoodle(accel);
   if (!s.imuOk) return false;
   if (outControl) {
     *outControl = games::imu_roll::mapAccelToControl(accel, controlNeutralDeg(),
@@ -231,8 +244,7 @@ static bool captureNeutral() {
   }
 
   int32_t accel[3] = {};
-  int32_t gyro[3] = {};
-  if (!hal::imu::readAxes(accel, gyro)) {
+  if (!readAccelForDoodle(accel)) {
     s.mode = Mode::NoImu;
     s.imuOk = false;
     s.vx = 0.0f;

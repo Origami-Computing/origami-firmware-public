@@ -15,6 +15,7 @@ bool s_onboardingPriority=false,s_onboardingRegistration=false;
 int s_healthMux;
 #define portENTER_CRITICAL(x) ((void)0)
 #define portEXIT_CRITICAL(x) ((void)0)
+namespace services { namespace net_actor { inline void wake() {} } }
 uint32_t millis(){return now;}
 '''+ '\n'.join(fn(x) for x in ['bool onboardingRequestPending()', 'void publishRegistrationPriority(', 'void requestOnboardingRegistration()', 'bool onboardingRegistrationPriority()'])+'''
 int main(){

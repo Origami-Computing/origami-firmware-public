@@ -5,7 +5,7 @@ enum class Input { A, B, C, Rotate };
 enum class WifiResult { None, Back, Skipped, Failed, Joined };
 // Stable IDs retain the existing camera/menu/service handoff contracts.
 struct Flow {
- static constexpr unsigned kSelect=36,kInterest=37,kAccount=38,kWifiChoice=39,kLogin=40,kWifiWebsite=41,kProjects=42,kSending=43,kFinished=44,kBuildIntro=45,kBuildSetup=46,kBuildConnect=47,kBuildBrowse=48,kBuildDone=49,kPhotoSent=142,kPhotoError=143,kPowerHome=160,kPowerHeld=161,kPowerReturn=162,kPowerResume=165;
+ static constexpr unsigned kSelect=36,kInterest=37,kAccount=38,kWifiChoice=39,kLogin=40,kWifiWebsite=41,kProjects=42,kSending=43,kFinished=44,kBuildIntro=45,kBuildSetup=46,kBuildConnect=47,kBuildBrowse=48,kBuildDone=49,kHome=50,kOpenMenu=51,kMenuBack=52,kPhotoSent=142,kPhotoError=143,kPowerHome=160,kPowerHeld=161,kPowerReturn=162,kPowerResume=165;
  // Phone-led setup: unpaired first-boot page and the eye arrival. Any button
  // falls back to today's welcome page (the caller ignores input while a phone
  // is connected). Not persisted: progress stores them as the welcome page.
@@ -20,6 +20,7 @@ struct Flow {
   if(!completed || wifiOnly)return false;
   switch(page){
    case kPhone: case kLeap: // Phone-led setup retains control.
+   case kHome: case kOpenMenu: case kMenuBack: // Phone-led home lessons retain A+B.
    case 3: case 4: // Individual A and B button lessons.
    case 25: // Hold A+B to speak to the live agent.
    case 122: case 123: case 124: // Scripted speaking demonstration.
@@ -31,7 +32,7 @@ struct Flow {
  unsigned afterPractice()const{return account&&connected?25:122;}
  bool turn(int delta){
   if(!delta)return false;
-  if(page==18)return input(Input::Rotate);
+  if(page==18||page==kOpenMenu)return input(Input::Rotate);
   if(page!=kSelect&&page!=kInterest&&page!=kAccount&&page!=kWifiChoice&&page!=126&&page!=131&&page!=kPhotoError)return false;
   const int max=page==kInterest?3:1,next=int(selection)+(delta>0?1:-1);
   selection=unsigned(next<0?0:next>max?max:next);return true;
@@ -46,6 +47,9 @@ struct Flow {
   else switch(page){
    case kPhone:case kLeap:if(i!=Input::Rotate)setPage(0);break;
    case kSelect:if(i==Input::C&&selection==1)setPage(kInterest);break;
+   case kHome:if(i!=Input::Rotate)setPage(kOpenMenu);break;
+   case kOpenMenu:if(i==Input::Rotate)setPage(kMenuBack);break;
+   case kMenuBack:break; // Wheel scrolls in tutorial view; only A+B chord advances.
    case kInterest:if(i==Input::C){if(selection==3){reset();break;}interest=selection;account=false;connected=false;joinWifi=false;setupPublished=false;installed=false;setPage(interest?141:kWifiChoice);}break;
    case kAccount:if(i==Input::A)setPage(kInterest);else if(i==Input::C){setPage(selection? kWifiChoice:141);}break;
    case 141:if(i==Input::A)setPage(kInterest);else if(i==Input::B)setPage(kLogin);break;

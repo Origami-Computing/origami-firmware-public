@@ -1,9 +1,12 @@
 #include "services/net_poll.h"
+#include "services/net_actor.h"
 #include "services/account_info.h"
 #include "services/video_upload_accounts.h"
 #include "services/agent_coordination.h"
 #include "net_poll_lifecycle.h"
 #include "registration_retry.h"
+#include <new>
+#include <atomic>
 #include <time.h>
 #include <stdlib.h>
 
@@ -12,8 +15,10 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <esp_heap_caps.h>
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include "services/tls_trust.h"
+#include "services/watchdog_client.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -21,7 +26,6 @@
 #include "services/device_fs.h"
 #include "core/device_id.h"
 #include "core/board_time.h"
-#include "services/eyes_asset.h"
 #include "core/menu_config.h"
 #include "core/secrets.h"
 #include "core/telemetry_queue.h"
@@ -73,22 +77,184 @@ uint32_t retryAfterMs(const String& value) {
 static portMUX_TYPE s_healthMux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_onboardingPriority = false;
 static uint32_t s_onboardingPriorityAt = 0;
+static constexpr uint32_t kVerifyClockTimeoutMs = 8000u;
+static constexpr uint32_t kVerifyNetworkRetryBudgetMs = 22000u;
+static constexpr uint32_t kVerifyNetworkRetryCooldownMs = 400u;
+static bool s_verifyPending = false;
+static uint32_t s_verifyRequestedAt = 0;
+static uint32_t s_verifyNextRetryAt = 0;
+static uint32_t s_verifySeq = 0;
+static uint32_t s_verifyActiveSeq = 0;
+static VerifyStatus s_verifyStatus{};
 bool onboardingRequestPending() {
   portENTER_CRITICAL(&s_healthMux);
   const bool pending = s_onboardingRegistration;
   portEXIT_CRITICAL(&s_healthMux);
   return pending;
 }
+bool onboardingVerifyPending() {
+  portENTER_CRITICAL(&s_healthMux);
+  const bool pending = s_verifyPending;
+  portEXIT_CRITICAL(&s_healthMux);
+  return pending;
+}
+uint32_t verifyRequestedAt() {
+  portENTER_CRITICAL(&s_healthMux);
+  const uint32_t at = s_verifyRequestedAt;
+  portEXIT_CRITICAL(&s_healthMux);
+  return at;
+}
+uint32_t verifyActiveSeq() {
+  portENTER_CRITICAL(&s_healthMux);
+  const uint32_t seq = s_verifyActiveSeq;
+  portEXIT_CRITICAL(&s_healthMux);
+  return seq;
+}
+bool verifyRetryReady(uint32_t now) {
+  portENTER_CRITICAL(&s_healthMux);
+  const uint32_t nextAt = s_verifyNextRetryAt;
+  portEXIT_CRITICAL(&s_healthMux);
+  return nextAt == 0u || int32_t(now - nextAt) >= 0;
+}
 void publishRegistrationPriority(bool active) {
   portENTER_CRITICAL(&s_healthMux);
   s_onboardingPriority = active || s_onboardingRegistration;
   portEXIT_CRITICAL(&s_healthMux);
 }
+// Keep HTTP/TLS client objects off net_task's 10 KiB internal stack.
+template<typename T>
+struct PsramScratch {
+  T* ptr = nullptr;
+  template<typename... Args>
+  explicit PsramScratch(Args&&... args) {
+    void* mem = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) mem = malloc(sizeof(T));
+    if (mem) ptr = new (mem) T(args...);
+  }
+  ~PsramScratch() {
+    if (ptr) { ptr->~T(); heap_caps_free(ptr); }
+  }
+  PsramScratch(const PsramScratch&) = delete;
+  PsramScratch& operator=(const PsramScratch&) = delete;
+  T* operator->() { return ptr; }
+  T& operator*() { return *ptr; }
+  explicit operator bool() const { return ptr != nullptr; }
+};
+
 static char s_healthJson[512] = {};
+static char s_healthScratch[512] = {};
 static uint32_t s_healthSequence = 0;
 static bool s_healthPending = false;
+static uint32_t s_lastHeartbeatSentMs = 0;
 static const char* s_phase="not_started";
 static uint32_t s_phaseSince=0;
+static uint32_t s_lastAutomationPoll = 0;
+static uint32_t s_lastHealthAttempt = 0;
+static uint32_t s_lastTelemetryDrain = 0;
+static uint32_t s_lastFsPoll = 0;
+static uint32_t s_lastAccountAttempt = 0;
+static uint32_t s_lastPollTickMs = 0;
+// ---- network usability probe (STA joined != internet usable) ----
+#ifndef KAMI_NET_HEALTH_PROBE
+#define KAMI_NET_HEALTH_PROBE 1
+#endif
+std::atomic<bool> s_probeEnabled{KAMI_NET_HEALTH_PROBE != 0};
+std::atomic<bool> s_probeNeeded{true};           // set on every STA loss
+std::atomic<uint8_t> s_netState{uint8_t(NetState::Unknown)};
+static uint32_t s_lastProbeAttempt = 0;
+// Backend revision (| 1) at which registration returned 409 owned-by-another-account; 0 = none.
+// The backend revision that answered 409, plus one (0 = none). Any later
+// revision (a new key or backend) clears it; `revision | 1` would have merged
+// adjacent revisions, so switching back to the owner's key kept the block.
+std::atomic<uint32_t> s_ownedElsewhereRevision{0};
+bool ownedElsewhere(uint32_t revision) {
+  const uint32_t r = s_ownedElsewhereRevision.load();
+  return r && r == revision + 1u;
+}
+// Admission policy (net task): a joined network is used only after /health
+// succeeds. Failures back off 2 s -> 5 min with full jitter; two failures in a
+// row mark it degraded (not admitted). An HTTP answer that is not the backend's
+// 200 (a captive portal, or a proxy) skips the network for 30 min. A network
+// that was degraded (or dropped while not yet usable) needs a second success
+// 30 s after the first before it is admitted again (flapping at the edge of
+// range); a usable network that drops and rejoins stays admitted.
+constexpr uint32_t kProbeBaseMs = 2000, kProbeCapMs = 300000;
+constexpr uint32_t kCaptiveSkipMs = 30u * 60u * 1000u, kReadmitHoldMs = 30000;
+uint32_t s_probeDelayMs = 0;        // wait before the next probe (0 = now)
+uint8_t s_probeFailures = 0;
+bool s_readmitHold = false;         // next success only arms the hold
+uint32_t s_readmitAt = 0;
+bool s_staWasUp = false;           // net task: STA edge detector
+bool s_captiveSkip = false;         // the last failure was a captive answer (30 min skip)
+std::atomic<bool> s_withheld{false};  // re-admission pending: not admitted while Unknown
+uint32_t probeBackoff(uint8_t failures) {
+  uint32_t cap = kProbeBaseMs;
+  for (uint8_t i = 1; i < failures && cap < kProbeCapMs; ++i) cap *= 2;
+  if (cap > kProbeCapMs) cap = kProbeCapMs;
+  return 1000u + esp_random() % cap;   // full jitter (>= 1 s)
+}
+
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+char s_probeUrlOverride[128] = "";   // dev fault injection (e.g. a bogus host)
+#endif
+
+// net task. One read-only GET <backend>/health (the factory-test endpoint).
+void runHealthProbe() {
+  const auto backend = core::secrets::backendConfig();
+  char url[sizeof(backend.url) + 8];
+  snprintf(url, sizeof(url), "%s/health", backend.url);
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+  if (s_probeUrlOverride[0]) snprintf(url, sizeof(url), "%s", s_probeUrlOverride);
+#endif
+  const uint32_t started = millis();
+  int code = 0;
+  {
+    const bool https = !strncmp(url, "https://", 8);
+    WiFiClientSecure secure;
+    WiFiClient plain;   // development http:// backends
+    if (https) services::tls::useRootBundle(secure);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(8000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    if (http.begin(https ? static_cast<WiFiClient&>(secure) : plain, url)) code = http.GET();
+    http.end();
+  }
+  const bool ok = code == 200;
+  const char* verdict;
+  if (ok) s_captiveSkip = false;
+  if (ok && s_readmitHold) {
+    // First success after a degraded/dropped network: hold before admitting.
+    s_readmitHold = false;
+    s_readmitAt = millis();
+    s_probeDelayMs = kReadmitHoldMs;
+    verdict = "hold";
+  } else if (ok) {
+    s_netState.store(uint8_t(NetState::Usable));
+    s_withheld.store(false);
+    s_captiveSkip = false;
+    s_probeNeeded.store(false);
+    s_probeFailures = 0;
+    s_probeDelayMs = 0;
+    verdict = "usable";
+  } else {
+    ++s_probeFailures;
+    const bool captive = code > 0;   // something answered, but not the backend's 200
+    s_captiveSkip = captive;
+    if (captive) s_probeDelayMs = kCaptiveSkipMs;
+    else s_probeDelayMs = probeBackoff(s_probeFailures);
+    if (captive || s_probeFailures >= 2) {
+      s_netState.store(uint8_t(NetState::Degraded));
+      s_readmitHold = true;
+      s_withheld.store(true);
+    }
+    verdict = captive ? "captive" : s_probeFailures >= 2 ? "degraded" : "retry";
+  }
+  Serial.printf("[net-probe] %s http=%d ms=%lu failures=%u next_ms=%lu url=%s\n", verdict, code,
+                (unsigned long)(millis() - started), (unsigned)s_probeFailures, (unsigned long)s_probeDelayMs, url);
+  hal::wifi::logCoexHeap("health probe done");
+}
+
 void phase(const char* name) {
   portENTER_CRITICAL(&s_healthMux);
   s_phase=name;s_phaseSince=millis();
@@ -129,32 +295,37 @@ bool ensureRegistered() {
   if (s_confirmOnboarding) {
     if (services::agent_coordination::isSessionActive() || !registrationPause.acquire(500)) return false;
   }
-  WiFiClientSecure secClient;
-  WiFiClient       plainClient;
+  struct RegIo {
+    WatchdogClient<WiFiClientSecure> secClient{8000u, 25000u, stopRequested};
+    WatchdogClient<WiFiClient>       plainClient{8000u, 25000u, stopRequested};
+    HTTPClient                       http;
+    char                             tlsError[96] = {};
+  };
+  PsramScratch<RegIo> io;
+  if (!io) return false;
   String           url = String(request.backend.url) + String(DEVICE_REGISTER_PATH);
   const bool       https = url.startsWith("https://");
   if (https) {
-    services::tls::useRootBundle(secClient);
-    secClient.setHandshakeTimeout(8); // seconds — cap TLS handshake under TWDT
+    io->secClient.useRootBundle();
+    io->secClient.setHandshakeTimeout(8); // seconds — cap TLS handshake under TWDT
   }
-  WiFiClient& wc = https ? static_cast<WiFiClient&>(secClient)
-                         : static_cast<WiFiClient&>(plainClient);
+  WiFiClient& wc = https ? static_cast<WiFiClient&>(io->secClient)
+                         : static_cast<WiFiClient&>(io->plainClient);
 
-  HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(5000);
+  io->http.setConnectTimeout(8000);
+  io->http.setTimeout(8000);
   const uint32_t started = millis();
   Serial.printf("[registration] start ms=%lu revision=%lu priority=%d heap=%u\n",
     (unsigned long)started, (unsigned long)request.revision,
     s_registrationRetry.priority(started), (unsigned)ESP.getFreeHeap());
-  if (!http.begin(wc, url)) {
+  if (!io->http.begin(wc, url)) {
     s_registrationRetry.failed(millis(), 400); return false;
   }
   const char* headers[] = {"Retry-After"};
-  http.collectHeaders(headers, 1);
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Api-Key", apiKey);
-  http.addHeader("X-Device-Id", core::device::id());
+  io->http.collectHeaders(headers, 1);
+  io->http.addHeader("Content-Type", "application/json");
+  io->http.addHeader("X-Api-Key", apiKey);
+  io->http.addHeader("X-Device-Id", core::device::id());
 
   JsonDocument body;
   body["device_id"] = core::device::id();
@@ -162,21 +333,41 @@ bool ensureRegistered() {
   String payload;
   serializeJson(body, payload);
 
-  const int code = http.POST(payload);
+  core::watchdog::feed();
+  const int code = io->http.POST(payload);
+  core::watchdog::feed();
+  if (code == 409) {
+    // The server says this device id belongs to another account. Registering
+    // again cannot help until the account key or backend changes.
+    const String conflict = io->http.getString();
+    if (strstr(conflict.c_str(), "device_owned_by_another_account")) {
+      io->http.end();
+      s_ownedElsewhereRevision.store(request.revision + 1u);
+      s_registrationRetry.success();   // no retry loop; the revision gate holds it
+      Serial.printf("[registration] owned by another account (HTTP 409); waiting for an account change\n");
+      return false;
+    }
+  }
   if (code != 200 && code != 201) {
-    const uint32_t serverDelay = retryAfterMs(http.header("Retry-After"));
+    const uint32_t serverDelay = retryAfterMs(io->http.header("Retry-After"));
     const uint32_t delay = s_registrationRetry.failed(millis(), code, serverDelay);
-    char tlsError[96] = {};
-    const int tlsCode = https ? secClient.lastError(tlsError, sizeof(tlsError)) : 0;
-    http.end();
+    const int tlsCode = https ? io->secClient.lastError(io->tlsError, sizeof(io->tlsError)) : 0;
+    io->http.end();
     Serial.printf("[registration] failed HTTP=%d tls=%d elapsed_ms=%lu retry_ms=%lu priority=%d\n",
       code, tlsCode, (unsigned long)(millis()-started), (unsigned long)delay,
       s_registrationRetry.priority(millis()));
     LOGW("net_poll", "Registration failed HTTP %d", code);
     return false;
   }
-  const String resp = http.getString();
-  http.end();
+  const String resp = io->http.getString();
+  const bool timedOut = io->secClient.timedOut() || io->plainClient.timedOut();
+  core::watchdog::feed();
+  io->http.end();
+  if (timedOut) {
+    s_registrationRetry.failed(millis(), -1);
+    LOGW("net_poll", "Registration body timed out");
+    return false;
+  }
 
   JsonDocument doc;
   if (deserializeJson(doc, resp)) { s_registrationRetry.failed(millis(), 400); return false; }
@@ -195,37 +386,45 @@ bool ensureRegistered() {
 // Returns the HTTP status (or -1 on transport failure).
 int postJson(const char* path, const String& body, const String* expectedReceipt = nullptr) {
   const auto request = core::secrets::backendRequest();
-  WiFiClientSecure secClient;
-  WiFiClient       plainClient;
+  struct PostIo {
+    WatchdogClient<WiFiClientSecure> secClient{8000u, 25000u, stopRequested};
+    WatchdogClient<WiFiClient>       plainClient{8000u, 25000u, stopRequested};
+    HTTPClient                       http;
+  };
+  PsramScratch<PostIo> io;
+  if (!io) return -1;
   String           url = String(request.backend.url) + String(path);
   const bool       https = url.startsWith("https://");
   if (https) {
-    services::tls::useRootBundle(secClient);
-    secClient.setHandshakeTimeout(8); // seconds — cap TLS handshake under TWDT
+    io->secClient.useRootBundle();
+    io->secClient.setHandshakeTimeout(8); // seconds — cap TLS handshake under TWDT
   }
-  WiFiClient& wc = https ? static_cast<WiFiClient&>(secClient)
-                         : static_cast<WiFiClient&>(plainClient);
+  WiFiClient& wc = https ? static_cast<WiFiClient&>(io->secClient)
+                         : static_cast<WiFiClient&>(io->plainClient);
 
-  HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(5000);
-  if (!http.begin(wc, url)) return -1;
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Id", core::device::id());
+  io->http.setConnectTimeout(8000);
+  io->http.setTimeout(8000);
+  if (!io->http.begin(wc, url)) return -1;
+  io->http.addHeader("Content-Type", "application/json");
+  io->http.addHeader("X-Device-Id", core::device::id());
   const char* token = request.token;
   if (token[0]) {
-    http.addHeader("Authorization", String("Bearer ") + token);
+    io->http.addHeader("Authorization", String("Bearer ") + token);
   } else {
-    http.addHeader("X-Api-Key", request.backend.apiKey);
+    io->http.addHeader("X-Api-Key", request.backend.apiKey);
   }
-  int code = http.POST(const_cast<String&>(body));
+  core::watchdog::feed();
+  int code = io->http.POST(const_cast<String&>(body));
+  core::watchdog::feed();
   if (code >= 200 && code < 300 && expectedReceipt) {
     // Reject empty, truncated, oversized or unrelated success responses.
-    const int size = http.getSize();
-    if (size != (int)expectedReceipt->length() || http.getString() != *expectedReceipt) code = -1;
+    const int size = io->http.getSize();
+    if (size != (int)expectedReceipt->length() || io->http.getString() != *expectedReceipt ||
+        io->secClient.timedOut() || io->plainClient.timedOut()) code = -1;
+    core::watchdog::feed();
   }
   if (code < 200 || code >= 300) Serial.printf("[net_poll] POST %s HTTP %d bytes=%u heap=%u\n", path, code, (unsigned)body.length(), (unsigned)ESP.getFreeHeap());
-  http.end();
+  io->http.end();
   if (code == 401) core::secrets::setDeviceTokenFor(request, "");
   return code;
 }
@@ -255,17 +454,17 @@ String buildLogsBody(const core::telemetry_queue::Item* items, int n) {
 // Health is a latest-value mailbox, independent of the diagnostic FIFO. A
 // successful in-flight send must not clear a newer sample published by the UI.
 void sendLatestHealth() {
-  char json[512];
   uint32_t sequence;
   portENTER_CRITICAL(&s_healthMux);
   const bool pending = s_healthPending;
   sequence = s_healthSequence;
-  memcpy(json, s_healthJson, sizeof(json));
+  memcpy(s_healthScratch, s_healthJson, sizeof(s_healthScratch));
   portEXIT_CRITICAL(&s_healthMux);
   if (!pending) return;
-  if (!ok2xx(postJson(TELEMETRY_HEARTBEAT_PATH, String(json)))) return;
+  if (!ok2xx(postJson(TELEMETRY_HEARTBEAT_PATH, String(s_healthScratch)))) return;
   portENTER_CRITICAL(&s_healthMux);
   if (sequence == s_healthSequence) s_healthPending = false;
+  s_lastHeartbeatSentMs = millis();
   portEXIT_CRITICAL(&s_healthMux);
 }
 
@@ -284,73 +483,71 @@ int postUsageBatch(const core::telemetry_queue::Item* items, const int* indices,
   return postJson("/api/device/events",body,&expected);
 }
 
-// Drain the telemetry queue: ship logs in batches, crashes/heartbeats singly.
-// Items are acked as a contiguous successful prefix (matches ack() semantics);
-// the first failure stops the pass so the rest retry next tick.
-void drainTelemetry() {
+// Drain at most ONE telemetry HTTP batch/item per call so net_task returns
+// promptly to Agent WS heartbeats, Voice PTT, and Camera/Sleep pauses between
+// every POST. Returns true if the drain should pause until the next interval
+// (queue empty or POST failed), false if more items remain ready to ship.
+bool drainTelemetryOne() {
   using namespace core::telemetry_queue;
-  if (!hasPending()) return;
-  // Keep ~3 KB of batch scratch out of the internal task stack. The worker
-  // must be restartable after audio frees it into a fragmented internal heap.
+  if (!hasPending()) return true;
   Item* batch = static_cast<Item*>(heap_caps_malloc(sizeof(Item) * TELEMETRY_BATCH_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!batch) return;
+  if (!batch) return true;
   const int n = snapshot(batch, TELEMETRY_BATCH_MAX);
-  bool usageAccepted[TELEMETRY_BATCH_MAX] = {};
   int sent = 0;
-  int i = 0;
-  while (i < n && !stopRequested() && !background_network::PeriodicWork::shouldYieldRetainedStack()) {
-    core::watchdog::feed();  // each POST can block seconds; keep the WDT happy between them
-    if (batch[i].kind == KIND_LOG || batch[i].kind == KIND_VERBOSE) {
-      int j = i;
+  bool doneForNow = true;
+  if (n > 0 && !stopRequested() && !background_network::PeriodicWork::shouldYield()) {
+    core::watchdog::feed();
+    if (batch[0].kind == KIND_LOG || batch[0].kind == KIND_VERBOSE) {
+      int j = 0;
       size_t payloadBytes = 0;
-      // Keep each JSON POST below ~1 KB. Larger TLS writes failed under the
-      // same fragmented lwIP memory pressure seen during full-card uploads.
       while (j < n && (batch[j].kind == KIND_LOG || batch[j].kind == KIND_VERBOSE)) {
         const size_t bytes = strlen(batch[j].json) + 1;
-        if (j > i && payloadBytes + bytes > 800) break;
+        if (j > 0 && payloadBytes + bytes > 800) break;
         payloadBytes += bytes;
         j++;
       }
-      const int code = postJson(TELEMETRY_LOGS_PATH, buildLogsBody(&batch[i], j - i));
-      if (ok2xx(code)) { sent += (j - i); i = j; continue; }
-      if (!retryable(code)) { sent += (j - i); i = j; continue; }  // drop poison batch
-      break;
-    }
-    if (batch[i].kind == KIND_USAGE) {
-      if (usageAccepted[i]) { ++sent; ++i; continue; }
-      int indices[4], count=0; size_t bytes=42;
-      // Skip interleaved logs when forming a usage batch. Only the confirmed
-      // contiguous prefix is removed below; later accepted events safely replay
-      // if an intervening log fails. No queue reordering or second worker.
-      for(int j=i;j<n && count<4;++j) {
-        if(batch[j].kind!=KIND_USAGE || usageAccepted[j]) continue;
-        const size_t extra=strlen(batch[j].json)+1;
-        if(count && bytes+extra>800) break;
-        bytes+=extra; indices[count++]=j;
+      const int code = postJson(TELEMETRY_LOGS_PATH, buildLogsBody(&batch[0], j));
+      if (ok2xx(code) || !retryable(code)) {
+        sent = j;
+        doneForNow = (j >= n);
       }
-      const int code = postUsageBatch(batch,indices,count);
+    } else if (batch[0].kind == KIND_USAGE) {
+      int indices[4], count = 0;
+      size_t bytes = 42;
+      for (int j = 0; j < n && count < 4; ++j) {
+        if (batch[j].kind != KIND_USAGE) continue;
+        const size_t extra = strlen(batch[j].json) + 1;
+        if (count && bytes + extra > 800) break;
+        bytes += extra;
+        indices[count++] = j;
+      }
+      const int code = postUsageBatch(batch, indices, count);
       if (ok2xx(code)) {
-        for(int j=0;j<count;++j) usageAccepted[indices[j]]=true;
-        ++sent; ++i; continue;
+        // Ack contiguous accepted usage prefix starting at index 0.
+        int prefix = 0;
+        for (int k = 0; k < count && indices[k] == prefix; ++k) ++prefix;
+        sent = prefix > 0 ? prefix : 1;
+        doneForNow = (sent >= n);
       }
-      break; // includes 404 before backend rollout; preserve stable event identity
+    } else {
+      const char* path = (batch[0].kind == KIND_CRASH) ? TELEMETRY_CRASH_PATH
+                                                       : TELEMETRY_HEARTBEAT_PATH;
+      const int code = postJson(path, String(batch[0].json));
+      if (ok2xx(code) || !retryable(code)) {
+        sent = 1;
+        doneForNow = (n <= 1);
+      }
     }
-    const char* path = (batch[i].kind == KIND_CRASH) ? TELEMETRY_CRASH_PATH
-                                                      : TELEMETRY_HEARTBEAT_PATH;
-    const int code = postJson(path, String(batch[i].json));
-    if (ok2xx(code) || !retryable(code)) { sent++; i++; continue; }
-    break;
   }
   if (sent > 0) {
     ack(sent);
     const auto stats = core::telemetry_queue::stats();
-    // Keep transport bookkeeping local: forwarding this status queues another
-    // upload after every successful drain, even when the device is idle.
     Serial.printf("[telemetry] sent=%d queued=%lu drop_v=%lu drop_d=%lu\n", sent,
          (unsigned long)stats.queued, (unsigned long)stats.droppedVerbose,
          (unsigned long)stats.droppedDurable);
   }
   heap_caps_free(batch);
+  return doneForNow;
 }
 
 } // namespace
@@ -361,6 +558,41 @@ void requestOnboardingRegistration() {
   s_onboardingPriorityAt = millis();
   s_onboardingPriority = true;
   portEXIT_CRITICAL(&s_healthMux);
+  services::net_actor::wake();
+}
+
+uint32_t requestOnboardingVerification() {
+  portENTER_CRITICAL(&s_healthMux);
+  if (++s_verifySeq == 0u) ++s_verifySeq;
+  const uint32_t seq = s_verifySeq;
+  s_verifyActiveSeq = seq;
+  s_verifyPending = true;
+  s_verifyRequestedAt = millis();
+  s_verifyNextRetryAt = 0;
+  s_verifyStatus = { VerifyOutcome::Pending, 0, seq };
+  s_onboardingPriorityAt = s_verifyRequestedAt;
+  s_onboardingPriority = true;
+  portEXIT_CRITICAL(&s_healthMux);
+  (void)start();
+  services::net_actor::wake();
+  return seq;
+}
+
+VerifyStatus onboardingVerificationStatus() {
+  portENTER_CRITICAL(&s_healthMux);
+  const VerifyStatus status = s_verifyStatus;
+  portEXIT_CRITICAL(&s_healthMux);
+  return status;
+}
+
+void clearOnboardingVerification() {
+  portENTER_CRITICAL(&s_healthMux);
+  s_verifyPending = false;
+  s_verifyRequestedAt = 0;
+  s_verifyNextRetryAt = 0;
+  s_verifyActiveSeq = 0;
+  s_verifyStatus = { VerifyOutcome::Idle, 0, 0 };
+  portEXIT_CRITICAL(&s_healthMux);
 }
 
 bool onboardingRegistrationPriority() {
@@ -370,154 +602,317 @@ bool onboardingRegistrationPriority() {
   return active;
 }
 
-void lifecycle::run(void*) {
-  awaitPublication();
-  uint32_t lastAutomationPoll = 0;
-  uint32_t lastHealthAttempt = 0;
-  uint32_t lastTelemetryDrain = 0;
-  uint32_t lastFsPoll = 0;
-
-  core::watchdog::subscribe();  // freeze detection for the periodic-HTTP worker
-
-  do {
-    for (;;) {
-      if (stopRequested()) break;
-      // Feed before AND after each blocking HTTP op below: a single iteration can
-      // chain register + poll + a drain batch, any of which blocks for seconds.
-      // Feeding around them keeps a healthy task alive while still catching a true
-      // hang (a wedged TLS read never returns and trips the watchdog).
-      core::watchdog::feed();
-      const uint32_t now = millis();
-
-      // All jobs require a live link. Skip cleanly when offline; the SD-persisted
-      // telemetry queue preserves work until WiFi returns.
-      if (hal::wifi::connected()) {
-        background_network::PeriodicWork periodic;
-        // Registration is one short HTTPS request (TLS buffers in PSRAM). Phone
-        // setup keeps BLE beside Wi-Fi, which never meets the general reserve,
-        // so an unregistered device with an account key may register without
-        // it. Only registration runs under that relaxed admission.
-        const bool registrationOnly = !background_network::PeriodicWork::retainedStackReserve() &&
-            (onboardingRequestPending() ||
-             (!core::secrets::hasDeviceToken() && core::secrets::backendConfig().apiKey[0]));
-        if (!(registrationOnly ? periodic.tryEnter(false, false) : periodic.tryEnterRetainedStack())) {
-          phase("periodic_wait");
-          ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
-          continue; // No transport acquired; normal stop check and watchdog feed next tick.
-        }
-        auto yieldToWaitingRequest = [&]() {
-          // A scan arriving during an optional request must not wait through
-          // the remaining batch of account/automation/telemetry/file polls.
-          if (onboardingRequestPending()) return true;
-          if (!periodic.yieldIfNeeded()) return false;
-          phase("periodic_yield");
-          ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
-          return true;
-        };
-        // ── first-boot registration ──────────────────────────────────────────
-        // Cheap no-op once a token is held. Telemetry POSTs use the token when
-        // present and fall back to X-Api-Key until then.
-        phase("registration");
-        const bool registered = ensureRegistered();
-        publishRegistrationPriority(s_registrationRetry.priority(millis()));
-        core::watchdog::feed();
-        // Uploads and media discovery wait for the account identity. Ask for it
-        // before optional work, even when registration failed: /api/profile needs
-        // only X-Api-Key. poll() spaces retries (5 s doubling to 60 s) and logs skips.
-        if (!registrationOnly && !services::video_upload_accounts::identityKnown()) {
-          phase("account_identity");
-          services::account_info::poll();
-          core::watchdog::feed();
-        }
-        if (!registered && s_registrationRetry.priority(millis())) {
-          periodic.release();
-          phase("registration_retry_wait");
-          ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
-          continue;
-        }
-        if (registrationOnly) {
-          periodic.release();
-          phase("registration_only");
-          ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
-          continue;
-        }
-
-        if (stopRequested()) break;
-        if (yieldToWaitingRequest()) continue;
-
-        // Health goes before logs, file transfers and less frequent HTTP jobs.
-        if (registered && due(now, &lastHealthAttempt, 5000u)) {
-          phase("health");
-          sendLatestHealth();
-          core::watchdog::feed();
-        }
-
-        if (stopRequested()) break;
-        if (yieldToWaitingRequest()) continue;
-
-        // Repair the canonical eye sprite once when SD provisioning missed it.
-        // The download is streamed and verified; healthy cards make this a no-op.
-        phase("eyes_asset");
-        services::eyes_asset::service();
-        core::watchdog::feed();
-
-        if (stopRequested()) break;
-        if (yieldToWaitingRequest()) continue;
-
-        phase("account");
-        services::account_info::poll();
-        core::watchdog::feed();
-        if (stopRequested()) break;
-        if (yieldToWaitingRequest()) continue;
-
-        // ── automations GET ──────────────────────────────────────────────────
-        // Moved off ui_task: this is the blocking HTTPS GET that used to stall the
-        // display pipeline every poll interval. Parsed entries are handed back to
-        // ui_task via the automation inbox (drainPolledInbox()).
-        if (due(now, &lastAutomationPoll, AUTOMATION_POLL_INTERVAL_MS)) {
-          phase("automations");
-          services::automation::pollTransportNow();
-          core::watchdog::feed();
-        }
-
-        if (stopRequested()) break;
-        if (yieldToWaitingRequest()) continue;
-
-        // ── telemetry drain → POST /api/device/{logs,crashes,heartbeat} ───────
-        if (registered && due(now, &lastTelemetryDrain, TELEMETRY_DRAIN_INTERVAL_MS)) {
-          phase("telemetry");
-          drainTelemetry();  // feeds internally after each POST
-        }
-
-        if (stopRequested()) break;
-        if (yieldToWaitingRequest()) continue;
-
-        // ── device file sync → GET /api/device/fs/ops, execute queued ops ─────
-        // Drains web-enqueued file operations (browse manifest, push/pull, etc).
-        // Long transfers poll stopRequested() so a voice/music suspend (which
-        // stops this task) aborts them promptly. Excludes /upload_queue.
-        if (registered && due(now, &lastFsPoll, DEVICE_FS_POLL_INTERVAL_MS)) {
-          phase("device_fs");
-          services::device_fs::poll();
-          core::watchdog::feed();
-        }
-
-        // ── later phases slot in here, each gated by its own due() timer ───────
-        //   OTA version check    → push OTA app to ui_task
-      }
-
-      // stop() notifies us: do not sleep through a foreground audio request.
-      phase("idle");
-      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kTickMs));
-    }
-
-  } while (!claimRetirement()); // Resume may cancel stop before retirement is claimed.
-  phase("retiring");
-  core::watchdog::unsubscribe();
-  hal::tasks::recordCurrentStack(hal::tasks::Id::NetPoll);
-  publishQuiescence();
-  hal::tasks::deleteCurrent(hal::tasks::Id::NetPoll);
+namespace {
+bool healthPendingNow() {
+  portENTER_CRITICAL(&s_healthMux);
+  const bool p = s_healthPending;
+  portEXIT_CRITICAL(&s_healthMux);
+  return p;
 }
+
+bool timerReady(uint32_t now, uint32_t lastMs, uint32_t intervalMs) {
+  if (intervalMs == 0) return false;
+  return lastMs == 0 || (uint32_t)(now - lastMs) >= intervalMs;
+}
+}  // namespace
+
+bool hasWorkDue(uint32_t now) {
+#ifdef AUDIO_UPLOAD_DISABLE_NET_POLL_DIAGNOSTIC
+  (void)now;
+  return false;
+#else
+  const bool staUp = hal::wifi::connected();
+  if (!staUp && s_staWasUp) {
+    // A lost association: re-probe on the next join, but keep a network that
+    // was usable admitted meanwhile (Unknown). Only a degraded or captive
+    // network waits for the 30 s re-admission hold. Withholding every rejoin
+    // left a voice turn waiting with Wi-Fi up: net_poll pauses for voice, so
+    // the second probe never ran during the turn. A captive skip keeps its
+    // 30 min timer across rejoins.
+    s_probeNeeded.store(true);
+    const bool wasUsable = NetState(s_netState.load()) == NetState::Usable;
+    s_netState.store(uint8_t(NetState::Unknown));
+    s_probeFailures = 0;
+    if (!s_captiveSkip) { s_lastProbeAttempt = 0; s_probeDelayMs = 0; }
+    if (!wasUsable) {
+      s_readmitHold = true;
+      s_withheld.store(true);
+    }
+  }
+  s_staWasUp = staUp;
+  if (!lifecycle::enabled() || stopRequested() || !hal::wifi::connected()) return false;
+  const bool verifyPending = onboardingVerifyPending();
+  // Pace periodic checks to at most once per second unless onboarding priority is active.
+  if (!onboardingRequestPending() && !verifyPending && s_lastPollTickMs != 0 &&
+      (uint32_t)(now - s_lastPollTickMs) < kTickMs) {
+    return false;
+  }
+  if (verifyPending) {
+    if (!core::time::isSynced()) {
+      core::time::service(now);
+      return uint32_t(now - verifyRequestedAt()) >= kVerifyClockTimeoutMs;
+    }
+    return verifyRetryReady(now);
+  }
+  const auto request = core::secrets::backendRequest();
+  // Do not start HTTPS requests before SNTP establishes wall clock time for X509 validation.
+  if (strncmp(request.backend.url, "https://", 8) == 0 && !core::time::isSynced()) return false;
+  const bool needsReg = !ownedElsewhere(request.revision) && (onboardingRequestPending() || s_confirmOnboarding ||
+                        (!request.token[0] && request.backend.apiKey[0]));
+  if (needsReg) {
+    if (s_registrationRetry.ready(now)) return true;
+  }
+  if (!services::video_upload_accounts::identityKnown() && request.backend.apiKey[0] &&
+      timerReady(now, s_lastAccountAttempt, 5000u)) {
+    return true;
+  }
+  if (s_probeEnabled.load() && s_probeNeeded.load() &&
+      (s_lastProbeAttempt == 0 || uint32_t(now - s_lastProbeAttempt) >= s_probeDelayMs)) return true;
+  const bool registered = request.token[0] != '\0';
+  if (registered && healthPendingNow() && timerReady(now, s_lastHealthAttempt, 5000u)) return true;
+  if (request.backend.apiKey[0] && timerReady(now, s_lastAccountAttempt, 60000u)) return true;
+  if (timerReady(now, s_lastAutomationPoll, AUTOMATION_POLL_INTERVAL_MS)) return true;
+  if (registered && core::telemetry_queue::hasPending() &&
+      timerReady(now, s_lastTelemetryDrain, TELEMETRY_DRAIN_INTERVAL_MS)) return true;
+  if (registered && timerReady(now, s_lastFsPoll, DEVICE_FS_POLL_INTERVAL_MS)) return true;
+  return false;
+#endif
+}
+
+bool step(uint32_t now) {
+#ifdef AUDIO_UPLOAD_DISABLE_NET_POLL_DIAGNOSTIC
+  (void)now;
+  return false;
+#else
+  if (!lifecycle::enabled() || stopRequested() || !hal::wifi::connected()) return false;
+  s_lastPollTickMs = now;
+
+  // Scope: identify net_poll as the active TLS owner while suppressing Agent's
+  // handshake cancellation hook (account/registration/fs may hold TransportPause).
+  services::agent_coordination::BackgroundIoScope bgIoScope;
+  lifecycle::StepScope stepScope;
+  if (!stepScope) return false;
+
+  background_network::PeriodicWork periodic;
+  const bool verifyPending = onboardingVerifyPending();
+  const bool registrationOnly = !verifyPending && !background_network::PeriodicWork::hasTlsDmaFloor() &&
+      (onboardingRequestPending() ||
+       (!core::secrets::hasDeviceToken() && core::secrets::backendConfig().apiKey[0]));
+  if (!(registrationOnly ? periodic.tryEnter(false, false) : periodic.tryEnter())) {
+    phase("periodic_wait");
+    return false;
+  }
+
+  // Execute AT MOST ONE blocking HTTP job per step so net_task returns immediately
+  // to Agent WS / Voice PTT / Camera pause checks between requests.
+
+  // 1a. Explicit Step 6b account verification (prioritized ahead of registration
+  // backoff so BLE-paused verification is never starved or invalidated by token bumps).
+  const auto req = core::secrets::backendRequest();
+  if (verifyPending) {
+    const uint32_t verifySeq = verifyActiveSeq();
+    phase("account_verify");
+    if (!core::time::isSynced()) {
+      core::time::service(now);
+      if (uint32_t(now - verifyRequestedAt()) >= kVerifyClockTimeoutMs) {
+        portENTER_CRITICAL(&s_healthMux);
+        if (s_verifyPending && s_verifyActiveSeq == verifySeq) {
+          s_verifyPending = false;
+          s_verifyStatus = { VerifyOutcome::ClockTimeout, 0, verifySeq };
+        }
+        portEXIT_CRITICAL(&s_healthMux);
+        Serial.println("[net_poll] account.verify clock timeout");
+        core::watchdog::feed();
+        phase("idle");
+        return true;
+      }
+      phase("idle");
+      return false;
+    }
+    if (!verifyRetryReady(now)) {
+      phase("idle");
+      return false;
+    }
+    const auto status = services::account_info::pollWithStatus(true);
+    core::watchdog::feed();
+    const uint32_t doneNow = millis();
+    if (status.outcome != services::account_info::PollOutcome::Skipped) {
+      if (status.outcome == services::account_info::PollOutcome::NetworkError &&
+          uint32_t(doneNow - verifyRequestedAt()) < kVerifyNetworkRetryBudgetMs &&
+          !stopRequested()) {
+        portENTER_CRITICAL(&s_healthMux);
+        if (s_verifyPending && s_verifyActiveSeq == verifySeq) {
+          s_verifyNextRetryAt = (doneNow + kVerifyNetworkRetryCooldownMs) | 1u;
+        }
+        portEXIT_CRITICAL(&s_healthMux);
+        Serial.printf("[net_poll] account.verify transient network error http=%d seq=%lu; retrying\n",
+                      status.httpStatus, (unsigned long)verifySeq);
+      } else {
+        VerifyOutcome mapped = VerifyOutcome::NetworkError;
+        if (status.outcome == services::account_info::PollOutcome::Verified) {
+          mapped = VerifyOutcome::Verified;
+        } else if (status.outcome == services::account_info::PollOutcome::Unverified ||
+                   status.outcome == services::account_info::PollOutcome::AuthError) {
+          mapped = VerifyOutcome::Unverified;
+        }
+        portENTER_CRITICAL(&s_healthMux);
+        if (s_verifyPending && s_verifyActiveSeq == verifySeq) {
+          s_verifyPending = false;
+          s_verifyNextRetryAt = 0;
+          s_verifyStatus = { mapped, status.httpStatus, verifySeq };
+        }
+        portEXIT_CRITICAL(&s_healthMux);
+        Serial.printf("[net_poll] account.verify outcome=%u http=%d seq=%lu\n",
+                      (unsigned)mapped, status.httpStatus, (unsigned long)verifySeq);
+      }
+    } else if (uint32_t(doneNow - verifyRequestedAt()) >= 12000u) {
+      portENTER_CRITICAL(&s_healthMux);
+      if (s_verifyPending && s_verifyActiveSeq == verifySeq) {
+        s_verifyPending = false;
+        s_verifyNextRetryAt = 0;
+        s_verifyStatus = { VerifyOutcome::NetworkError, 0, verifySeq };
+      }
+      portEXIT_CRITICAL(&s_healthMux);
+    } else {
+      portENTER_CRITICAL(&s_healthMux);
+      if (s_verifyPending && s_verifyActiveSeq == verifySeq) {
+        s_verifyNextRetryAt = (doneNow + 200u) | 1u;
+      }
+      portEXIT_CRITICAL(&s_healthMux);
+    }
+    publishRegistrationPriority(false);
+    phase("idle");
+    return true;
+  }
+
+  // 1b. First-boot / onboarding registration
+  const bool needsReg = !ownedElsewhere(req.revision) && (onboardingRequestPending() || s_confirmOnboarding ||
+                        (!req.token[0] && req.backend.apiKey[0]));
+  if (needsReg && (onboardingRequestPending() || s_registrationRetry.ready(now))) {
+    phase("registration");
+    const bool registered = ensureRegistered();
+    publishRegistrationPriority(s_registrationRetry.priority(millis()));
+    core::watchdog::feed();
+    if (!registered && s_registrationRetry.priority(millis())) {
+      phase("registration_retry_wait");
+      return true;
+    }
+    if (registrationOnly) {
+      phase("registration_only");
+      return true;
+    }
+    phase("idle");
+    return true;
+  }
+  publishRegistrationPriority(false);
+  if (registrationOnly || stopRequested()) {
+    phase("idle");
+    return false;
+  }
+
+  // 1c. Network usability probe after each STA join (read-only, no policy change).
+  if (s_probeEnabled.load() && s_probeNeeded.load() &&
+      (s_lastProbeAttempt == 0 || uint32_t(now - s_lastProbeAttempt) >= s_probeDelayMs)) {
+    s_lastProbeAttempt = now ? now : 1u;
+    phase("health_probe");
+    runHealthProbe();
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  // 2. Account identity prerequisite (when unknown)
+  if (!services::video_upload_accounts::identityKnown() && req.backend.apiKey[0] &&
+      due(now, &s_lastAccountAttempt, 5000u)) {
+    phase("account_identity");
+    services::account_info::poll();
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  const bool registered = req.token[0] != '\0';
+
+  // 3. Health heartbeat (prioritized ahead of logs/automations/fs)
+  if (registered && healthPendingNow() && due(now, &s_lastHealthAttempt, 5000u)) {
+    phase("health");
+    sendLatestHealth();
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  // 4. Periodic account display-name refresh (60 s)
+  if (req.backend.apiKey[0] && due(now, &s_lastAccountAttempt, 60000u)) {
+    phase("account");
+    services::account_info::poll();
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  // 5. Automations GET
+  if (due(now, &s_lastAutomationPoll, AUTOMATION_POLL_INTERVAL_MS)) {
+    phase("automations");
+    services::automation::pollTransportNow();
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  // 6. Telemetry drain (at most 1 batch POST per step; keep draining on next tick if backlog remains)
+  if (registered && core::telemetry_queue::hasPending() &&
+      timerReady(now, s_lastTelemetryDrain, TELEMETRY_DRAIN_INTERVAL_MS)) {
+    phase("telemetry");
+    const bool doneForNow = drainTelemetryOne();
+    if (doneForNow) s_lastTelemetryDrain = now;
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  // 7. Device FS sync
+  if (registered && due(now, &s_lastFsPoll, DEVICE_FS_POLL_INTERVAL_MS)) {
+    phase("device_fs");
+    services::device_fs::poll();
+    core::watchdog::feed();
+    phase("idle");
+    return true;
+  }
+
+  phase("idle");
+  return false;
+#endif
+}
+
+uint32_t lastHeartbeatMs() {
+  portENTER_CRITICAL(&s_healthMux);
+  const uint32_t t = s_lastHeartbeatSentMs;
+  portEXIT_CRITICAL(&s_healthMux);
+  return t;
+}
+
+bool ownedByAnotherAccount() { return ownedElsewhere(core::secrets::backendRequest().revision); }
+NetState networkState() { return NetState(s_netState.load()); }
+void setHealthProbe(bool enabled) {
+  s_probeEnabled.store(enabled);
+  Serial.printf("[net-probe] enabled=%u\n", enabled ? 1u : 0u);
+}
+bool healthProbe() { return s_probeEnabled.load(); }
+void requestHealthProbe() { s_probeNeeded.store(true); }
+bool networkAdmitted() {
+  // Unknown (probe pending or disabled) keeps today's behaviour; only a
+  // degraded/captive network is withheld.
+  if (!s_probeEnabled.load()) return true;
+  const NetState state = NetState(s_netState.load());
+  return state == NetState::Usable || (state == NetState::Unknown && !s_withheld.load());
+}
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+void setHealthProbeUrlForTest(const char* url) {
+  snprintf(s_probeUrlOverride, sizeof(s_probeUrlOverride), "%s", url ? url : "");
+  Serial.printf("[net-probe] url override=%s\n", s_probeUrlOverride[0] ? s_probeUrlOverride : "(backend)");
+}
+#endif
 
 void printStatus(Print& out) {
   portENTER_CRITICAL(&s_healthMux);
@@ -560,6 +955,7 @@ void setHealthSnapshot(const char* json) {
   ++s_healthSequence;
   s_healthPending = true;
   portEXIT_CRITICAL(&s_healthMux);
+  services::net_actor::wake();
 }
 
 }  // namespace net_poll

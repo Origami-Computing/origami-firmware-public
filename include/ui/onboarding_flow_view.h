@@ -10,6 +10,7 @@
 #define STUDIO_KAMI_NOD 1
 #include "ui/onboarding_copy.h"
 #include "ui/onboarding_approved_view.h"
+#include "ui/menu_list.h"
 #include "studio_qr.h"
 // Shared device/host composition for the November branching onboarding flow.
 #include "ui/onboarding_proposals.h"
@@ -165,9 +166,25 @@ template<class C> void control(C& c,unsigned page,unsigned ms,float degrees=0,bo
 template<class C> void selection(C& c,unsigned selected){
  c.fillRect(0,0,280,240,0xffff);
  ui::design::center(c,ui::onboarding_copy::select_title_1,28);ui::design::center(c,ui::onboarding_copy::select_title_2,52);
+ constexpr int top=98,pitch=ui::menu_list::Layout{}.pitch,height=ui::menu_list::Layout{}.height,fontSize=18;
+ const int idx=selected?1:0;
  const char* labels[]={"Select the bottom row",ui::onboarding_copy::select_continue};
- const uint8_t* icons[]={nullptr,nullptr};
- ui::onboarding_proposals::rows(c,labels,icons,2,selected,92,42,true);
+ ui::rounded_fill::draw(c,{12.f,float(top+idx*pitch),256.f,float(height),float(height)/2},0,0xffff,{0,top-4,280,240-(top-4)});
+ for(int i=0;i<2;++i){
+  const int y=top+i*pitch;
+  const uint16_t bg=i==idx?0:0xffff,fg=i==idx?0xffff:0;
+  ui::proportional::atBaseline(c,labels[i],32,ui::proportional::rowBaseline(y,height,fontSize),fontSize,fg,bg);
+  if(i==0){
+   const int arrowX=242,arrowY=y+(height-20)/2;
+   for(int yy=0;yy<20;++yy)for(int xx=0;xx<20;++xx){
+    const int bit=yy*20+xx;
+    const unsigned alpha=(ui::onboarding_proposals::kDown[bit/2]>>(bit%2?0:4))&15;
+    if(alpha)c.fillRect(arrowX+xx,arrowY+yy,1,1,ui::proportional::blend(fg,bg,alpha*17));
+   }
+  }else{
+   for(int d=0;d<6;++d){c.fillRect(249+d,y+height/2-6+d,2,2,fg);c.fillRect(249+d,y+height/2+4-d,2,2,fg);}
+  }
+ }
 }
 template<class C> void menu(C& c,unsigned page,unsigned selected){
  c.fillRect(0,0,280,240,0xffff);

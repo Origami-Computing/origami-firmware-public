@@ -14,6 +14,7 @@ class UploadQueue {public:
 };
 namespace services {namespace uploads {bool ensureInit();UploadQueue& queue();}}
 ''')
+ write('services/gallery_receipt.h','#pragma once\nnamespace services {namespace gallery_receipt {bool forget(const char*);}}\n')
  write('hal/hal_sd.h','#pragma once\nnamespace hal {namespace sd {bool exists(const char*);bool removeFile(const char*);}}\n')
  write('test.cpp',r'''
 #include "services/media_delete.h"
@@ -35,6 +36,8 @@ namespace hal {namespace sd {
  bool exists(const char* p){assert(!strcmp(p,"/test.wav"));events.push_back("exists");return present;}
  bool removeFile(const char* p){assert(!strcmp(p,"/test.wav"));events.push_back("remove");if(removeOk)present=false;return removeOk;}
 }}
+bool receiptOk=true;
+namespace services {namespace gallery_receipt {bool forget(const char* p){assert(!strcmp(p,"/test.wav"));events.push_back("receipt");return receiptOk;}}}
 int main(){
  using services::media_delete::Result;using services::media_delete::deleteFile;
  unsigned count=0;
@@ -47,9 +50,12 @@ int main(){
   assert(present==(wasPresent&&!removeOk)); // Failed file removal does not restore queue.
   std::vector<std::string> expected={"queue","exists"};
   char log[256];
+  // The receipt goes only once the file is gone; a failed deletion keeps it.
+  if(!wasPresent)expected.push_back("receipt");
   if(!wasPresent)snprintf(log,sizeof(log),"[media-delete] Missing, queue-cleaned=%d: /test.wav\n",wasQueued);
   else {
    expected.push_back("remove");
+   if(removeOk)expected.push_back("receipt");
    if(removeOk)snprintf(log,sizeof(log),"[media-delete] Deleted /test.wav queue-cleaned=%d\n",wasQueued);
    else strcpy(log,"[media-delete] Delete failed: /test.wav\n");
   }

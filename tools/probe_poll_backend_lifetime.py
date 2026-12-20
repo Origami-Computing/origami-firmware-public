@@ -7,6 +7,7 @@ access. Synthetic credential storage and HTTP boundaries are test doubles.
 """
 from pathlib import Path
 import argparse
+import re
 import subprocess
 import tempfile
 
@@ -27,24 +28,45 @@ def function(text, marker):
         end += 1
     return text[start:end]
 poll_source = source('src/services/net_poll.cpp')
+poll_scratch = ''
+if 'template<typename T>\nstruct PsramScratch' in poll_source:
+    pstart = poll_source.index('template<typename T>\nstruct PsramScratch')
+    poll_scratch = poll_source[pstart:poll_source.index('\n};\n', pstart) + 4] + '\n'
+watchdog_client = ''
+if 'template<class Transport>\nclass WatchdogClient' in poll_source:
+    wstart = poll_source.index('template<class Transport>\nclass WatchdogClient')
+    watchdog_client = poll_source[wstart:poll_source.index('\n};\n', wstart) + 4] + '\n'
+elif not args.source_ref:
+    wc_raw = (ROOT / 'include/services/watchdog_client.h').read_text()
+    watchdog_client = re.sub(r'^(?:#pragma once|#include\b[^\n]*)\n', '', wc_raw, flags=re.M) + '\nusing services::WatchdogClient;\n'
 post = function(poll_source, 'int postJson(')
 registration = function(poll_source, 'bool ensureRegistered(')
 fs = source('src/services/device_fs.cpp')
+fs_scratch = ''
+if 'template<typename T>\nstruct PsramScratch' in fs:
+    fstart = fs.index('template<typename T>\nstruct PsramScratch')
+    fs_scratch = fs[fstart:fs.index('\n};\n', fstart) + 4] + '\n'
 adapter = ''
 if 'template<class Transport>\nclass JsonClient' in fs:
     start = fs.index('template<class Transport>\nclass JsonClient')
     adapter = 'constexpr size_t kChunk=1024;\n' + fs[start:fs.index('// Operation batches', start)]
-functions = registration + '\n' + post + '\nnamespace fs {\n' + adapter + '\n'.join(function(fs, marker) for marker in
+functions = poll_scratch + watchdog_client + registration + '\n' + post + '\nnamespace fs {\n' + fs_scratch + adapter + '\n'.join(function(fs, marker) for marker in
     ['bool ok2xx(', 'void addAuth(', 'int httpGetJson(', 'int httpPostJson(']) + '\n}\n'
 code = r'''
 #include "core/secrets.h"
 #include "../src/services/registration_retry.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <string>
 #include <initializer_list>
+#include <type_traits>
+constexpr unsigned MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2;
+inline void* heap_caps_malloc(size_t n, unsigned) { return malloc(n); }
+inline void heap_caps_free(void* p) { free(p); }
 struct String : std::string {
  using std::string::string;
  String(const std::string& value):std::string(value){}
@@ -84,17 +106,26 @@ struct TransportPause {bool acquire(uint32_t){return true;}};
 }}
 struct WiFiClientSecure;
 namespace services {namespace tls {void useRootBundle(WiFiClientSecure&);}}
-struct WiFiClient {bool tls=false;virtual size_t write(const uint8_t*,size_t n){return n;}};
+struct WiFiClient {
+ bool tls=false;
+ virtual int connect(const char*,uint16_t,int32_t){return 1;}
+ virtual size_t write(const uint8_t*,size_t n){return n;}
+ virtual int available(){return 0;}
+ virtual uint8_t connected(){return 1;}
+ virtual void stop(){}
+ virtual ~WiFiClient()=default;
+};
 struct WiFiClientSecure:WiFiClient {
  WiFiClientSecure(){tls=true;}
  int lastError(char*,size_t){return 0;}
- void setInsecure(){} void setHandshakeTimeout(int seconds){assert(seconds==8);}
+ void setInsecure(){} void setHandshakeTimeout(int seconds){assert(seconds==8);} void setCACert(const char*){}
 };
 void services::tls::useRootBundle(WiFiClientSecure&){}
 #define DEVICE_REGISTER_PATH "/register"
 #define LOGW(...) ((void)0)
 #define LOGI(...) ((void)0)
 uint32_t millis(){return 20000;}
+bool stopRequested(){return false;}
 namespace core {namespace watchdog {void feed(){}}}
 namespace services {namespace net_poll {bool stopRequested(){return false;}}}
 bool due(uint32_t,uint32_t*,uint32_t interval){assert(interval==15000);return true;}
@@ -111,6 +142,7 @@ struct HTTPClient {
  void addHeader(const char* name,const String& value){headers[name]=value;}
  int POST(String& body){assert(body=="{}");++posts;replaceBackend(2);return responseCode;}
  int GET(){++posts;replaceBackend(2);return responseCode;}
+ int getSize(){return 2;}
  String getString(){return String("{}");}
  void end(){ended=true;}
 };

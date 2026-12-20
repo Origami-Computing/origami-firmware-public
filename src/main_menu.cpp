@@ -7,31 +7,49 @@
 #include "services/vibration.h"
 #include "services/shipping.h"
 #include "services/manufacturing.h"
+#include "services/uploads.h"
 #include "services/battery_alerts.h"
 #include "services/playback_worker.h"
+#include "services/storage_actor.h"
+#include "services/sys_hw.h"
 /**
  * @file main_menu.cpp
  * @brief Arduino setup() entry point + ui_task for the Origami menu firmware.
  *
- * Task map
+ * Task map (6-Actor Static .bss Core OS — exact 46 KiB total)
  * --------
- *   ui_task  (Core 1, priority 5) — owns the full display pipeline AND all I2C:
- *     sfx → chrome → automation (I2C) → alert → OTA nav → steps (I2C) →
- *     idle policy (power/ADC) → input → NavHandler → draw → flush
+ *   ui_task      (Core 1, priority 5, 12 KiB static .bss) — pure 53 Hz display
+ *     pipeline, nav, draw, flush, BLE, consumes O(1) snapshots/queues from
+ *     sys_hw_task, storage_task, and net_task (zero routine Wire/Wire1 I2C,
+ *     zero flash NVS stalls, zero blocking network I/O).
  *
- *   svc_task (Core 0, priority 2, 20 ms cadence) — only the two actual blockers:
- *     BLE service, OTA GitHub HTTPS check, upload manager kick.
- *     NO I2C, NO NavHandler, NO display.
+ *   net_task     (Core 0, priority 4, 14 KiB static .bss) — Agent WS, net_poll,
+ *     UploadQueue/outbox, widgets::sync, ota_notice, service housekeeping.
  *
- *   wifi_mgr (Core 0, priority 2) — WiFi boot, join backoff, restore.
+ *   storage_task (Core 0, priority 2, 6 KiB static .bss) — sole NVS flash writer
+ *     behind core::store RAM shadow, /kami/outbox.log journal, serialized SD/telemetry.
+ *
+ *   audio_rt     (Core 0, priority 5, 6 KiB static .bss) — shared exclusive slot
+ *     for realtime audio workers (mp3_play, wav_play, camera_audio).
+ *
+ *   sys_hw_task  (Core 1, priority 6, 4 KiB static .bss) — Wire button/power-switch
+ *     polling, <=1 Hz BQ27220 fuel gauge/charger snapshot, Wire1 IMU & TLV320
+ *     headset polling (paused synchronously for camera SCCB), and 1 ms haptics.
+ *
+ *   cam_cap      (Core 0, priority 2, 4 KiB static .bss) — dedicated static slot
+ *     for video_capture camera frame acquisition during video recording.
+ *
+ *   wifi_mgr     (Core 0, priority 2, 4 KiB) — WiFi boot, join backoff, restore.
+ *
+ * Synchronous UI-triggered SD reads (explicitly bounded & user-initiated):
+ *   Gallery photo/thumbnail decode, morning frame diagnostic BMP capture,
+ *   and camera still capture persistence remain explicit foreground actions.
  *
  * I2C ownership
  * -------------
- * Wire (I2C bus) is NOT thread-safe across cores.  All Wire-using code —
- * automation button reads (MCP23017), IMU steps (LSM6DSL), power gauge,
- * audio codec, camera SCCB — runs exclusively on ui_task (Core 1).
- * svc_task performs zero I2C operations so the camera driver can safely
- * call Wire.end() / Wire.begin() during camera init/deinit without racing.
+ * Routine Wire/Wire1 polling (buttons, fuel gauge, IMU, TLV320 headset jack,
+ * 1 ms haptics) runs on sys_hw_task under hal::bus::lockI2c(). Camera init/deinit
+ * synchronously pauses Wire1 polling via hal::bus::pauseWire1ForCamera().
  *
  * Cross-task communication
  * ------------------------
@@ -43,7 +61,6 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -51,6 +68,7 @@
 #include "config/memory_budget.h"
 
 #include "hal/hal_tasks.h"
+#include "kernel/static_tasks.h"
 #include "services/agent_transport.h"
 #include "services/agent_inbox.h"
 #include "services/tls_trust.h"
@@ -63,8 +81,8 @@
 #include "apps/ota_update_app.h"
 #include "apps/pomodoro_app.h"
 #include "apps/timer_app.h"
-#include "services/steps.h"
 #include "services/countdown.h"
+#include "services/stopwatch.h"
 #include "apps/tutorial_app.h"
 #include "core/release_policy.h"
 #include "core/secrets.h"
@@ -73,6 +91,7 @@
 #include "apps/factory_test_app.h"
 #include "widgets/app.h"
 #include "widgets/launch.h"
+#include "widgets/sync.h"
 #include "config/app_config.h"
 #include "services/automation.h"
 #include "core/board_bringup.h"
@@ -81,8 +100,8 @@
 #include "core/crash_report.h"
 #include "core/device_id.h"
 #include "services/device_fs.h"
+#include "services/net_actor.h"
 #include "services/net_poll.h"
-#include "services/eyes_asset.h"
 #include "core/menu_config.h"
 #include "services/ota_client.h"
 #include "core/secrets.h"
@@ -93,22 +112,19 @@
 #include "hal/hal_ble.h"
 #include "services/ble_files.h"
 #include "services/phone_link.h"
-#include "apps/app_store_app.h"
-#include "apps/wifi_phone_app.h"
-#include "apps/connect_phone_app.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_display.h"
 #include "services/screen_brightness.h"
 #include "hal/hal_input.h"
 #include "hal/hal_io.h"
 #include "hal/hal_power.h"
-#include "hal/hal_tasks.h"
 #include "services/agent_transport.h"
 #include "services/agent_voice.h"
-#ifdef LUA_PROBE
+#if defined(LUA_PROBE) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
 #include "widgets/probe.h"
 #endif
 #include "nav_handler.h"
+#include "apps/connect_phone_app.h"
 #include "services.h"
 #include "services/wifi_qr_session.h"
 #include "sfx/sfx_lib.h"
@@ -120,8 +136,12 @@
 // ui_task
 // ---------------------------------------------------------------------------
 
+// Frozen 12,288-byte static .bss stack + StaticTask_t TCB for ui_task (zero heap allocation).
+static kernel::tasks::StaticActorStorage<kernel::tasks::kUiTaskStackBytes> s_uiActorStorage;
+
 static volatile bool s_uiTaskEnabled = false;
 static volatile bool s_setupHealthy = false;
+static bool s_morningRoutineLaunchPending = false;
 
 static constexpr uint32_t kNormalProvisionProbeMs = 250;
 static constexpr uint32_t kManualProvisionWindowMs = 4000;
@@ -149,7 +169,6 @@ static bool handleTimerAlertInput(hal::input::InputEvent event) {
 }
 
 static void uiTask(void*) {
-    static uint32_t s_stepsTickMs  = 0;
     static uint32_t s_autoTickMs   = 0;  // automation I2C rate limit
     static uint32_t s_alarmTickMs  = 0;  // alarm NVS rate limit
     static uint32_t s_powerTickMs  = 0;  // power read rate limit
@@ -161,6 +180,7 @@ static void uiTask(void*) {
     static uint32_t s_hbTickMs = 0;  // health heartbeat rate limit
 
     for (;;) {
+        const uint32_t iterStartUs = micros();
         control::native_apps::collect(); // prior UI callbacks have fully returned
         const uint32_t now = millis();
 
@@ -198,7 +218,7 @@ static void uiTask(void*) {
             hb["psram_free"]   = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
             hb["battery_pct"]  = (int)pw.battery_percent;
             hb["battery_estimated"] = pw.battery_estimated;
-            hb["rssi"]         = (int)WiFi.RSSI();
+            hb["rssi"]         = (int)hal::wifi::rssi();
             const auto telemetryStats = core::telemetry_queue::stats();
             hb["telemetry_queued"] = telemetryStats.queued;
             hb["telemetry_dropped"] = telemetryStats.droppedDurable;
@@ -206,13 +226,14 @@ static void uiTask(void*) {
             char json[512];
             serializeJson(hb, json, sizeof(json));
             services::net_poll::setHealthSnapshot(json);
-            LOGD("health", "Heartbeat uptime=%lu heap=%u rssi=%d", (unsigned long)now, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (int)WiFi.RSSI());
+            LOGD("health", "Heartbeat uptime=%lu heap=%u rssi=%d", (unsigned long)now, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (int)hal::wifi::rssi());
         }
 
         // ---- SFX -----------------------------------------------------------
         hal::audio::serviceOutputRoute(now);
         sfx::service();
         services::battery_alerts::service(now);
+        services::uploads::serviceUi(now);
 
         // ---- Chrome --------------------------------------------------------
         NavHandler::instance().chrome().service(now);
@@ -250,6 +271,7 @@ static void uiTask(void*) {
             core::time::service(now);
             services::alarms::poll();
             services::countdown::poll();
+            services::stopwatch::poll();
         }
 
         // ---- System alert scene -------------------------------------------
@@ -282,6 +304,7 @@ static void uiTask(void*) {
                 nav.tick(now);
                 nav.draw(hal::display::canvas());
                 hal::display::flush();
+                hal::tasks::recordUiLoopUs((uint32_t)(micros() - iterStartUs), now);
                 vTaskDelay(1);
                 continue;
             }
@@ -291,7 +314,9 @@ static void uiTask(void*) {
 
         // The Good Morning system screen has fully dismissed. Normalize the
         // interrupted stack and begin the private morning workflow above Kami.
-        if (services::automation::takeMorningRoutineRequest()) {
+        if (s_morningRoutineLaunchPending || services::automation::takeMorningRoutineRequest()) {
+            s_morningRoutineLaunchPending = false;
+            (void)services::automation::takeMorningRoutineRequest();
             nav.popToRoot();
             nav.push(&apps::morning_routine::app);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -304,26 +329,6 @@ static void uiTask(void*) {
         if (!apps::factory_test::serviceBootOffer()) apps::tutorial::serviceBootOffer();
         // Files captured by another account: one sheet over idle Home after a full scan.
         apps::media_adoption::serviceOffer();
-        // Reopen the screen whose BLE start needed a restart (see phone_link).
-        {
-            static bool s_bootVisitChecked = false;
-            // Wait for Boot to hand off to the real root: the hand-off unwinds
-            // the stack, which would close a visit reopened during the animation.
-            if (!s_bootVisitChecked && nav.root() != &apps::boot::app && nav.depth() == 1 &&
-                !nav.systemScreenActive()) {
-                s_bootVisitChecked = true;
-                const auto bootVisit = services::phone_link::takeBootVisit();
-                // The restart wasn't idleness: give the person the usual minute
-                // from now, not from boot, before idle return closes the visit.
-                if (bootVisit != services::phone_link::Visit::None) services::notifyUserActivity();
-                switch (bootVisit) {
-                case services::phone_link::Visit::Apps: nav.push(&apps::app_store::app); break;
-                case services::phone_link::Visit::WiFi: nav.push(&apps::wifi_phone::app); break;
-                case services::phone_link::Visit::Connect: nav.push(&apps::connect_phone::app); break;
-                default: break;
-                }
-            }
-        }
 
         // ---- Deferred OTA push from svc_task ------------------------------
         // svc_task posts a prompt on the OTA timer; ota_update_app performs HTTPS
@@ -344,16 +349,6 @@ static void uiTask(void*) {
         }
 
         const auto runtimePolicy = NavHandler::instance().runtimePolicy();
-
-        // ---- Pedometer (I2C to LSM6DSL) ------------------------------------
-        // Runs on ui_task so Wire access is single-threaded (no conflict with
-        // camera SCCB or MCP23017 reads above).
-        if ((uint32_t)(now - s_stepsTickMs) >= 200u) {
-            s_stepsTickMs = now;
-            if (runtimePolicy.allowStepSampling) {
-                services::steps::poll();
-            }
-        }
 
         // ---- Idle / sleep policy ------------------------------------------
         // activity pulses from Kami agent and media playback
@@ -469,6 +464,7 @@ static void uiTask(void*) {
             }
         }
 
+        hal::tasks::recordUiLoopUs((uint32_t)(micros() - iterStartUs), now);
         vTaskDelay(1);
     }
 }
@@ -540,7 +536,7 @@ static bool runProvisioningGate(uint32_t normalProbeMs) {
 // the largest free block is too small (~15 KB) -> MBEDTLS_ERR_SSL_ALLOC_FAILED
 // (-32512). Redirect all mbedTLS allocations to PSRAM before any TLS context is
 // created. (Regression guard: previously removed by 2f82b21, broke the agent.)
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
 // setup.reset from the phone app's developer option: the same owners as the
 // serial `wifi forget all`, `station unlink CONFIRM` and onboarding reset.
 // phone_link restarts Kami into phone setup after answering.
@@ -589,12 +585,20 @@ void setup() {
                                      apps::tutorial::phonePhoto, apps::tutorial::phoneFinish,
                                      apps::tutorial::phoneSetupActive, apps::tutorial::phoneSetupDone,
                                      apps::tutorial::phoneSetupVisible,
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
-                                     phoneDevReset
+                                     apps::tutorial::phoneSetupPhase, apps::tutorial::phoneCoveredBy,
+                                     apps::tutorial::phoneLesson, apps::tutorial::phoneSync,
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+                                     phoneDevReset,
 #else
-                                     nullptr
+                                     nullptr,
 #endif
-                                     });
+                                     []() {
+                                         auto& nav = NavHandler::instance();
+                                         if (!nav.isAtRoot() || nav.systemScreenActive() ||
+                                             apps::tutorial::phoneSetupActive()) return false;
+                                         nav.push(&apps::connect_phone::app);
+                                         return services::phone_link::visitState() != services::phone_link::VisitState::Closed;
+                                     }});
     mbedtls_platform_set_calloc_free(mbedtlsPsramCalloc, heap_caps_free);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     heap_caps_register_failed_alloc_callback(logFailedAlloc);
@@ -619,6 +623,7 @@ void setup() {
     }
     Serial.println("\n======== Origami Menu (serial trace) ========");
     services::screen_brightness::initialize();
+    services::stopwatch::restoreAtBoot();  // a running stopwatch continues across deep sleep
     // Build the shared CA bundle index before any network task can connect.
     services::tls::init();
 
@@ -627,6 +632,9 @@ void setup() {
     // forced to "unset" before anything reads it; also applies the timezone.
     Serial.printf("[boot-phase] tls done at %lu ms\n", (unsigned long)millis());
     core::time::init();
+    // Alarm queue entries are RAM-only; tell the alarm rebuild which target a
+    // deep-sleep alarm wake was aimed at so a late boot rings it, not tomorrow.
+    services::alarms::noteDeepSleepAlarmWake((time_t)core::board::alarmWakeTarget());
 
     // A host provisioning session never starts from a deep-sleep wake; the A+B
     // manual window still opens if those buttons are held.
@@ -636,6 +644,21 @@ void setup() {
 
     core::secrets::init();
     services::morning_quote::begin();
+    // Composition layer wires optional morning-routine hooks; standard alarms
+    // and automation scheduling carry zero direct dependency on morning quote
+    // or morning_routine_app.
+    services::alarms::setMorningScheduledHook([](time_t fire) {
+        services::morning_quote::requestForEpoch(fire);
+    });
+    services::automation::setMorningHooks(
+        [](time_t fire) { services::morning_quote::requestForEpoch(fire); },
+        []() { s_morningRoutineLaunchPending = true; }
+    );
+    services::net_actor::setWidgetSyncHooks({
+        widgets::sync::hasForegroundWork,
+        widgets::sync::hasWorkDue,
+        widgets::sync::step,
+    });
     services::automation::begin();
 
     // Warm the cached device_id while we're single-threaded, before background
@@ -664,10 +687,18 @@ void setup() {
     hal::input::beginRotaryInterrupts();
     hal::input::resyncRotaryQuadrature();
 
+    if (!services::sys_hw::start()) {
+        Serial.println("[menu] WARNING: sys_hw_task failed to start — falling back to inline I2C");
+    }
+    if (!services::storage_actor::start()) {
+        Serial.println("[menu] WARNING: storage_task failed to start — falling back to inline NVS/SD");
+    }
+
     // Boot is the initial lightweight root. Initializing Kami first loads its
     // large SD-backed eye sheet and starts transport work before any boot pixels
     // can be shown. The boot screen replaces itself with Kami on completion.
     Serial.printf("[boot-phase] services done at %lu ms\n", (unsigned long)millis());
+    sfx::loadVolume();
     NavHandler::instance().init(&apps::boot::app);
     NavHandler::instance().armInputBlock(400u);
 
@@ -675,11 +706,13 @@ void setup() {
     NavHandler::instance().invalidateChrome();
     NavHandler::instance().chrome().paint(hal::display::tft());
 
-    TaskHandle_t uiHandle = hal::tasks::spawn(hal::tasks::Id::Ui, uiTask);
+    const auto& uiSpec = kernel::tasks::actorSpec(kernel::tasks::ActorId::Ui);
+    TaskHandle_t uiHandle = s_uiActorStorage.create(uiSpec, uiTask, nullptr);
     if (!uiHandle) {
-        Serial.println("[menu] critical UI task allocation failed — halting");
+        Serial.println("[menu] critical static ui_task creation failed — halting");
         while (1) delay(1000);
     }
+    hal::tasks::registerBootHandle(hal::tasks::Id::Ui, uiHandle);
 
     s_uiTaskEnabled = true;
 
@@ -704,23 +737,16 @@ void setup() {
         delay(10);
     }
 
-    // Provisioning may have supplied the canonical home-eye sheet. Validate it
-    // after the boot animation; missing assets are repaired after Wi-Fi starts.
-    (void)services::eyes_asset::inspect();
-
-#ifdef LUA_PROBE
+#if defined(LUA_PROBE) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
     widgets::probeRun();  // Development diagnostic, deferred beyond first paint.
 #endif
 
-    // Phone setup needs BLE beside Wi-Fi, which only fits if BLE's controller
-    // block is claimed before Wi-Fi starts. hal::wifi does this when no network
-    // is saved; an unfinished onboarding (Wi-Fi joined mid-setup, then a
-    // restart) needs it too, or the phone could not reconnect.
-    // A Get apps / Join Wi-Fi / Connect to app screen that restarted because
-    // BLE no longer fit needs the same head start.
-    if (!services::onboarding_progress::load().completed ||
-        services::phone_link::bootedForVisit())
-        hal::ble::reserveControllerBlock();
+    // Permanent BT/NimBLE controller hold (Step 4.2): initialize the BT
+    // controller, NimBLE host, and GATT services ONCE while boot internal DRAM
+    // is contiguous and unfragmented (advertising stays OFF until needed).
+    // Subsequent BLE visits resume in-place with zero controller teardown and
+    // zero esp_restart() reboots.
+    (void)hal::ble::initPermanent(BLE_DEVICE_NAME);
     s_setupHealthy = services::startBackgroundTasks();
     if (!s_setupHealthy) {
         Serial.println("[menu] background services unavailable; UI remains active");

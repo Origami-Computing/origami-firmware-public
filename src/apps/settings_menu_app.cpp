@@ -30,25 +30,22 @@
 
 #include <Arduino.h>
 #include "app.h"
-#include <WiFi.h>
 #include <cstring>
 
 #include "services/agent_transport.h"
 #include "services/account_info.h"
 #include "services/audio_output.h"
-#include "apps/hardware_test_app.h"
-#include "apps/imu_calibration_app.h"
 #include "apps/ota_update_app.h"
 #include "services/firmware_update.h"
-#include "apps/tutorial_app.h"
 #include "assets/settings_icons.h"
+#include "assets/menu_extra_icons.h"
 #include "ui/alpha_bitmap.h"
 #include "services/uploads.h"
+#include "services/failed_media.h"
 #include "services/device_fs.h"
 #include "hal/hal_sd.h"
 #include "apps/connect_phone_app.h"
 #include "apps/wifi_phone_app.h"
-#include "apps/wifi_setup_app.h"
 #include "nav_handler.h"
 #include "services.h"
 #include "config/app_config.h"
@@ -65,6 +62,7 @@
 #include "hal/hal_audio.h"
 #include "hal/hal_display.h"
 #include "hal/hal_input.h"
+#include "hal/hal_power.h"
 #include "hal/hal_wifi.h"
 #include "scene/screen.h"
 #include "sfx/sfx.h"
@@ -72,6 +70,7 @@
 #include "ui/home_eyes.h"
 #include "ui/list_view.h"
 #include "ui/menu_list.h"
+#include "ui/menu_confirm.h"
 #include "ui/choice_list.h"
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
@@ -94,6 +93,7 @@ enum Sub {
   SUB_WIFI_MENU,
   SUB_UPLOADS,
   SUB_FILE_SYNC,
+  SUB_FAILED_UPLOADS,
   SUB_SOUND_MENU,
   SUB_MUSIC_OUTPUT,
   SUB_SFX_VOLUME,
@@ -102,7 +102,6 @@ enum Sub {
   SUB_WIFI_NET_ACTION,
   SUB_SLEEP_MENU,
   SUB_SLEEP_TIMER,
-  SUB_SENSORS_MENU,
   SUB_ABOUT,
   SUB_SIGN_OUT,
 };
@@ -116,6 +115,7 @@ extern const ::scene::Screen kScreenSettingsMain;
 extern const ::scene::Screen kScreenSettingsWifiMenu;
 extern const ::scene::Screen kScreenSettingsUploads;
 extern const ::scene::Screen kScreenSettingsFileSync;
+extern const ::scene::Screen kScreenSettingsFailedUploads;
 extern const ::scene::Screen kScreenSettingsSoundMenu;
 extern const ::scene::Screen kScreenSettingsMusic;
 extern const ::scene::Screen kScreenSettingsSfxVolume;
@@ -124,7 +124,6 @@ extern const ::scene::Screen kScreenSettingsWifi;
 extern const ::scene::Screen kScreenSettingsNetworkAction;
 extern const ::scene::Screen kScreenSettingsSleepMenu;
 extern const ::scene::Screen kScreenSettingsSleepTimer;
-extern const ::scene::Screen kScreenSettingsSensorsMenu;
 extern const ::scene::Screen kScreenSettingsAbout;
 extern const ::scene::Screen kScreenSettingsSignOut;
 static bool s_signOutYes = false;
@@ -171,7 +170,6 @@ static void showWifiNetworks(bool resetSelection);
 static void showNetworkAction();
 static void showSleepMenu();
 static void showSleepTimer();
-static void showSensorsMenu();
 static void showAbout();
 
 // Row indices for sub-action dispatch in onInput(). Keep these in sync with
@@ -184,10 +182,8 @@ enum MainRow {
   ROW_HAPTICS,
   ROW_BRIGHTNESS,
   ROW_RECIPE_ALERTS,
-  ROW_REPLAY_TUTORIAL,
   ROW_SERVER,
   ROW_SLEEP,
-  ROW_SENSORS,
   ROW_OTA_CHANNEL,
   ROW_UPDATE_FW,
   ROW_REBOOT,
@@ -206,10 +202,8 @@ static const char* kLabels[kRows] = {
     "Haptics on",
     "Screen brightness",
     "Recipe alerts off",
-    "Redo Tutorial",
     "Server: Dev",
     "Sleep",
-    "Sensors",
     "Updates: Public",
     "Update Firmware!",
     "Reboot Device!",
@@ -254,9 +248,9 @@ static void updateOtaChannelLabel() {
   kLabels[ROW_OTA_CHANNEL] = s_otaChannelLabel;
 }
 
-enum WifiRow { WIFI_QR, WIFI_AUDIO, WIFI_HELP, WIFI_NETWORKS, kWifiRows };
+enum WifiRow { WIFI_QR, WIFI_NETWORKS, kWifiRows };
 static const char* kWifiLabels[kWifiRows] = {
-    "Join with phone", "Join Wi-Fi Audio", "How to Join WiFi", "Saved Networks"};
+    "Join with phone", "Saved Networks"};
 
 enum SoundRow { SOUND_MUSIC_OUTPUT, SOUND_SFX_VOLUME, kSoundRows };
 static const char* kSoundLabels[kSoundRows] = {
@@ -266,25 +260,18 @@ enum SleepRow { SLEEP_TOGGLE, SLEEP_TIMER, SLEEP_DEFAULT, SLEEP_NOW, kSleepRows 
 static const char* kSleepLabels[kSleepRows] = {
     s_sleepLabel, s_sleepTimerLabel, "Default: 60s", "Sleep Now"};
 
-enum SensorRow { SENSOR_HARDWARE_TEST, SENSOR_IMU_CALIBRATION, kSensorRows };
-static const char* kSensorLabels[kSensorRows] = {"Hardware Test", "IMU Calibration"};
-
 static int s_wifiNetSel    = 0;
 static int s_netActionSel  = 0;
 static ui::ListView s_wifiList;
-static ui::ListView s_netActionList;
-static constexpr int kNetActionRows = 2;
-static const char*   kNetActionLabels[kNetActionRows] = {"Connect", "Delete"};
+static ui::ListView s_failedList;
 static ui::ListView s_mainList;
 static ui::ListView s_wifiMenuList;
 static ui::ListView s_soundMenuList;
 static ui::ListView s_sleepMenuList;
-static ui::ListView s_sensorsMenuList;
 static ui::ListView s_musicList;
 static int s_wifiMenuSel = 0;
 static int s_soundMenuSel = 0;
 static int s_sleepMenuSel = 0;
-static int s_sensorsMenuSel = 0;
 
 static constexpr int kMusicOutRows = 4;
 static const char* kMusicOutLabels[kMusicOutRows] = {"Speaker", "Aux", "Both", "Auto"};
@@ -311,6 +298,7 @@ static hal::audio::OutputRoute musicOutRouteFromRow(int row) {
 static UploadQueue::View s_uploadView;
 static char s_uploadId[sizeof(QueueItem::id)] = {}, s_uploadNotice[64] = {};
 static int s_uploadField = 0;
+static constexpr int kUploadActions = 6;
 static bool s_uploadEditing = false, s_uploadBlink = true;
 static uint32_t s_uploadTickMs = 0, s_uploadNoticeMs = 0;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -351,6 +339,58 @@ static void requestFileSync() {
 static void uploadNotice(const char* text) {
   strlcpy(s_uploadNotice,text,sizeof(s_uploadNotice));
   s_uploadNoticeMs=millis(); s_needRedraw=true;
+}
+
+// Failed uploads: row 0 retries all, then one row per file. The selection follows
+// its file, not its position, when the list changes underneath it.
+static int s_failedSel = 0;
+static uint32_t s_failedRevision = 0;
+static services::failed_media::Item s_failedItem;
+
+static void selectFailed(int row) {
+  const int files = int(services::failed_media::listed());
+  s_failedSel = files ? constrain(row, 0, files) : 0;
+  if (!s_failedSel || !services::failed_media::item(s_failedSel - 1, s_failedItem)) {
+    s_failedSel = 0;
+    s_failedItem = {};
+  }
+}
+
+static void refreshFailed() {
+  const uint32_t revision = services::failed_media::revision();
+  if (revision == s_failedRevision) return;
+  s_failedRevision = revision;
+  services::failed_media::Item item;
+  int row = s_failedSel;
+  for (int i = 0; s_failedItem.path[0] && services::failed_media::item(i, item); ++i)
+    if (!strcmp(item.path, s_failedItem.path)) { row = i + 1; break; }
+  selectFailed(row);
+  s_needRedraw = true;
+}
+
+static const char* failedReason(const services::failed_media::Item& item, char (&text)[64]) {
+  using services::receipt_store::Reason;
+  if (item.reason == Reason::TooLarge) return "Too large to upload";
+  if (item.reason == Reason::Empty) return "File is empty";
+  if (!strncmp(item.message, "HTTP ", 5)) snprintf(text, sizeof(text), "Kami refused it (%.16s)", item.message);
+  else snprintf(text, sizeof(text), "%.46s", item.message[0] ? item.message : "Upload failed");
+  return text;
+}
+
+static ui::ListItem settingsFailedItemFn(int row, void*) {
+  static char label[40];
+  ui::ListItem entry;
+  entry.fg = kUiFg;
+  entry.opensScreen = false;
+  if (row == 0) {
+    snprintf(label, sizeof(label), "Retry all (%lu)", (unsigned long)services::failed_media::total());
+  } else {
+    services::failed_media::Item item;
+    const char* name = services::failed_media::item(row - 1, item) ? strrchr(item.path, '/') : nullptr;
+    strlcpy(label, name ? name + 1 : "", sizeof(label));
+  }
+  entry.label = label;
+  return entry;
 }
 
 static void updateServerLabel() {
@@ -403,16 +443,20 @@ static void enterMainView() {
   else if (resume == SUB_WIFI_MENU) showWifiMenu();
   else if (resume == SUB_SOUND_MENU) showSoundMenu();
   else if (resume == SUB_SLEEP_MENU) showSleepMenu();
-  else if (resume == SUB_SENSORS_MENU) showSensorsMenu();
 }
 
 void exitApp() {
   if (s_sub == SUB_BRIGHTNESS) services::screen_brightness::discard();
+  if (s_sub == SUB_SFX_VOLUME) sfx::saveVolume();
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
   s_uploadPreview=nullptr;
 #endif
   s_sub = SUB_MAIN;
   s_resumeSub = SUB_MAIN;
+}
+
+static void coverApp() {
+  if (s_sub == SUB_SFX_VOLUME) sfx::saveVolume();
 }
 
 void tick() {
@@ -435,6 +479,11 @@ void tick() {
   }
   if (s_sub == SUB_FILE_SYNC && millis() - s_fileSyncTickMs >= 300u) {
     s_fileSyncTickMs = millis(); s_needRedraw = true;
+  }
+  if (s_sub == SUB_FAILED_UPLOADS && millis() - s_uploadTickMs >= 450u) {
+    s_uploadTickMs = millis();
+    refreshFailed();
+    if (s_uploadNotice[0] && millis() - s_uploadNoticeMs >= 3500u) { s_uploadNotice[0] = 0; s_needRedraw = true; }
   }
   if (s_sub == SUB_UPLOADS) {
     // The service task schedules uploads. This page only snapshots their state.
@@ -466,7 +515,7 @@ static ui::ListItem settingsMainItemFn(int idx, void*) {
     if (idx == -1) { item.label="Update available"; item.opensScreen=true; item.fg=kUiFg; setSettingsIcon(item,settings_icons::kDownload,s_sel==-1); return item; }
     item.label = (idx >= 0 && idx < kRows) ? kLabels[idx] : "";
     item.opensScreen = idx == ROW_WIFI || idx == ROW_UPLOADS || idx == ROW_SOUND ||
-                       idx == ROW_SLEEP || idx == ROW_SENSORS || idx == ROW_ABOUT || idx == ROW_REPLAY_TUTORIAL || idx == ROW_MANAGE_APPS || idx == ROW_APP_DOWNLOADER || idx == ROW_CONNECT_APP || idx == ROW_SIGN_OUT;
+                       idx == ROW_SLEEP || idx == ROW_ABOUT || idx == ROW_MANAGE_APPS || idx == ROW_APP_DOWNLOADER || idx == ROW_CONNECT_APP || idx == ROW_SIGN_OUT;
     item.fg = kUiFg;
     if(s_valueEditing && idx==s_sel) {
       static char draft[40];
@@ -476,7 +525,7 @@ static ui::ListItem settingsMainItemFn(int idx, void*) {
       else if(idx==ROW_OTA_CHANNEL) snprintf(draft,sizeof(draft),"Updates: %s",services::ota_client::releaseChannelName(static_cast<services::ota_client::ReleaseChannel>(s_valueDraft)));
       item.label=draft; item.editing=true; item.blinkOn=s_valueBlink;
     }
-    static const settings_icons::Icon* const icons[] = {&settings_icons::kWifi,&settings_icons::kConnect,&settings_icons::kVolume,&settings_icons::kToggle,&settings_icons::kBrightness,&settings_icons::kBell,&settings_icons::kTutorial,&settings_icons::kServer,&settings_icons::kMoon,&settings_icons::kSensors,&settings_icons::kChannel,&settings_icons::kDownload,&settings_icons::kPower,&settings_icons::kInfo,&settings_icons::kUpload,&settings_icons::kDelete,&settings_icons::kDownload,&settings_icons::kPower};
+    static const settings_icons::Icon* const icons[] = {&settings_icons::kWifi,&settings_icons::kConnect,&settings_icons::kVolume,&settings_icons::kToggle,&settings_icons::kBrightness,&settings_icons::kBell,&settings_icons::kServer,&settings_icons::kMoon,&settings_icons::kChannel,&settings_icons::kDownload,&settings_icons::kPower,&settings_icons::kInfo,&settings_icons::kUpload,&settings_icons::kDelete,&settings_icons::kDownload,&settings_icons::kPower};
     static_assert(sizeof(icons)/sizeof(icons[0]) == kRows, "Settings icon row mapping");
     if (idx >= 0 && idx < kRows) setSettingsIcon(item,*icons[idx],idx==s_sel);
     return item;
@@ -486,7 +535,7 @@ static ui::ListItem settingsWifiMenuItemFn(int idx, void*) {
     ui::ListItem item;
     item.label = (idx >= 0 && idx < kWifiRows) ? kWifiLabels[idx] : "";
     item.fg = kUiFg;
-    static const settings_icons::Icon* const icons[] = {&settings_icons::kQR,&settings_icons::kSpeaker,&settings_icons::kHelp,&settings_icons::kNetworks};
+    static const settings_icons::Icon* const icons[] = {&settings_icons::kQR,&settings_icons::kNetworks};
     static_assert(sizeof(icons)/sizeof(icons[0]) == kWifiRows, "Settings icon row mapping");
     if (idx >= 0 && idx < kWifiRows) setSettingsIcon(item,*icons[idx],idx==s_wifiMenuSel);
     return item;
@@ -517,16 +566,6 @@ static ui::ListItem settingsSleepMenuItemFn(int idx, void*) {
     return item;
 }
 
-static ui::ListItem settingsSensorsMenuItemFn(int idx, void*) {
-    ui::ListItem item;
-    item.label = (idx >= 0 && idx < kSensorRows) ? kSensorLabels[idx] : "";
-    item.fg = kUiFg;
-    static const settings_icons::Icon* const icons[] = {&settings_icons::kCheck,&settings_icons::kCalibration};
-    static_assert(sizeof(icons)/sizeof(icons[0]) == kSensorRows, "Settings icon row mapping");
-    if (idx >= 0 && idx < kSensorRows) setSettingsIcon(item,*icons[idx],idx==s_sensorsMenuSel);
-    return item;
-}
-
 static ui::ListItem settingsMusicItemFn(int idx, void* ctx) {
     const int chosen = ctx ? *static_cast<const int*>(ctx) : -1;
     ui::ListItem item;
@@ -548,27 +587,177 @@ static ui::ListItem settingsWifiItemFn(int idx, void*) {
                       strcmp(hal::wifi::getSTASSID(), ssid) == 0;
     ui::ListItem item;
     item.label = (ssid && ssid[0]) ? ssid : "(empty)";
-    item.fg    = live ? kUiAccent : kUiFg;
-    setSettingsIcon(item,settings_icons::kWifi,idx==s_wifiNetSel);
+    item.fg    = kUiFg;
+    // Opens Connect / Delete: caret, plus a dot on the connected network.
+    item.checked = live;
+    item.icon = assets::menu_extra_icons::kWifi;
+    item.iconSize = 20;
+    item.iconSlotSize = 20;
+    item.spinColor = ui::icon_motion::color::kBlue;
     return item;
 }
 
-static ui::ListItem settingsNetActionItemFn(int idx, void*) {
-    ui::ListItem item;
-    item.label = (idx >= 0 && idx < kNetActionRows) ? kNetActionLabels[idx] : "";
-    item.opensScreen = false;
-    if (idx == 0) {
-        const char* ssid = core::secrets::wifiNetworkSSID(s_wifiNetSel);
-        const bool live  = hal::wifi::connected() && hal::wifi::getSTASSID() && ssid && ssid[0] &&
-                           strcmp(hal::wifi::getSTASSID(), ssid) == 0;
-        item.label = live ? "Connected" : "Connect";
-        item.fg    = live ? kUiAccent : kUiFg;
-    } else {
-        item.fg = kUiFg;
+static void wifiEmptyRows(ui::menu_confirm::Rows& rows) {
+    using Row = ui::menu_confirm::Row;
+    rows[0] = Row{};
+    rows[1] = Row::helper("No saved networks");
+    rows[2] = Row::helper("Add in WiFi menu");
+    rows[3] = Row{};
+}
+
+template<class C> static void drawWifiEmpty(C& c) {
+    ui::menu_confirm::Rows rows;
+    wifiEmptyRows(rows);
+    ui::menu_confirm::draw(c, rows);
+}
+
+static void networkActionRows(char* ssidOut, size_t ssidSize, ui::menu_confirm::Rows& rows) {
+    const char* ssid = core::secrets::wifiNetworkSSID(s_wifiNetSel);
+    const bool live = hal::wifi::connected() && hal::wifi::getSTASSID() && ssid && ssid[0] &&
+                      strcmp(hal::wifi::getSTASSID(), ssid) == 0;
+    strlcpy(ssidOut, (ssid && ssid[0]) ? ssid : "(empty)", ssidSize);
+    ui::menu_confirm::fitValue(ssidOut, ssidSize);
+    using Row = ui::menu_confirm::Row;
+    ui::menu_confirm::twoChoice(
+        rows,
+        Row::info("Network", ssidOut),
+        Row::info("Status", live ? "Connected" : "Saved",
+                  live ? kUiWifiConnected : ui::choice_list::kValueInk),
+        "Connect", "Delete", s_netActionSel);
+}
+
+template<class C> static void drawNetworkAction(C& c) {
+    char ssid[96];
+    ui::menu_confirm::Rows rows;
+    networkActionRows(ssid, sizeof(ssid), rows);
+    ui::menu_confirm::draw(c, rows);
+}
+
+static char s_aboutStorage[24] = "No card";
+
+static void refreshAboutStorage() {
+    if (!hal::sd::mounted()) {
+        strlcpy(s_aboutStorage, "No card", sizeof(s_aboutStorage));
+        return;
     }
-    static const settings_icons::Icon* const icons[] = {&settings_icons::kConnect,&settings_icons::kDelete};
-    static_assert(sizeof(icons)/sizeof(icons[0]) == kNetActionRows, "Settings icon row mapping");
-    if (idx >= 0 && idx < kNetActionRows) setSettingsIcon(item,*icons[idx],idx==s_netActionSel);
+    const uint64_t total = hal::sd::totalBytes();
+    const uint64_t used = hal::sd::usedBytes();
+    if (total == 0) {
+        strlcpy(s_aboutStorage, "Mounted", sizeof(s_aboutStorage));
+        return;
+    }
+    const uint64_t freeBytes = total > used ? (total - used) : 0;
+    const uint64_t freeMb = freeBytes / (1024ULL * 1024ULL);
+    if (freeMb >= 1024ULL) {
+        const unsigned tenths = static_cast<unsigned>((freeMb * 10ULL + 512ULL) / 1024ULL);
+        snprintf(s_aboutStorage, sizeof(s_aboutStorage), "%u.%u GB", tenths / 10u, tenths % 10u);
+    } else {
+        snprintf(s_aboutStorage, sizeof(s_aboutStorage), "%u MB", static_cast<unsigned>(freeMb));
+    }
+}
+
+static bool aboutShowServerBadge() {
+    const auto activeServer = core::secrets::serverMode();
+    return core::release_policy::stagingBuild ||
+           (!core::release_policy::productionOnly && activeServer != core::secrets::ServerMode::Prod);
+}
+
+static int aboutRowCount() {
+    return aboutShowServerBadge() ? 10 : 9;
+}
+
+static ui::ListItem settingsAboutItemFn(int idx, void*) {
+    static char value[64];
+    value[0] = '\0';
+    ui::ListItem item;
+    item.fg = kUiFg;
+    item.opensScreen = false;
+    item.iconSize = 20;
+    item.iconSlotSize = 20;
+    switch (idx) {
+      case 0:
+        item.label = "Firmware";
+        item.icon = assets::menu_extra_icons::kFirmware;
+        strlcpy(value, OTA_FIRMWARE_VERSION, sizeof(value));
+        break;
+      case 1: {
+        const auto account = services::account_info::snapshot();
+        item.label = "Account";
+        item.icon = assets::menu_extra_icons::kAccount;
+        strlcpy(value, account.name[0] ? account.name : "Not linked", sizeof(value));
+        break;
+      }
+      case 2: {
+        const char* ssid = hal::wifi::getSTASSID();
+        item.label = "WiFi";
+        item.icon = assets::menu_extra_icons::kWifi;
+        strlcpy(value, (hal::wifi::connected() && ssid && ssid[0]) ? ssid : "Offline", sizeof(value));
+        break;
+      }
+      case 3: {
+        const auto pwr = hal::power::read();
+        item.label = "Battery";
+        item.icon = assets::menu_extra_icons::kBattery;
+        if (hal::power::batterySocKnown(pwr)) {
+            snprintf(value, sizeof(value), "%u%%%s",
+                     static_cast<unsigned>(pwr.battery_percent),
+                     hal::power::charging(pwr) ? " +" : "");
+        } else {
+            strlcpy(value, "--", sizeof(value));
+        }
+        break;
+      }
+      case 4:
+        item.label = "Storage";
+        item.icon = assets::menu_extra_icons::kStorage;
+        strlcpy(value, s_aboutStorage, sizeof(value));
+        break;
+      case 5:
+        item.label = "Board";
+        item.icon = assets::menu_extra_icons::kDevice;
+        strlcpy(value, OTA_HARDWARE_ID, sizeof(value));
+        break;
+      case 6:
+        item.label = "Build";
+        item.icon = assets::menu_extra_icons::kFirmware;
+        strlcpy(value, services::ota_client::buildKindName(), sizeof(value));
+        break;
+      case 7:
+        item.label = "Updates";
+        item.icon = assets::menu_extra_icons::kFirmware;
+        strlcpy(value, "Ask first", sizeof(value));
+        break;
+      case 8:
+        item.label = "API key";
+        item.icon = assets::menu_extra_icons::kAccount;
+        strlcpy(value, core::secrets::backendConfig().apiKey[0] ? "Set" : "Not set", sizeof(value));
+        break;
+      case 9: {
+        const auto activeServer = core::secrets::serverMode();
+        item.icon = assets::menu_extra_icons::kWifi;
+        if (core::release_policy::stagingBuild && activeServer == core::secrets::ServerMode::Staging) {
+            item.label = "Channel";
+            strlcpy(value, "Staging", sizeof(value));
+        } else {
+            item.label = "Server";
+            strlcpy(value, core::secrets::serverModeName(activeServer), sizeof(value));
+        }
+        break;
+      }
+      default:
+        item.label = "";
+        break;
+    }
+    if (value[0]) {
+        ui::choice_list::fitValue(value, sizeof(value), 112);
+        item.value = value;
+    }
+    {
+        namespace c = ui::icon_motion::color;
+        namespace x = assets::menu_extra_icons;
+        item.spinColor = item.icon == x::kStorage ? c::kAmber : item.icon == x::kDevice ? c::kPurple :
+                         (item.icon == x::kAccount || item.icon == x::kWifi) ? c::kBlue : c::kGreen;
+    }
     return item;
 }
 
@@ -579,10 +768,7 @@ static int selectedIconRow() {
     case SUB_WIFI_MENU: return s_wifiMenuSel;
     case SUB_SOUND_MENU: return s_soundMenuSel;
     case SUB_SLEEP_MENU: return s_sleepMenuSel;
-    case SUB_SENSORS_MENU: return s_sensorsMenuSel;
     case SUB_MUSIC_OUTPUT: return s_musicOutSel;
-    case SUB_WIFI_NETS: return core::secrets::wifiNetworkCount() ? s_wifiNetSel : -1;
-    case SUB_WIFI_NET_ACTION: return s_netActionSel;
     default: return -1;
   }
 }
@@ -593,10 +779,9 @@ static ui::ListItem selectedIconItem(int index) {
     case SUB_WIFI_MENU: return settingsWifiMenuItemFn(index,nullptr);
     case SUB_SOUND_MENU: return settingsSoundMenuItemFn(index,nullptr);
     case SUB_SLEEP_MENU: return settingsSleepMenuItemFn(index,nullptr);
-    case SUB_SENSORS_MENU: return settingsSensorsMenuItemFn(index,nullptr);
     case SUB_MUSIC_OUTPUT: return settingsMusicItemFn(index,nullptr);
     case SUB_WIFI_NETS: return settingsWifiItemFn(index,nullptr);
-    case SUB_WIFI_NET_ACTION: return settingsNetActionItemFn(index,nullptr);
+    case SUB_ABOUT: return settingsAboutItemFn(index,nullptr);
     default: return {};
   }
 }
@@ -690,6 +875,27 @@ static void finishBrightness(bool cancelFailed = false) {
 void onInput(hal::input::InputEvent ev) {
   using ET = hal::input::EventType;
   if (s_sub == SUB_FILE_SYNC && ui::nav::isEnterTap(ev)) { requestFileSync(); return; }
+  if (s_sub == SUB_FAILED_UPLOADS) {
+    if (ev.type == ET::Scroll && ev.delta) {
+      refreshFailed();
+      s_failedList.totalItems = int(services::failed_media::listed()) + 1;
+      s_failedList.selected = s_failedSel;
+      s_failedList.scroll(ev.delta);
+      selectFailed(s_failedList.selected);
+      s_uploadNotice[0] = 0;
+      s_needRedraw = true;
+      return;
+    }
+    if (ui::nav::isEnterTap(ev)) {
+      if (!services::failed_media::listed()) return;
+      if (!core::secrets::backendConfig().apiKey[0]) uploadNotice("Connect account first");
+      else if (s_failedSel == 0) { services::failed_media::retryAll(); uploadNotice("Sending all again"); }
+      else uploadNotice(services::failed_media::retry(s_failedItem.path) ? "Added to upload queue"
+                                                                         : "Busy, try again");
+      sfx::play(sfx::kSfxAlarmSave);
+      return;
+    }
+  }
   if(s_sub==SUB_UPLOADS) {
     if(ev.type==ET::Scroll && ev.delta) {
       refreshUploadView();
@@ -698,7 +904,7 @@ void onInput(hal::input::InputEvent ev) {
         const int index=(s_uploadView.index+ev.delta%count+count)%count;
         s_uploadView=settingsUploadQueue().view(nullptr,index);
         strlcpy(s_uploadId,s_uploadView.item.id,sizeof(s_uploadId));
-      } else s_uploadField=(s_uploadField+ev.delta%5+5)%5;
+      } else s_uploadField=(s_uploadField+ev.delta%kUploadActions+kUploadActions)%kUploadActions;
       s_uploadNotice[0]=0; s_needRedraw=true;
       sfx::play(sfx::kSfxAlarmNavigate); return;
     }
@@ -724,6 +930,9 @@ void onInput(hal::input::InputEvent ev) {
       } else if (s_uploadField == 3) {
         requestFileSync();
         ::scene::switchTo(&app, &kScreenSettingsFileSync);
+      } else if (s_uploadField == 5) {
+        if (services::failed_media::total()) ::scene::switchTo(&app, &kScreenSettingsFailedUploads);
+        else uploadNotice("No failed uploads");
       } else if (!apps::media_adoption::offerFromSettings()) {
         uploadNotice(services::photo_upload_backlog::adoptionPending()?"Applying your last answer":"No unsynced photos found");
       }
@@ -736,7 +945,7 @@ void onInput(hal::input::InputEvent ev) {
       if (s_sub != SUB_SLEEP_MENU && s_sel == ROW_OTA_CHANNEL)
         s_valueDraft = (s_valueDraft + ev.delta % 3 + 3) % 3;
       else if (s_sub != SUB_SLEEP_MENU && s_sel == ROW_SERVER) {
-        if (core::release_policy::stagingBuild) s_valueDraft = (s_valueDraft + ev.delta % 3 + 3) % 3;
+        if (core::release_policy::allowStagingServer) s_valueDraft = (s_valueDraft + ev.delta % 3 + 3) % 3;
         else if (abs(ev.delta)%2) s_valueDraft = s_valueDraft == 0 ? 2 : 0;
       } else if(abs(ev.delta)%2) s_valueDraft=!s_valueDraft;
       sfx::play(sfx::kSfxAlarmNavigate); s_needRedraw=true;
@@ -751,7 +960,8 @@ void onInput(hal::input::InputEvent ev) {
       const bool yes = steps > 0;
       if (yes != s_signOutYes) { s_signOutYes = yes; s_needRedraw = true; sfx::play(sfx::kSfxAlarmNavigate); }
     } else if(s_sub==SUB_ABOUT) {
-      s_aboutList.scroll(steps); s_needRedraw=true; sfx::play(sfx::kSfxAlarmNavigate);
+      s_aboutList.totalItems = aboutRowCount();
+      s_aboutList.scroll(steps);
     } else if (s_sub == SUB_MAIN) {
       s_mainList.totalItems = mainRowCount() + (s_updateNotice ? 1 : 0);
       s_mainList.selected = s_sel + (s_updateNotice ? 1 : 0);
@@ -775,8 +985,6 @@ void onInput(hal::input::InputEvent ev) {
       s_sleepSaveFailed = false;
       s_needRedraw = true;
       hal::display::markAllDirty();
-    } else if (s_sub == SUB_SENSORS_MENU) {
-      scrollSettingsList(s_sensorsMenuList, s_sensorsMenuSel, kSensorRows, steps);
     } else if (s_sub == SUB_BRIGHTNESS) {
       const int previous = services::screen_brightness::percent();
       services::screen_brightness::set(previous - steps * 5);
@@ -791,7 +999,7 @@ void onInput(hal::input::InputEvent ev) {
       if (next != sfx::volume()) {
         sfx::setVolume(next);
         services::vibration::navigationFeedback(services::vibration::Cue::Scroll);
-        sfx::play(sfx::kSfxMenuTick);
+        sfx::play(sfx::kSfxOpen);
         s_needRedraw = true;
         hal::display::markAllDirty();
       }
@@ -808,20 +1016,16 @@ void onInput(hal::input::InputEvent ev) {
     } else if (s_sub == SUB_WIFI_NETS) {
       const int n = core::secrets::wifiNetworkCount();
       if (n > 0) {
-        s_wifiList.totalItems = n;
-        s_wifiList.selected   = s_wifiNetSel;
-        s_wifiList.scroll(steps);
-        s_wifiNetSel = s_wifiList.selected;
-        s_needRedraw = true;
-        hal::display::markAllDirty();
+        scrollSettingsList(s_wifiList, s_wifiNetSel, n, steps);
       }
     } else if (s_sub == SUB_WIFI_NET_ACTION) {
-      s_netActionList.totalItems = kNetActionRows;
-      s_netActionList.selected   = s_netActionSel;
-      s_netActionList.scroll(steps);
-      s_netActionSel = s_netActionList.selected;
-      s_needRedraw = true;
-      hal::display::markAllDirty();
+      // Down moves to Delete, up back to Connect; no wrap-around (matches SUB_SIGN_OUT).
+      const int next = steps > 0 ? 1 : 0;
+      if (next != s_netActionSel) {
+        s_netActionSel = next;
+        s_needRedraw = true;
+        sfx::play(sfx::kSfxAlarmNavigate);
+      }
     }
     return;
   }
@@ -847,12 +1051,10 @@ void onInput(hal::input::InputEvent ev) {
       return;
     }
     if (s_sub == SUB_WIFI_MENU) {
-      if (s_wifiMenuSel == WIFI_QR || s_wifiMenuSel == WIFI_AUDIO || s_wifiMenuSel == WIFI_HELP) {
+      if (s_wifiMenuSel == WIFI_QR) {
         s_resumeSub = SUB_WIFI_MENU;
         s_preserveMainSelection = true;
-        if(s_wifiMenuSel == WIFI_QR) NavHandler::instance().push(&apps::wifi_phone::app);  // QR stays on C there
-        else if(s_wifiMenuSel == WIFI_AUDIO) apps::wifi_setup::beginAudio();
-        else apps::tutorial::beginWifiSetup();
+        NavHandler::instance().push(&apps::wifi_phone::app);  // QR stays on C there
       } else {
         showWifiNetworks(true);
       }
@@ -878,16 +1080,6 @@ void onInput(hal::input::InputEvent ev) {
         hal::display::markAllDirty();
       } else {
         services::doBatterySleep();
-      }
-      return;
-    }
-    if (s_sub == SUB_SENSORS_MENU) {
-      s_resumeSub = SUB_SENSORS_MENU;
-      s_preserveMainSelection = true;
-      if (s_sensorsMenuSel == SENSOR_IMU_CALIBRATION) {
-        NavHandler::instance().push(&apps::imu_calibration_app::app);
-      } else {
-        NavHandler::instance().push(&apps::hardware_test::app);
       }
       return;
     }
@@ -935,7 +1127,12 @@ void onInput(hal::input::InputEvent ev) {
     if(s_sub == SUB_SIGN_OUT) {
       if (!s_signOutYes) { showMain(); return; }
       const auto result = services::account_info::signOut();
-      if (result == services::account_info::SignOutResult::SignedOut) { showMain(); return; }
+      if (result == services::account_info::SignOutResult::SignedOut) {
+        showMain();
+        s_resumeSub=SUB_MAIN; s_preserveMainSelection=true;
+        NavHandler::instance().push(&apps::connect_phone::app);
+        return;
+      }
       s_signOutError = result == services::account_info::SignOutResult::Busy
           ? "Device busy. Try again." : "Save failed. Try again.";
       s_needRedraw = true;
@@ -966,15 +1163,9 @@ void onInput(hal::input::InputEvent ev) {
         return;
       case ROW_RECIPE_ALERTS: beginValueEdit(); return;
       case ROW_HAPTICS: beginValueEdit(); return;
-      case ROW_REPLAY_TUTORIAL:
-        apps::tutorial::replay();
-        return;
       case ROW_SERVER: beginValueEdit(); return;
       case ROW_SLEEP:
         showSleepMenu();
-        return;
-      case ROW_SENSORS:
-        showSensorsMenu();
         return;
       case ROW_OTA_CHANNEL:
         if (!services::ota_client::publicChannelOnly()) beginValueEdit();
@@ -986,6 +1177,7 @@ void onInput(hal::input::InputEvent ev) {
         NavHandler::instance().push(&apps::ota_update::app);
         return;
       case ROW_REBOOT:
+        core::store::flushSync(1000u);
         ESP.restart();
         return;
       case ROW_ABOUT:
@@ -1007,6 +1199,7 @@ void onInput(hal::input::InputEvent ev) {
       showSleepMenu();
       return;
     }
+    if (s_sub == SUB_FAILED_UPLOADS) { showUploads(); return; }
     if (s_sub == SUB_WIFI_NET_ACTION) {
       showWifiNetworks(false);
       return;
@@ -1115,7 +1308,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       char value[20];
       snprintf(value, sizeof(value), "Volume: %d%%", sfx::volume());
 
-      scene.addLabel("sfx.title",{14,52,(int16_t)(width-28),24},"Sound effects",kUiFg,kUiBg,2,ui::scene::TextAlign::MiddleCenter,2);
+      scene.addLabel("sfx.title",{14,52,(int16_t)(width-28),24},"Master volume",kUiFg,kUiBg,2,ui::scene::TextAlign::MiddleCenter,2);
       scene.addLabel("sfx.value",{14,92,(int16_t)(width-28),40},value,kUiFg,kUiBg,3,ui::scene::TextAlign::MiddleCenter,2);
       scene.addProgressBar("sfx.volume",{24,154,(int16_t)(width-48),12},sfx::volume(),100,kUiPanel,kUiAccent,3,2);
 
@@ -1125,8 +1318,9 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       const int n = core::secrets::wifiNetworkCount();
 
       if (n == 0) {
-        b.statusLine("wifi.empty.0", "No saved networks.", kUiMuted);
-        b.statusLine("wifi.empty.1", "Use 'WiFi Setup' to add one.", kUiMuted);
+        ui::menu_confirm::Rows rows;
+        wifiEmptyRows(rows);
+        ui::menu_confirm::buildScene(scene, "wifi.empty", width, height, rows);
       } else {
         applySettingsSubListLayout(s_wifiList);
         s_wifiList.totalItems = n;
@@ -1142,18 +1336,10 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       break;
     }
     case SUB_WIFI_NET_ACTION: {
-      const char* ssid = core::secrets::wifiNetworkSSID(s_wifiNetSel);
-      b.panelHeader("network.title", ssid && ssid[0] ? ssid : "Network");
-      applySettingsSubListLayout(s_netActionList);
-      s_netActionList.totalItems = kNetActionRows;
-      s_netActionList.selected   = s_netActionSel;
-      s_netActionList.buildScene(scene,
-                                 settings_layout::kSettingsSubListAreaX,
-                                 settings_layout::kSettingsSubListAreaY + settings_layout::kSettingsNetworkActionHeaderH,
-                                 settings_layout::kSettingsSubListAreaW,
-                                 settings_layout::kSettingsSubListAreaH - settings_layout::kSettingsNetworkActionHeaderH,
-                                 settingsNetActionItemFn, nullptr,
-                                 kUiSelBg, kUiSelFg, kUiBg, kUiPanel, kUiFg);
+      char ssid[96];
+      ui::menu_confirm::Rows rows;
+      networkActionRows(ssid, sizeof(ssid), rows);
+      ui::menu_confirm::buildScene(scene, "netaction", width, height, rows);
       break;
     }
     case SUB_SLEEP_MENU: {
@@ -1183,20 +1369,6 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       if(s_sleepSaveFailed) scene.addLabel("sleep.error",{14,206,(int16_t)(width-28),20},"Save failed. Retry.",kUiFg,kUiBg,2,ui::scene::TextAlign::MiddleCenter,2);
       break;
     }
-    case SUB_SENSORS_MENU: {
-
-      applySettingsSubListLayout(s_sensorsMenuList);
-      s_sensorsMenuList.totalItems = kSensorRows;
-      s_sensorsMenuList.selected = s_sensorsMenuSel;
-      s_sensorsMenuList.buildScene(scene,
-                                   settings_layout::kSettingsSubListAreaX,
-                                   settings_layout::kSettingsSubListAreaY,
-                                   settings_layout::kSettingsSubListAreaW,
-                                   settings_layout::kSettingsSubListAreaH,
-                                   settingsSensorsMenuItemFn, nullptr,
-                                   kUiSelBg, kUiSelFg, kUiBg, kUiPanel, kUiFg);
-      break;
-    }
     case SUB_SIGN_OUT: {
       // Scene mirror of drawSignOut() for preview tooling; the device paints
       // the full-panel choice list directly.
@@ -1207,21 +1379,15 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       break;
     }
     case SUB_ABOUT: {
-      const auto account=services::account_info::snapshot();
-      char rows[7][128];
-      snprintf(rows[0],sizeof(rows[0]),"Firmware: %s",OTA_FIRMWARE_VERSION);
-      snprintf(rows[1],sizeof(rows[1]),"Account: %s",account.name);
-      snprintf(rows[2],sizeof(rows[2]),"Build: %s",services::ota_client::buildKindName());
-      snprintf(rows[3],sizeof(rows[3]),"Board: %s",OTA_HARDWARE_ID);
-      snprintf(rows[4],sizeof(rows[4]),"Updates: Ask first");
-      snprintf(rows[5],sizeof(rows[5]),"API key: %s",core::secrets::backendConfig().apiKey[0]?"Configured":"Not set");
-      if (core::release_policy::stagingBuild) snprintf(rows[6],sizeof(rows[6]),"Firmware: Staging");
-      applySettingsSubListLayout(s_aboutList);s_aboutList.totalItems=core::release_policy::stagingBuild?7:6;
-      s_aboutList.buildScene(scene,settings_layout::kSettingsSubListAreaX,
-          settings_layout::kSettingsSubListAreaY,settings_layout::kSettingsSubListAreaW,
-          settings_layout::kSettingsSubListAreaH,
-          [](int index,void* data)->ui::ListItem {ui::ListItem item;item.label=static_cast<char(*)[128]>(data)[index];item.fg=kUiFg;item.opensScreen=false;return item;},rows,
-          kUiSelBg,kUiSelFg,kUiBg,kUiPanel,kUiFg);
+      applySettingsSubListLayout(s_aboutList);
+      s_aboutList.totalItems = aboutRowCount();
+      s_aboutList.buildScene(scene,
+                             settings_layout::kSettingsSubListAreaX,
+                             settings_layout::kSettingsSubListAreaY,
+                             settings_layout::kSettingsSubListAreaW,
+                             settings_layout::kSettingsSubListAreaH,
+                             settingsAboutItemFn, nullptr,
+                             kUiSelBg, kUiSelFg, kUiBg, kUiPanel, kUiFg);
       break;
     }
     case SUB_FILE_SYNC: {
@@ -1239,6 +1405,33 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       b.footer("sync.footer", "C: Sync   LB: Back");
       break;
     }
+    case SUB_FAILED_UPLOADS: {
+      const int files = int(services::failed_media::listed());
+      if (!files) {
+        b.statusLine("failed.empty", "No failed uploads.", kUiMuted);
+      } else {
+        applySettingsSubListLayout(s_failedList);
+        s_failedList.totalItems = files + 1;
+        s_failedList.selected = s_failedSel;
+        s_failedList.buildScene(scene,
+                                settings_layout::kSettingsSubListAreaX,
+                                settings_layout::kSettingsSubListAreaY,
+                                settings_layout::kSettingsSubListAreaW,
+                                settings_layout::kSettingsSubListAreaH - settings_layout::kSettingsFailedHintH,
+                                settingsFailedItemFn, nullptr,
+                                kUiSelBg, kUiSelFg, kUiBg, kUiPanel, kUiFg);
+        char reason[64];
+        const char* hint = s_uploadNotice[0] ? s_uploadNotice
+                         : s_failedSel ? failedReason(s_failedItem, reason) : "Your files are still on the card";
+        const int16_t hintY = settings_layout::kSettingsSubListAreaY + settings_layout::kSettingsSubListAreaH -
+                              settings_layout::kSettingsFailedHintH;
+        scene.addLabel("failed.reason",{16,(int16_t)(hintY+4),(int16_t)(width-32),12},hint,kUiFg,kUiBg,1,
+                       ui::scene::TextAlign::TopLeft,2);
+        scene.addLabel("failed.hint",{16,(int16_t)(hintY+20),(int16_t)(width-32),12},
+                       "C: send again   LB: back",kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
+      }
+      break;
+    }
     case SUB_UPLOADS: {
       refreshUploadView();
       const auto& v=s_uploadView;
@@ -1252,7 +1445,8 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       scene.addLabel("uploads.title",{16,38,(int16_t)(width-32),20},title,kUiFg,kUiBg,2,ui::scene::TextAlign::TopLeft,2);
       scene.addRect("uploads.rule",{16,63,(int16_t)(width-32),1},kUiPanel,0,2);
       const int16_t metricX[3]={24,112,200};
-      const int metricCount[3]={counts.pending,counts.active,counts.failed};
+      const int metricCount[3]={counts.pending,counts.active,
+                                counts.failed+int(services::failed_media::total())};
       const char* const metricName[3]={"WAITING","SENDING","FAILED"};
       for(int i=0;i<3;++i) {
         char id[32];
@@ -1265,6 +1459,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       // The upload service has no byte count. Show a truthful activity state
       // instead of a progress bar that would imply measured completion.
       const bool online=hal::wifi::connected();
+      const auto routing=services::uploads::routing();
       const bool configured=core::secrets::backendConfig().apiKey[0];
       if(v.index<0) strlcpy(name,"Nothing to send",sizeof(name));
       else if(strlen(v.item.fileName)>17) snprintf(name,sizeof(name),"%.14s...",v.item.fileName);
@@ -1272,10 +1467,15 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       if(!v.count) strlcpy(state,"Photos and recordings appear here",sizeof(state));
       else if(failed) snprintf(state,sizeof(state),"Stopped: %.32s",v.item.lastError);
       else if(v.item.status==QSTATUS_UPLOADING) strlcpy(state,"Sending to your account",sizeof(state));
+      else if(!strcmp(v.item.type,"video") && routing.videoHold==services::uploads::VideoHold::Wifi)
+        strlcpy(state,"Waits for Wi-Fi",sizeof(state));
+      else if(!strcmp(v.item.type,"video") && routing.videoHold==services::uploads::VideoHold::Charger)
+        strlcpy(state,"Waits for charger",sizeof(state));
+      else if(routing.route==services::uploads::Route::Phone && strcmp(v.item.type,"video"))
+        strlcpy(state,"Sending via phone",sizeof(state));
       else if(!online) strlcpy(state,"Waiting for WiFi",sizeof(state));
       else if(!configured) strlcpy(state,"Pair device in WiFi Setup",sizeof(state));
-      else if(!strcmp(v.item.lastError,"HTTP 401") || !strcmp(v.item.lastError,"HTTP 403"))
-        strlcpy(state,"Account rejected - pair in WiFi Setup",sizeof(state));
+      else if(v.signIn) strlcpy(state,"Sign in again in WiFi Setup",sizeof(state));
       else if(v.paused) strlcpy(state,"Paused while Kami is busy",sizeof(state));
       else if(v.forced) strlcpy(state,"Send requested",sizeof(state));
       else if(v.waitMs) snprintf(state,sizeof(state),"%.28s | Retry %lus",
@@ -1293,7 +1493,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       // 5th action: files captured by another account, including ones this account
       // declined (spec: media-sync-ownership, "Finding declined photos again").
       const char* const actions[]={"Browse files","Send file now","Reset retries","Sync web files",
-                                   "Search for unsynced photos"};
+                                   "Search for unsynced photos","Failed uploads"};
       const char* action=s_uploadEditing?"Turn file  C done":actions[s_uploadField];
       auto* actionCard=scene.addRect("uploads.action",{12,188,(int16_t)(width-24),32},kUiBg,6,1);
       if(actionCard) {actionCard->strokeColor=kUiFg;actionCard->strokeWidth=1;}
@@ -1303,7 +1503,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       scene.addLabel("uploads.action.label",{24,(int16_t)(smallAction?200:192),(int16_t)(width-68),(int16_t)(smallAction?10:25)},
                      action,kUiFg,kUiBg,smallAction?1:2,ui::scene::TextAlign::TopLeft,2);
       if(!s_uploadEditing) {
-        snprintf(position,sizeof(position),"%d/5",s_uploadField+1);
+        snprintf(position,sizeof(position),"%d/%d",s_uploadField+1,kUploadActions);
         scene.addLabel("uploads.action.index",{static_cast<int16_t>(width-45),195,32,17},position,kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
       }
       const bool notice=s_uploadNotice[0] && millis()-s_uploadNoticeMs<3500u;
@@ -1361,35 +1561,49 @@ static void buildSleepTimerScene(ui::scene::Scene& scene, int16_t width, int16_t
   buildSettingsScene(scene, width, height, SUB_SLEEP_TIMER);
 }
 
-static void buildSensorsMenuScene(ui::scene::Scene& scene, int16_t width, int16_t height) {
-  buildSettingsScene(scene, width, height, SUB_SENSORS_MENU);
-}
-
 static void buildAboutScene(ui::scene::Scene& scene, int16_t width, int16_t height) {
   buildSettingsScene(scene, width, height, SUB_ABOUT);
 }
 
-// Only the reviewed menu pages use full-panel chrome. Editors, saved-network
-// details and upload workflows retain their existing presentation.
+// Only the reviewed menu pages use full-panel chrome. Editors and upload
+// workflows retain their existing presentation.
 static ui::ListView* cleanMenuList(){
  switch(s_sub){
  case SUB_MAIN:s_mainList.totalItems=mainRowCount()+(s_updateNotice?1:0);s_mainList.selected=s_sel+(s_updateNotice?1:0);return &s_mainList;
  case SUB_WIFI_MENU:s_wifiMenuList.totalItems=kWifiRows;s_wifiMenuList.selected=s_wifiMenuSel;return &s_wifiMenuList;
  case SUB_SOUND_MENU:s_soundMenuList.totalItems=kSoundRows;s_soundMenuList.selected=s_soundMenuSel;return &s_soundMenuList;
  case SUB_SLEEP_MENU:s_sleepMenuList.totalItems=kSleepRows;s_sleepMenuList.selected=s_sleepMenuSel;return &s_sleepMenuList;
- case SUB_SENSORS_MENU:s_sensorsMenuList.totalItems=kSensorRows;s_sensorsMenuList.selected=s_sensorsMenuSel;return &s_sensorsMenuList;
  case SUB_MUSIC_OUTPUT:s_musicList.totalItems=kMusicOutRows;s_musicList.selected=s_musicOutSel;return &s_musicList;
+ case SUB_WIFI_NETS:{
+  const int n=core::secrets::wifiNetworkCount();
+  if(n<=0)return nullptr;
+  if(s_wifiNetSel>=n)s_wifiNetSel=n-1;
+  if(s_wifiNetSel<0)s_wifiNetSel=0;
+  s_wifiList.totalItems=n;s_wifiList.selected=s_wifiNetSel;
+  return &s_wifiList;
+ }
+ case SUB_ABOUT:s_aboutList.totalItems=aboutRowCount();return &s_aboutList;
  default:return nullptr;
  }
 }
-static bool cleanMenuScreen(){return s_sub==SUB_MAIN||s_sub==SUB_WIFI_MENU||s_sub==SUB_SOUND_MENU||s_sub==SUB_SLEEP_MENU||s_sub==SUB_SENSORS_MENU||s_sub==SUB_MUSIC_OUTPUT;}
-static AppPresentation presentation(){return cleanMenuScreen()||s_sub==SUB_SIGN_OUT?AppPresentation{true,true,AppPresentation::StatusBar::Hidden}:AppPresentation{};}
-static ui::menu_list::State s_cleanViews[6];
-static int cleanMenuIndex(){switch(s_sub){case SUB_WIFI_MENU:return 1;case SUB_SOUND_MENU:return 2;case SUB_SLEEP_MENU:return 3;case SUB_SENSORS_MENU:return 4;case SUB_MUSIC_OUTPUT:return 5;default:return 0;}}
+static bool cleanMenuScreen(){return s_sub==SUB_MAIN||s_sub==SUB_WIFI_MENU||s_sub==SUB_SOUND_MENU||s_sub==SUB_SLEEP_MENU||s_sub==SUB_MUSIC_OUTPUT||s_sub==SUB_WIFI_NETS||s_sub==SUB_ABOUT;}
+static AppPresentation presentation(){return cleanMenuScreen()||s_sub==SUB_SIGN_OUT||s_sub==SUB_WIFI_NET_ACTION?AppPresentation{true,true,AppPresentation::StatusBar::Hidden}:AppPresentation{};}
+static ui::menu_list::State s_cleanViews[7];
+static int cleanMenuIndex(){switch(s_sub){case SUB_WIFI_MENU:return 1;case SUB_SOUND_MENU:return 2;case SUB_SLEEP_MENU:return 3;case SUB_MUSIC_OUTPUT:return 4;case SUB_WIFI_NETS:return 5;case SUB_ABOUT:return 6;default:return 0;}}
 void onDraw(TFT_eSprite& canvas) {
   if(auto* list=cleanMenuList()) {
     if(const auto band=s_cleanViews[cleanMenuIndex()].draw(canvas,*list,[](int i){return selectedIconItem(i);},millis(),s_needRedraw,s_iconDirty))hal::display::markDirtyRect(0,band.y0,280,band.y1-band.y0);
     s_needRedraw=s_iconDirty=false;return;
+  }
+  if (s_sub == SUB_WIFI_NETS) {
+    if (s_needRedraw) { drawWifiEmpty(canvas); hal::display::markAllDirty(); }
+    s_needRedraw = s_iconDirty = false;
+    return;
+  }
+  if (s_sub == SUB_WIFI_NET_ACTION) {
+    if (s_needRedraw) { drawNetworkAction(canvas); hal::display::markAllDirty(); }
+    s_needRedraw = s_iconDirty = false;
+    return;
   }
   if (s_sub == SUB_SIGN_OUT) {
     if (s_needRedraw) { drawSignOut(canvas); hal::display::markAllDirty(); }
@@ -1422,7 +1636,7 @@ void onDraw(TFT_eSprite& canvas) {
 }
 
 bool onChord() {
-  if (s_sub == SUB_FILE_SYNC) { showUploads(); return true; }
+  if (s_sub == SUB_FILE_SYNC || s_sub == SUB_FAILED_UPLOADS) { showUploads(); return true; }
   if(s_sub==SUB_UPLOADS && s_uploadEditing) { s_uploadEditing=false; s_needRedraw=true; return true; }
   if(s_valueEditing) { finishValueEdit(); return true; }
   if (s_sub == SUB_SLEEP_TIMER) {
@@ -1456,6 +1670,7 @@ bool onChord() {
 
 static void enterWifiMenu() {
   s_sub = SUB_WIFI_MENU;
+  if (s_wifiMenuSel < 0 || s_wifiMenuSel >= kWifiRows) s_wifiMenuSel = 0;
   s_needRedraw = true;
   hal::display::markAllDirty();
 }
@@ -1498,6 +1713,7 @@ static void enterBrightness() {
 
 static void enterWifiNetworks() {
   s_sub = SUB_WIFI_NETS;
+  s_cleanViews[6].selected = -1;
   s_needRedraw = true;
   hal::display::markAllDirty();
 }
@@ -1525,14 +1741,14 @@ static void enterSleepTimer() {
   hal::display::markAllDirty();
 }
 
-static void enterSensorsMenu() {
-  s_sub = SUB_SENSORS_MENU;
-  s_needRedraw = true;
-  hal::display::markAllDirty();
-}
-
 static void enterAbout() {
-  s_sub = SUB_ABOUT; s_aboutList.selected=0;s_aboutList.scrollFirst=0;s_aboutList.totalItems=6;
+  s_sub = SUB_ABOUT;
+  refreshAboutStorage();
+  s_aboutList.selected = 0;
+  s_aboutList.scrollFirst = 0;
+  s_aboutList.totalItems = aboutRowCount();
+  s_cleanViews[7].selected = -1;
+  s_aboutRefresh = millis();
   s_needRedraw = true;
   hal::display::markAllDirty();
 }
@@ -1566,6 +1782,23 @@ const ::scene::Screen kScreenSettingsWifiMenu = {
 const ::scene::Screen kScreenSettingsUploads = {
     "Uploads", enterUploads, nullptr, screenTick, onInput, onChord, onDraw,
     "uploads", buildUploadsScene,
+    &screen_chrome_layout::kSettingsUploadsTopBarColor,
+};
+
+static void enterFailedUploads() {
+  s_sub = SUB_FAILED_UPLOADS;
+  s_uploadNotice[0] = 0;
+  s_failedRevision = services::failed_media::revision();
+  selectFailed(0);
+  s_needRedraw = true;
+  hal::display::markAllDirty();
+}
+static void buildFailedUploadsScene(ui::scene::Scene& graph, int16_t width, int16_t height) {
+  buildSettingsScene(graph, width, height, SUB_FAILED_UPLOADS);
+}
+const ::scene::Screen kScreenSettingsFailedUploads = {
+    "Failed uploads", enterFailedUploads, nullptr, screenTick, onInput, onChord, onDraw,
+    "failed-uploads", buildFailedUploadsScene,
     &screen_chrome_layout::kSettingsUploadsTopBarColor,
 };
 
@@ -1627,11 +1860,6 @@ static void showSleepTimer() {
   ::scene::switchTo(&app, &kScreenSettingsSleepTimer);
 }
 
-const ::scene::Screen kScreenSettingsSensorsMenu = {
-    "Sensors", enterSensorsMenu, nullptr, screenTick, onInput, onChord, onDraw,
-    "sensors-menu", buildSensorsMenuScene,
-};
-
 const ::scene::Screen kScreenSettingsAbout = {
       "About", enterAbout, nullptr, screenTick, onInput, onChord, onDraw,
     "about", buildAboutScene,
@@ -1664,7 +1892,7 @@ static void showWifiMenu() {
 }
 
 static void showUploads() {
-  ::scene::switchTo(&app, &kScreenSettingsUploads, s_sub == SUB_FILE_SYNC ? ::scene::ScreenTransition::Back : ::scene::ScreenTransition::Forward);
+  ::scene::switchTo(&app, &kScreenSettingsUploads, s_sub == SUB_FILE_SYNC || s_sub == SUB_FAILED_UPLOADS ? ::scene::ScreenTransition::Back : ::scene::ScreenTransition::Forward);
 }
 
 static void showSoundMenu() {
@@ -1709,10 +1937,6 @@ static void showSleepMenu() {
   ::scene::switchTo(&app, &kScreenSettingsSleepMenu, s_sub == SUB_SLEEP_TIMER ? ::scene::ScreenTransition::Back : ::scene::ScreenTransition::Forward);
 }
 
-static void showSensorsMenu() {
-  ::scene::switchTo(&app, &kScreenSettingsSensorsMenu);
-}
-
 static void showAbout() {
   ::scene::switchTo(&app, &kScreenSettingsAbout);
 }
@@ -1728,16 +1952,20 @@ static const ::scene::Screen* const kScreens[] = {
     &kScreenSettingsNetworkAction,
     &kScreenSettingsSleepMenu,
     &kScreenSettingsSleepTimer,
-    &kScreenSettingsSensorsMenu,
     &kScreenSettingsUploads,
     &kScreenSettingsFileSync,
+    &kScreenSettingsFailedUploads,
     &kScreenSettingsAbout,
     &kScreenSettingsSignOut,
 };
 
-App app = SCENE_APP_CATALOG_LIFECYCLE_HOOKS("Settings", "settings", &kScreenSettingsMain,
-                            prepareWorkflow, prepareWorkflow, exitApp,
-                            "src/apps/settings_menu_app.cpp", kScreens, presentation, nullptr);
+App app = [] {
+  App a = SCENE_APP_CATALOG_LIFECYCLE_HOOKS("Settings", "settings", &kScreenSettingsMain,
+                              prepareWorkflow, prepareWorkflow, exitApp,
+                              "src/apps/settings_menu_app.cpp", kScreens, presentation, nullptr);
+  a.onCover = coverApp;
+  return a;
+}();
 
 }  // namespace settings_menu
 }  // namespace apps

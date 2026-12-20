@@ -89,6 +89,9 @@ public:
     /** Current stack depth (1 = only root, 2 = one app on top of root, …). */
     int   depth() const { return depth_; }
 
+    /** True when the root (Kami Home) app is the only app on the stack. */
+    bool  isAtRoot() const { return depth_ <= 1; }
+
     /** Intersect permissions from every mounted app, including covered apps. */
     core::health::RuntimePolicy runtimePolicy() const;
     // UI task: publish dynamic app constraints immediately after changing them,
@@ -122,6 +125,10 @@ public:
     /** Mark the chrome as needing a full repaint next frame. */
     void  invalidateChrome();
 
+    /** True when the last drawn frame showed the complete status bar. Lets a
+     *  transition tell "keep the bar" from "bring the bar in". UI task. */
+    bool  statusBarVisible() const { return statusBarVisible_; }
+
     /** Block non-chord input until now+delayMs.
      *  Called automatically by init() (400 ms) and push/pop (120 ms) to absorb
      *  the button release that triggered the navigation action. */
@@ -147,6 +154,9 @@ private:
     bool systemInterruptedOptimized_ = false;
 
     ui::SystemStatusBar chrome_;
+    // False once a view has painted over the strip: the bar's cached state no
+    // longer describes those pixels, so the next visible bar repaints fully.
+    bool statusBarVisible_ = false;
 
     // Absolute millis() timestamp before which non-chord events are dropped.
     // Zero means the guard is inactive.

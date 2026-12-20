@@ -27,6 +27,18 @@ void setTestButtons(uint8_t mask) { s_testButtons = mask & 3u; }
 #endif
 static bool s_wakeSuppressed=true;
 static core::power_button::Gesture s_powerGesture;
+static const HardwareButtonSource* s_hwSource = nullptr;
+static uint32_t s_lastHwChordSeq = 0;
+
+void setHardwareButtonSource(const HardwareButtonSource* source) {
+    s_hwSource = source;
+    if (source && source->readSnapshot) {
+        HardwareButtonSample snap{};
+        if (source->readSnapshot(snap)) {
+            s_lastHwChordSeq = snap.chordSeq;
+        }
+    }
+}
 
 static bool takeRotaryScroll(core::rotary::Scroll& out);
 
@@ -51,6 +63,10 @@ bool poll(InputEvent& out) {
     if(out.type==EventType::Scroll)encoderTrace(TraceKind::Poll,out.traceId,out.delta);
     s_ringTail = (uint8_t)((s_ringTail + 1) % kRingSize);
     return true;
+}
+
+bool hasPendingEvents() {
+    return s_ringHead != s_ringTail;
 }
 
 void injectEvent(EventType type, int16_t delta, uint8_t key) {
@@ -95,6 +111,11 @@ bool buttonCDown() { return s_curC; }
 void suppressUntilButtonsReleased() {
     s_wakeSuppressed=true;
     s_powerGesture.suppress();
+    if (s_hwSource && s_hwSource->flushEdges) s_hwSource->flushEdges();
+    if (s_hwSource && s_hwSource->readSnapshot) {
+        HardwareButtonSample snap{};
+        if (s_hwSource->readSnapshot(snap)) s_lastHwChordSeq = snap.chordSeq;
+    }
     encoderTrace(TraceKind::Clear,0,(s_ringHead+kRingSize-s_ringTail)%kRingSize);
     s_ringTail=s_ringHead;
 }
@@ -109,16 +130,12 @@ static void fireChord(uint32_t now) {
     enqueue(EventType::Chord_AB);
 }
 
-void service(uint32_t nowMs) {
-    encoderTraceService();
-    // --- Read physical buttons (MCP23017 via hal::io) ---
-    bool buttonA = false, buttonB = false, buttonC = false;
-    if (!hal::io::readButtonsSnapshot(&buttonA, &buttonB, &buttonC)) {
+static bool processButtonSample(uint32_t nowMs, bool valid,
+                                bool buttonA, bool buttonB, bool buttonC,
+                                bool halSawChord) {
+    if (!valid) {
         s_powerGesture.suppress(); // Unknown input must not complete a power hold.
         // I2C read failed (bus contended or briefly wedged — see the 263 issue).
-        // readButtonsSnapshot reports both buttons UP on failure; using that would
-        // inject a phantom "released" mid-press, dropping a real press or firing a
-        // spurious tap — i.e. buttons feel intermittently dead until I2C recovers.
         // Reuse the last known state so this cycle produces no false edges. Rotary
         // (GPIO, below) is independent of I2C and still services normally.
         buttonA = s_curA;
@@ -140,7 +157,7 @@ void service(uint32_t nowMs) {
             s_wakeSuppressed=false;
             s_powerGesture.update(false,nowMs);
         }
-        return;
+        return true;
     }
     s_curA = buttonA;
     s_curB = buttonB;
@@ -168,12 +185,7 @@ void service(uint32_t nowMs) {
     const bool chordBothEnter = chordBoth && !(s_prevA && s_prevB);
     const bool chordComboIntent = chordEdgeAB || chordBothEnter;
 
-    // rev4: the TCA6424A has no interrupt-capture register, so there is no INTCAP
-    // path — chord/edge detection is poll-only (see hal::io::takeChordAB).
     bool halChordFired = false;
-
-    // HAL chord detector (poll-only, from hal::io)
-    const bool halSawChord = hal::io::takeChordAB();
     if (halSawChord && !s_chordConsumed) {
         fireChord(nowMs);
         halChordFired = true;
@@ -237,6 +249,39 @@ void service(uint32_t nowMs) {
     s_prevA = buttonA;
     s_prevB = buttonB;
     s_prevC = buttonC;
+    return false;
+}
+
+void service(uint32_t nowMs) {
+    encoderTraceService();
+    bool suppressed = false;
+    if (s_hwSource && s_hwSource->readSnapshot) {
+        // O(1) lock-free path fed by sys_hw_task (zero Wire I2C on ui_task).
+        if (s_hwSource->popEdge) {
+            HardwareButtonSample edge{};
+            for (unsigned i = 0; i < 16u && s_hwSource->popEdge(edge); ++i) {
+                const bool sawChord = (edge.chordSeq != s_lastHwChordSeq);
+                s_lastHwChordSeq = edge.chordSeq;
+                suppressed = processButtonSample(edge.timestampMs, edge.valid,
+                                                 edge.buttonA, edge.buttonB, edge.buttonC,
+                                                 sawChord);
+            }
+        }
+        HardwareButtonSample snap{};
+        const bool haveSnap = s_hwSource->readSnapshot(snap);
+        const bool sawChord = haveSnap && (snap.chordSeq != s_lastHwChordSeq);
+        if (haveSnap) s_lastHwChordSeq = snap.chordSeq;
+        suppressed = processButtonSample(nowMs, haveSnap && snap.valid,
+                                         snap.buttonA, snap.buttonB, snap.buttonC,
+                                         sawChord);
+    } else {
+        // Early-boot / host-test fallback before sys_hw_task is started.
+        bool buttonA = false, buttonB = false, buttonC = false;
+        const bool ok = hal::io::readButtonsSnapshot(&buttonA, &buttonB, &buttonC);
+        const bool halSawChord = ok && hal::io::takeChordAB();
+        suppressed = processButtonSample(nowMs, ok, buttonA, buttonB, buttonC, halSawChord);
+    }
+    if (suppressed) return;
 
     // --- Rotary encoder ---
     core::rotary::Scroll step;

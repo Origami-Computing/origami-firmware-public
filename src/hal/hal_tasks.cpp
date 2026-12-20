@@ -1,4 +1,6 @@
 #include "hal/hal_tasks.h"
+#include "hal/task_slot.h"
+#include "kernel/static_tasks.h"
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 #include <esp_freertos_hooks.h>
@@ -15,45 +17,30 @@ static constexpr Spec kSpecs[] = {
     // Sized from on-device minimum-free watermarks on fully assembled N16R8.
     // Task stacks consume scarce internal DRAM (not the 8 MB PSRAM), so large
     // speculative margins here directly starve camera/I2S/TLS DMA allocations.
-    { "ui",           CORE_UI,    PRIO_REALTIME,    12288 },  // measured minFree 4204B at 14336
+    { "ui_task",      CORE_UI,    PRIO_REALTIME,    12288 },  // Static .bss actor (kernel::tasks::ActorId::Ui): pure 53 Hz display pipeline
+    { "sys_hw_task",  CORE_UI,    PRIO_HARDWARE,     4096 },  // Static .bss actor (kernel::tasks::ActorId::SysHw): I2C polling + 1 ms haptics
+    { "storage_task", CORE_SVC,   PRIO_SERVICE,      6144 },  // Static .bss actor (kernel::tasks::ActorId::Storage): sole NVS writer, /kami/outbox.log, serialized SD writes
+    { "net_task",     CORE_SVC,   PRIO_NETWORK,     14336 },  // Static .bss actor (kernel::tasks::ActorId::Net): Agent WS, net_poll, UploadQueue/outbox, widgets::sync, ota_notice
     { "wifi_mgr",     CORE_SVC,   PRIO_SERVICE,      4096 },  // Id::WifiMgr
-    { "svc",          CORE_SVC,   PRIO_SERVICE,      6144 },  // quote persistence needs SD/JSON call depth; replaces 16KB quote worker
-    // Live video receipt/TLS handling left only 92 B at 10 KiB. Use the
-    // existing 12 KiB shared network slot; this adds headroom without another
-    // internal-RAM allocation or increasing the reserved stack pool.
-    { "uploadq",      CORE_SVC,   PRIO_BACKGROUND,  12288 },  // Id::UploadQ
-    { "kami_ws",      CORE_SVC,   PRIO_NETWORK,      7168 },  // measured minFree 3668B at 8192
-    { "qr_scan",      CORE_SVC,   PRIO_SERVICE,      8192 },  // Id::QrScan: 22KB decode scratch moved to PSRAM
-    // Decoder input/PCM buffers live in PSRAM/static storage. 3584 B leaves
-    // measured runtime margin while remaining spawnable after TLS/I2S heap
-    // fragmentation during Music app re-entry.
-    { "mp3_play",     CORE_SVC,   PRIO_REALTIME,     3584 },  // Id::Mp3Play
-    { "wav_play",     CORE_SVC,   PRIO_REALTIME,     3584 },  // Id::WavPlay
-    // Fleet recovery: the telemetry snapshot now lives in PSRAM instead of
-    // consuming ~3 KB inside the TLS call chain. The former 16 KB worker had
-    // 7272 B free at its TLS low-water mark, but could not restart when the
-    // largest internal block was 12276 B. 10 KB retains the measured headroom
-    // after moving the batch and fits alongside the audio/WebSocket workers.
-    // The verified-certificate failure path in this architecture overflowed
-    // staging's 7424 B stack on N16R8. Keep the TLS-tested 10 KB allocation;
-    // low-memory restart must defer rather than run with insufficient stack.
-    { "net_poll",     CORE_SVC,   PRIO_BACKGROUND,  10240 },
-    // Widget downloads are background work. Share CPU with net_poll so repeated
-    // TLS parsing cannot indefinitely preempt its progress/watchdog checks.
-    { "widget_poll",  CORE_SVC,   PRIO_BACKGROUND,  10240 },  // 7680B overflowed during bulk-sync TLS certificate verification
-    // Preserve certificate-verification headroom in both OTA TLS consumers.
-    { "ota_download", CORE_SVC,   PRIO_BACKGROUND,  12288 },
-    { "ota_notice",   CORE_SVC,   PRIO_BACKGROUND,  10240 },
-    { "haptic",       CORE_SVC,   PRIO_REALTIME,     3072 },
+    { "qr_scan",      CORE_SVC,   PRIO_SERVICE,      8192 },  // Id::QrScan (static transient_heavy slot; 22KB decode scratch moved to PSRAM)
+    // Exclusive realtime audio workers share the frozen 6 KiB static .bss
+    // audio_rt slot (kernel::tasks::kAudioRtTaskStackBytes), eliminating dynamic
+    // stack allocation and giving MP3/WAV/mic capture full 6,144 B headroom.
+    { "mp3_play",     CORE_SVC,   PRIO_REALTIME,     6144 },  // Id::Mp3Play (static audio_rt slot)
+    { "wav_play",     CORE_SVC,   PRIO_REALTIME,     6144 },  // Id::WavPlay (static audio_rt slot)
+    // Preserve certificate-verification headroom for OTA firmware downloads
+    // in the mutually-exclusive 12 KiB static .bss transient_heavy slot.
+    { "ota_download", CORE_SVC,   PRIO_BACKGROUND,  12288 },  // Id::OtaDownload (static transient_heavy slot)
     // Move 4096 B PCM scratch to PSRAM, preserving the measured 2820 B margin
-    // while fitting Camera-fragmented internal heaps (largest block 7668 B).
-    { "ggwave_rx",    CORE_SVC,   PRIO_SERVICE,      4096 },
+    // while sharing the 12 KiB static .bss transient_heavy slot across
+    // Camera-fragmented internal heaps.
+    { "ggwave_rx",    CORE_SVC,   PRIO_SERVICE,      4096 },  // Id::GgWave (static transient_heavy slot)
     { "video_write",  CORE_SVC,   PRIO_BACKGROUND,   4096 },
     { "video_read",   CORE_SVC,   PRIO_BACKGROUND,   4096 },
-    // Probe WAV finalization left only 336 B free at 4096 on rev4; retain
-    // additional headroom for SD and logging error paths.
-    { "camera_audio", CORE_SVC,   PRIO_REALTIME,     6144 },
-    { "video_capture",CORE_SVC,   PRIO_SERVICE,      4096 },
+    // Probe WAV finalization left only 336 B free at 4096 on rev4; retains
+    // full 6,144 B in the shared static audio_rt slot.
+    { "camera_audio", CORE_SVC,   PRIO_REALTIME,     6144 },  // Id::VideoMic (static audio_rt slot)
+    { "video_capture",CORE_SVC,   PRIO_SERVICE,      4096 },  // Id::VideoCapture (static cam_cap slot)
     { "video_preview",CORE_SVC,   PRIO_BACKGROUND,   6144 },
 };
 
@@ -65,81 +52,101 @@ struct Observation {
     std::atomic<uint32_t> completedMinimumPlusOne{0};
 };
 static Observation s_observations[(size_t)Id::_Count];
-// These workers alternate under background_network admission; OTA holds a
-// firmware_update network reservation while downloading. GGWave holds a
-// PeripheralReservation that stops the network workers for its whole lifetime.
-// Camera acquisition holds a peripheral reservation excluding UploadQ/NetPoll
-// and borrows this storage without another permanent stack or a fragmented
-// 4 KiB allocation. The HAL slot also excludes concurrent OTA stack use;
-// ordinary feature admission still applies.
-// QR scanning holds the same camera/peripheral reservation and borrows this
-// slot after network workers stop, avoiding a fragmented 8 KiB allocation.
-// Reserve their one internal stack so TLS/SD heap fragmentation cannot prevent
-// either from restarting. Do not reduce TLS stack headroom or use PSRAM stacks.
-static constexpr size_t kNetworkStackBytes = 12288;
-alignas(16) static StackType_t s_networkStack[kNetworkStackBytes / sizeof(StackType_t)];
-static constexpr size_t kPlaybackStackBytes = 3584;
-alignas(16) static StackType_t s_playbackStack[kPlaybackStackBytes / sizeof(StackType_t)];
-enum class StackSlot { Free, Active, Retiring, Quarantined };
-struct RetainedStack {
-    explicit RetainedStack(StackType_t* storage) : stack(storage) {}
-    StackType_t* stack;
-    StaticTask_t tcb;
-    std::atomic<StackSlot> state{StackSlot::Free};
-    bool hookRegistered = false; // Accessed only by this slot's claimant.
+// Frozen 6-actor static .bss stack alignment (46 KiB = 47,104 B actor budget):
+//   ui_task (12 KiB in main_menu.cpp) + net_task (14 KiB in net_actor.cpp) +
+//   storage_task (6 KiB in storage_actor.cpp) + sys_hw_task (4 KiB in sys_hw.cpp) +
+//   shared Core 0 worker pool (12 KiB total here = +2 KiB over audio_rt 6 KiB + cam_cap 4 KiB).
+//
+// In split mode, audio_rt (6 KiB) and cam_cap (4 KiB) execute concurrently
+// (e.g., Video recording: camera_audio + video_capture).
+// In mutually-exclusive heavy mode, ota_download (12 KiB), qr_scan (8 KiB), or
+// ggwave_rx (4 KiB) claims the full 12 KiB static .bss union with 0 B heap stack
+// allocation while preserving internal DRAM headroom for BLE light-sleep restore
+// and Section 5A DRAM/DMA floors.
+static constexpr size_t kAudioRtStackBytes        = kernel::tasks::kAudioRtTaskStackBytes;
+static constexpr size_t kCamCapStackBytes         = kernel::tasks::kCamCapTaskStackBytes;
+static constexpr size_t kTransientHeavyStackBytes = 12288u;
+union SharedCore0WorkerPool {
+    struct {
+        alignas(16) StackType_t audioRt[kAudioRtStackBytes / sizeof(StackType_t)];
+        alignas(16) StackType_t camCap[kCamCapStackBytes / sizeof(StackType_t)];
+    } split;
+    alignas(16) StackType_t transientHeavy[kTransientHeavyStackBytes / sizeof(StackType_t)];
 };
-static RetainedStack s_networkSlot(s_networkStack), s_playbackSlot(s_playbackStack);
-static_assert(kSpecs[(size_t)Id::UploadQ].stackBytes <= kNetworkStackBytes &&
-              kSpecs[(size_t)Id::NetPoll].stackBytes <= kNetworkStackBytes &&
-              kSpecs[(size_t)Id::UploadQ].core == CORE_SVC &&
-              kSpecs[(size_t)Id::NetPoll].core == CORE_SVC &&
-              kSpecs[(size_t)Id::OtaDownload].stackBytes == kNetworkStackBytes &&
-              kSpecs[(size_t)Id::OtaDownload].core == CORE_SVC &&
-              kSpecs[(size_t)Id::GgWave].stackBytes <= kNetworkStackBytes &&
-              kSpecs[(size_t)Id::GgWave].core == CORE_SVC &&
-              kSpecs[(size_t)Id::VideoCapture].stackBytes <= kNetworkStackBytes &&
-              kSpecs[(size_t)Id::VideoCapture].core == CORE_SVC,
-              "Shared network stack must fit all registered workers");
-static_assert(kSpecs[(size_t)Id::QrScan].stackBytes <= kNetworkStackBytes &&
-              kSpecs[(size_t)Id::QrScan].core == CORE_SVC,
-              "QR scanner must fit the shared internal network stack");
-static bool usesNetworkStack(Id id) { return id == Id::UploadQ || id == Id::NetPoll || id == Id::OtaDownload || id == Id::GgWave || id == Id::VideoCapture || id == Id::QrScan; }
-static_assert(kSpecs[(size_t)Id::Mp3Play].stackBytes == kPlaybackStackBytes &&
-              kSpecs[(size_t)Id::WavPlay].stackBytes == kPlaybackStackBytes &&
-              kSpecs[(size_t)Id::Mp3Play].core == CORE_SVC &&
-              kSpecs[(size_t)Id::WavPlay].core == CORE_SVC,
-              "Playback workers must fit the shared internal stack");
-static_assert(kSpecs[(size_t)Id::WidgetPoll].stackBytes <= kNetworkStackBytes &&
-              kSpecs[(size_t)Id::WidgetPoll].core == CORE_SVC,
-              "widget_poll may borrow the shared internal network stack");
-// widget_poll normally owns a heap stack. During phone setup BLE and Wi-Fi leave
-// no internal block that large; the phone-link owner then quiesces net_poll and
-// widget_poll borrows the network slot for one install (see spawn()).
-static std::atomic<bool> s_widgetOnNetworkSlot{false};
-static std::atomic<bool> s_widgetMayBorrow{false};
-void allowWidgetPollOnNetworkStack(bool allow) { s_widgetMayBorrow.store(allow); }
-static RetainedStack* retainedStack(Id id) {
-    if (usesNetworkStack(id)) return &s_networkSlot;
-    if (id == Id::WidgetPoll && s_widgetOnNetworkSlot.load()) return &s_networkSlot;
-    if (id == Id::Mp3Play || id == Id::WavPlay) return &s_playbackSlot;
-    return nullptr;
+static_assert(sizeof(SharedCore0WorkerPool) == kTransientHeavyStackBytes,
+              "Shared Core 0 worker pool must occupy exact 12 KiB static .bss");
+static_assert(kAudioRtStackBytes + kCamCapStackBytes <= kTransientHeavyStackBytes,
+              "Split audio_rt + cam_cap must fit disjointly within 12 KiB shared worker pool");
+alignas(16) static SharedCore0WorkerPool s_sharedWorkerPool;
+static StaticTask_t s_audioRtOrHeavyTcb;
+static StaticTask_t s_camCapTcb;
+static SharedWorkerPoolState s_sharedPoolState(
+    kAudioRtStackBytes, kCamCapStackBytes, kTransientHeavyStackBytes);
+static std::atomic<bool> s_core0ReclaimHookRegistered{false};
+
+static constexpr bool matchesActorSpec(const Spec& s, const kernel::tasks::ActorSpec& a) {
+    return s.core == a.core && s.priority == a.priority && s.stackBytes == a.stackBytes;
 }
-static bool reclaimStack(RetainedStack& slot) {
-    // IDF 4.4's same-core idle task cleans deleted TCBs before idle hooks.
+static_assert(matchesActorSpec(kSpecs[(size_t)Id::Ui], kernel::tasks::actorSpec(kernel::tasks::ActorId::Ui)) &&
+              matchesActorSpec(kSpecs[(size_t)Id::Net], kernel::tasks::actorSpec(kernel::tasks::ActorId::Net)) &&
+              matchesActorSpec(kSpecs[(size_t)Id::Storage], kernel::tasks::actorSpec(kernel::tasks::ActorId::Storage)) &&
+              matchesActorSpec(kSpecs[(size_t)Id::SysHw], kernel::tasks::actorSpec(kernel::tasks::ActorId::SysHw)),
+              "Boot static actor specs (core, priority, stackBytes) must match kernel/static_tasks.h");
+static_assert(matchesActorSpec(kSpecs[(size_t)Id::Mp3Play], kernel::tasks::actorSpec(kernel::tasks::ActorId::AudioRt)) &&
+              matchesActorSpec(kSpecs[(size_t)Id::WavPlay], kernel::tasks::actorSpec(kernel::tasks::ActorId::AudioRt)) &&
+              matchesActorSpec(kSpecs[(size_t)Id::VideoMic], kernel::tasks::actorSpec(kernel::tasks::ActorId::AudioRt)) &&
+              kSpecs[(size_t)Id::Mp3Play].core == CORE_SVC,
+              "Exclusive audio_rt workers must match ActorId::AudioRt on CORE_SVC");
+static_assert(matchesActorSpec(kSpecs[(size_t)Id::VideoCapture], kernel::tasks::actorSpec(kernel::tasks::ActorId::CamCap)) &&
+              kSpecs[(size_t)Id::VideoCapture].core == CORE_SVC,
+              "video_capture must match ActorId::CamCap (4 KiB static cam_cap stack on CORE_SVC)");
+static_assert(kTransientHeavyStackBytes == 12288u &&
+              (kTransientHeavyStackBytes % 16u) == 0u,
+              "Transient heavy static stack slot must be 12 KiB (16-byte aligned)");
+static_assert(kSpecs[(size_t)Id::OtaDownload].stackBytes == kTransientHeavyStackBytes &&
+              kSpecs[(size_t)Id::QrScan].stackBytes <= kTransientHeavyStackBytes &&
+              kSpecs[(size_t)Id::GgWave].stackBytes <= kTransientHeavyStackBytes &&
+              kSpecs[(size_t)Id::OtaDownload].core == CORE_SVC &&
+              kSpecs[(size_t)Id::QrScan].core == CORE_SVC &&
+              kSpecs[(size_t)Id::GgWave].core == CORE_SVC,
+              "Transient heavy workers (ota_download, qr_scan, ggwave_rx) must fit the 12 KiB static slot on CORE_SVC");
+static_assert(kernel::tasks::kUiTaskStackBytes + kernel::tasks::kNetTaskStackBytes +
+              kernel::tasks::kStorageTaskStackBytes + kAudioRtStackBytes +
+              kernel::tasks::kSysHwTaskStackBytes + kCamCapStackBytes ==
+              kernel::tasks::kTotalActorStackBytes,
+              "Total 6-actor static .bss stacks must equal exact 46 KiB");
+
+struct PoolBinding {
+    PoolLane lane;
+    StackType_t* stack;
+    StaticTask_t* tcb;
+};
+
+static bool retainedPoolBinding(Id id, PoolBinding& out) {
+    if (id == Id::Mp3Play || id == Id::WavPlay || id == Id::VideoMic) {
+        out = { PoolLane::AudioRt, s_sharedWorkerPool.split.audioRt, &s_audioRtOrHeavyTcb };
+        return true;
+    }
+    if (id == Id::VideoCapture) {
+        out = { PoolLane::CamCap, s_sharedWorkerPool.split.camCap, &s_camCapTcb };
+        return true;
+    }
+    if (id == Id::OtaDownload || id == Id::QrScan || id == Id::GgWave) {
+        out = { PoolLane::TransientHeavy, s_sharedWorkerPool.transientHeavy, &s_audioRtOrHeavyTcb };
+        return true;
+    }
+    return false;
+}
+static bool reclaimRetainedStacksCore0() {
+    // IDF's same-core idle task cleans deleted TCBs before idle hooks.
     // Use TWO observations: retirement can preempt an idle iteration after its
     // cleanup but before this hook. The next iteration necessarily cleans it.
-    auto state = slot.state.load();
-    if (state == StackSlot::Retiring)
-        slot.state.compare_exchange_strong(state, StackSlot::Quarantined);
-    else if (state == StackSlot::Quarantined)
-        slot.state.compare_exchange_strong(state, StackSlot::Free);
+    s_sharedPoolState.reclaimIdlePass();
     return true;
 }
-static bool reclaimNetworkStack() { return reclaimStack(s_networkSlot); }
-static bool reclaimPlaybackStack() { return reclaimStack(s_playbackSlot); }
 static bool bootLifetime(Id id) {
-    return id == Id::Ui || id == Id::WifiMgr || id == Id::Services ||
-           id == Id::KamiSend || id == Id::WidgetPoll || id == Id::Haptic;
+    return id == Id::Ui || id == Id::SysHw || id == Id::Storage || id == Id::Net ||
+           id == Id::WifiMgr;
 }
 
 const Spec& spec(Id id) {
@@ -153,42 +160,24 @@ TaskHandle_t spawn(Id id, TaskFunction_t fn, void* arg) {
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     TaskHandle_t handle = nullptr;
     BaseType_t ok = pdFAIL;
-    if (auto* slot = retainedStack(id)) {
-        auto available = StackSlot::Free;
-        if (!slot->state.compare_exchange_strong(available, StackSlot::Active)) return nullptr;
-        if (!slot->hookRegistered) {
-            slot->hookRegistered = esp_register_freertos_idle_hook_for_cpu(
-                usesNetworkStack(id) ? reclaimNetworkStack : reclaimPlaybackStack, CORE_SVC) == ESP_OK;
+    PoolBinding binding{};
+    if (retainedPoolBinding(id, binding)) {
+        if (!s_sharedPoolState.tryAcquire(binding.lane, s.stackBytes)) return nullptr;
+        bool hookOk = s_core0ReclaimHookRegistered.load(std::memory_order_acquire);
+        if (!hookOk) {
+            hookOk = esp_register_freertos_idle_hook_for_cpu(
+                reclaimRetainedStacksCore0, CORE_SVC) == ESP_OK;
+            if (hookOk) s_core0ReclaimHookRegistered.store(true, std::memory_order_release);
         }
-        if (slot->hookRegistered) {
-            handle = xTaskCreateStaticPinnedToCore(fn, s.name, s.stackBytes, arg,
-                         s.priority, slot->stack, &slot->tcb, s.core);
+        if (hookOk) {
+            handle = xTaskCreateStaticPinnedToCore(
+                fn, s.name, static_cast<uint32_t>(s.stackBytes / sizeof(StackType_t)),
+                arg, s.priority, binding.stack, binding.tcb, s.core);
         }
         if (handle) ok = pdPASS;
-        else slot->state.store(StackSlot::Free);
+        else s_sharedPoolState.rollbackAcquire(binding.lane);
     } else {
         ok = xTaskCreatePinnedToCore(fn, s.name, s.stackBytes, arg, s.priority, &handle, s.core);
-        // No heap block for widget_poll: borrow the network slot if its owners
-        // have released it. Retirement returns it through deleteCurrent().
-        auto available = StackSlot::Free;
-        if (ok != pdPASS && id == Id::WidgetPoll && s_widgetMayBorrow.load() &&
-            s_networkSlot.state.compare_exchange_strong(available, StackSlot::Active)) {
-            if (!s_networkSlot.hookRegistered)
-                s_networkSlot.hookRegistered =
-                    esp_register_freertos_idle_hook_for_cpu(reclaimNetworkStack, CORE_SVC) == ESP_OK;
-            if (s_networkSlot.hookRegistered) {
-                s_widgetOnNetworkSlot.store(true);
-                handle = xTaskCreateStaticPinnedToCore(fn, s.name, s.stackBytes, arg, s.priority,
-                                                       s_networkSlot.stack, &s_networkSlot.tcb, s.core);
-            }
-            if (handle) {
-                ok = pdPASS;
-                Serial.printf("[tasks] '%s' borrowed the network stack\n", s.name);
-            } else {
-                s_widgetOnNetworkSlot.store(false);
-                s_networkSlot.state.store(StackSlot::Free);
-            }
-        }
     }
     if (ok != pdPASS) {
         Serial.printf("[tasks] FAILED to spawn '%s' (core=%d prio=%u stack=%u) "
@@ -209,10 +198,18 @@ TaskHandle_t spawn(Id id, TaskFunction_t fn, void* arg) {
     return handle;
 }
 
+void registerBootHandle(Id id, TaskHandle_t handle) {
+    if ((size_t)id >= (size_t)Id::_Count || !handle) return;
+    const Spec& s = spec(id);
+    if (bootLifetime(id)) s_observations[(size_t)id].handle.store(handle);
+    Serial.printf("[tasks] registered static '%s' core=%d prio=%u stack=%uB\n",
+                  s.name, (int)s.core, (unsigned)s.priority, (unsigned)s.stackBytes);
+}
+
 void deleteCurrent(Id id) {
-    if (auto* slot = retainedStack(id)) {
-        slot->state.store(StackSlot::Retiring);
-        if (id == Id::WidgetPoll) s_widgetOnNetworkSlot.store(false);
+    PoolBinding binding{};
+    if (retainedPoolBinding(id, binding)) {
+        s_sharedPoolState.retire(binding.lane);
     }
     s_observations[(size_t)id].handle.store(nullptr);
     // No blocking operation between publication and deletion: all shared-slot workers are
@@ -246,6 +243,68 @@ void dumpStackWatermarks() {
                       s.name, (unsigned)s.stackBytes,
                       (unsigned)uxTaskGetStackHighWaterMark(h));
     }
+}
+
+namespace {
+constexpr uint32_t kUiFrameBudgetUs = 19000u;  // ~53 Hz target frame budget (18.87 ms)
+std::atomic<uint32_t> s_uiHz{0u};
+std::atomic<uint32_t> s_uiLastUs{0u};
+std::atomic<uint32_t> s_uiAvgUs{0u};
+std::atomic<uint32_t> s_uiWindowMaxUs{0u};
+std::atomic<uint32_t> s_uiPeakUs{0u};
+std::atomic<uint32_t> s_uiOverBudget{0u};
+std::atomic<uint32_t> s_uiIterations{0u};
+// UI-task-only window accumulators.
+uint32_t s_uiWinStartMs = 0u;
+uint32_t s_uiWinIters   = 0u;
+uint64_t s_uiWinSumUs   = 0u;
+uint32_t s_uiWinMaxUs   = 0u;
+}  // namespace
+
+void recordUiLoopUs(uint32_t loopUs, uint32_t nowMs) {
+    s_uiLastUs.store(loopUs, std::memory_order_relaxed);
+    s_uiIterations.fetch_add(1u, std::memory_order_relaxed);
+    if (loopUs > kUiFrameBudgetUs) {
+        s_uiOverBudget.fetch_add(1u, std::memory_order_relaxed);
+    }
+    uint32_t prevPeak = s_uiPeakUs.load(std::memory_order_relaxed);
+    while (loopUs > prevPeak &&
+           !s_uiPeakUs.compare_exchange_weak(prevPeak, loopUs, std::memory_order_relaxed)) {}
+
+    if (s_uiWinStartMs == 0u) s_uiWinStartMs = nowMs ? nowMs : 1u;
+    ++s_uiWinIters;
+    s_uiWinSumUs += loopUs;
+    if (loopUs > s_uiWinMaxUs) s_uiWinMaxUs = loopUs;
+
+    const uint32_t elapsedMs = (uint32_t)(nowMs - s_uiWinStartMs);
+    if (elapsedMs >= 1000u && s_uiWinIters > 0u) {
+        const uint32_t hz = (uint32_t)(((uint64_t)s_uiWinIters * 1000ull) / elapsedMs);
+        const uint32_t avg = (uint32_t)(s_uiWinSumUs / s_uiWinIters);
+        s_uiHz.store(hz, std::memory_order_relaxed);
+        s_uiAvgUs.store(avg, std::memory_order_relaxed);
+        s_uiWindowMaxUs.store(s_uiWinMaxUs, std::memory_order_relaxed);
+        s_uiWinStartMs = nowMs ? nowMs : 1u;
+        s_uiWinIters   = 0u;
+        s_uiWinSumUs   = 0u;
+        s_uiWinMaxUs   = 0u;
+    }
+}
+
+UiLoopStats uiLoopStats() {
+    UiLoopStats out{};
+    out.hz              = s_uiHz.load(std::memory_order_relaxed);
+    out.lastUs          = s_uiLastUs.load(std::memory_order_relaxed);
+    out.avgUs           = s_uiAvgUs.load(std::memory_order_relaxed);
+    out.windowMaxUs     = s_uiWindowMaxUs.load(std::memory_order_relaxed);
+    out.peakUs          = s_uiPeakUs.load(std::memory_order_relaxed);
+    out.overBudgetCount = s_uiOverBudget.load(std::memory_order_relaxed);
+    out.iterations      = s_uiIterations.load(std::memory_order_relaxed);
+    return out;
+}
+
+void resetUiLoopPeak() {
+    s_uiPeakUs.store(0u, std::memory_order_relaxed);
+    s_uiOverBudget.store(0u, std::memory_order_relaxed);
 }
 
 }  // namespace tasks

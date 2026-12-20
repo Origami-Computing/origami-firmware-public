@@ -19,7 +19,7 @@ struct TFT_eSprite{bool clipped=false;int width(){return 280;}int height(){retur
   write('hal/hal_input.h','''#pragma once
 namespace hal{namespace input{enum class EventType{PowerSleep,Chord_AB,Scroll,ButtonC_Tap,ButtonA_Tap,ButtonA_Press,ButtonB_Tap};struct InputEvent{EventType type;int delta;unsigned traceId;unsigned rotaryGesture;bool rotaryUndo;};inline void resetRotaryEncoderPins(){}inline void beginRotaryInterrupts(){}inline void resyncRotaryQuadrature(){}}}
 ''')
-  write('hal/hal_io.h','#pragma once\nnamespace hal{namespace io{inline void setVibration(bool){}}}\n')
+  write('hal/hal_io.h','#pragma once\nnamespace hal{namespace io{inline void setVibration(bool){}inline bool writeVibration(bool){return true;}}}\n')
   write('services/haptic_playback.h',r'''#pragma once
 #include "core/haptic_effect.h"
 namespace services{namespace haptic_playback{
@@ -36,8 +36,11 @@ inline Status status(){return state;}
   write('ui/system_status_bar.h','''#pragma once
 #include <stdint.h>
 #include <TB_TFT_eSPI.h>
-extern int bars,directBars,glyphBars;
-namespace ui{struct SystemStatusBar{void invalidate(){}void service(uint32_t){}void setBackgroundColor(uint16_t){}void paint(TFT_eSPI&t){t.direct?++directBars:++bars;}void paintDirect(){++directBars;}void paintGlyphOverlay(TFT_eSPI&,uint16_t){++glyphBars;}};}
+extern int bars,directBars,glyphBars,fullBars,fadedBars,lastOpacity;
+// Like production, an unforced paint keeps whatever pixels are already there.
+namespace ui{struct SystemStatusBar{bool forced=true;void drawn(){if(forced)++fullBars;forced=false;}
+void invalidate(){forced=true;}void service(uint32_t){}void setBackgroundColor(uint16_t){}void paint(TFT_eSPI&t){t.direct?++directBars:++bars;drawn();}void paintDirect(){++directBars;drawn();}void paintGlyphOverlay(TFT_eSPI&,uint16_t){++glyphBars;}
+void paintFaded(TFT_eSPI&,uint8_t opacity){++fadedBars;lastOpacity=opacity;}};}
 ''')
   write('hal/hal_display.h','''#pragma once
 #include <TB_TFT_eSPI.h>
@@ -60,7 +63,7 @@ namespace hal{namespace display{extern bool optimized;extern TFT_eSPI panel,dire
 #include <vector>
 SerialStub Serial;uint32_t clockMs=1000;
 int powerSleeps=0;bool alertCapture=false;int consumedHolds=0;bool holdConsumed=true;bool consumeHold(){++consumedHolds;return holdConsumed;}
-int bars=0,directBars=0,glyphBars=0,hints=0,draws=0;bool clipped=false;
+int bars=0,directBars=0,glyphBars=0,fullBars=0,fadedBars=0,lastOpacity=-1,hints=0,draws=0;bool clipped=false;
 namespace hal{namespace display{bool optimized=false;TFT_eSPI panel,direct;}}
 void beginScreenChrome(const void*){}bool takeScreenChromeRepaint(){return false;}
 uint16_t screenChromeColor(const scene::Screen*){return 0;}
@@ -102,7 +105,7 @@ void childPreTick(uint32_t now){assert(now==777);ticks.push_back(2);}
 void rootTick(uint32_t){ticks.push_back(3);}
 void childTick(uint32_t){ticks.push_back(4);}
 void overlayTick(uint32_t){ticks.push_back(5);}
-void clear(){bars=directBars=glyphBars=hints=draws=0;clipped=false;}
+void clear(){bars=directBars=glyphBars=fullBars=fadedBars=hints=draws=0;lastOpacity=-1;clipped=false;}
 int main(){
  hal::display::direct.direct=true;
  const scene::Screen screen={"view",nullptr,nullptr,nullptr,nullptr,nullptr,draw,"view",nullptr};
@@ -132,6 +135,27 @@ int main(){
  clear();nav.draw(canvas);assert(draws==0&&directBars==0&&bars==0);
  hal::display::optimized=false;
  clear();nav.draw(canvas);assert(draws==1&&bars==1);
+ // A full-panel view overwrites the bar's pixels. Every return to a visible bar
+ // must repaint all of it in that same frame, on repeat visits too.
+ for(int visit=0;visit<3;++visit){
+  selected={true,true,AppPresentation::StatusBar::Hidden};clear();nav.draw(canvas);
+  assert(draws==1&&bars==0&&!nav.statusBarVisible());
+  selected={};clear();nav.draw(canvas);
+  assert(draws==1&&bars==1&&fullBars==1&&nav.statusBarVisible());
+  clear();nav.draw(canvas);assert(bars==1&&fullBars==0); // Idle frames stay cheap.
+  selected={true,true,AppPresentation::StatusBar::Hidden};clear();nav.draw(canvas);
+  hal::display::optimized=true;selected={false,false,AppPresentation::StatusBar::DirectWhenOptimized};
+  clear();nav.draw(canvas);assert(directBars==1&&fullBars==1);
+  clear();nav.draw(canvas);assert(directBars==1&&fullBars==0);
+  hal::display::optimized=false;selected={};nav.draw(canvas);
+ }
+ // A view can bring the bar in with its own content: nothing at zero, blended
+ // while partial, and one complete ordinary paint when it arrives.
+ selected={true,true,AppPresentation::StatusBar::Hidden};nav.draw(canvas);
+ selected={};selected.statusBarOpacity=0;clear();nav.draw(canvas);
+ assert(draws==1&&bars==0&&fadedBars==0&&!nav.statusBarVisible());
+ selected.statusBarOpacity=90;clear();nav.draw(canvas);assert(fadedBars==1&&lastOpacity==90&&bars==0&&!nav.statusBarVisible());
+ selected.statusBarOpacity=255;clear();nav.draw(canvas);assert(fadedBars==0&&bars==1&&fullBars==1);
  // Overlay providers are ordinary descriptors, retained while covered.
  App overlayChild=SCENE_APP("overlay child",&screen,nullptr);
  selected={false,false,AppPresentation::StatusBar::Default,hint};
@@ -175,10 +199,16 @@ int main(){
  alertCapture=true;nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==2);
  alertCapture=false;nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==3);
  // App-specific holds consume standby only on the visible app, never alerts.
+ // Manual C-hold sleep is scoped to the Home screen (root app) only; non-root
+ // apps never trigger doBatterySleep(), though visible->onPowerHold() still runs.
  app.onPowerHold=consumeHold;nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==3&&consumedHolds==1);
  alertCapture=true;nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==3&&consumedHolds==1);alertCapture=false;
- nav.push(&covered);nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==4&&consumedHolds==1);nav.pop();
- holdConsumed=false;nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==5&&consumedHolds==2);app.onPowerHold=nullptr;
+ nav.push(&covered);assert(!nav.isAtRoot());
+ nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==3&&consumedHolds==1);
+ covered.onPowerHold=consumeHold;
+ nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==3&&consumedHolds==2);
+ covered.onPowerHold=nullptr;nav.pop();assert(nav.isAtRoot());
+ holdConsumed=false;nav.dispatch({hal::input::EventType::PowerSleep});assert(powerSleeps==4&&consumedHolds==3);app.onPowerHold=nullptr;
  // A covered root's background constraints survive until explicit change.
  selectedRuntime.allowBackgroundUploads=false;selectedRuntime.allowAutomaticUpdate=false;
  nav.runtimePolicyChanged();

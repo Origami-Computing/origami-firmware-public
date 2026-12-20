@@ -7,6 +7,18 @@ hardware testing. [Release downloads](https://github.com/Origami-Computing/origa
 The published history starts at v1.0.1. Versions v1.0.6 and v1.0.7 were qualification
 builds, not published updates; their changes are included under v1.0.8.
 
+## v1.1.0
+
+Unreleased.
+
+Changes since v1.0.18.
+
+- Upgrade the firmware runtime to Hybrid ESP-IDF 5.4.2 and Arduino 3.2.1 with a six-actor static kernel for higher free internal DRAM and stability.
+- Add the Stopwatch app with a Home timekeeping readout, emoji reactions during agent turns, consistent 4-row menus, and updated Agent UI styling.
+- Move the eight built-in games into standalone `.kapp` packages backed by `/kami/assets.kres`; OTA updates fall back cleanly until games are installed via the Kami app.
+- Improve Bluetooth phone-link reliability with a permanent NimBLE controller, BLE recovery retries without rebooting, and preserved BLE agent relay.
+- Improve Camera, audio, onboarding, and power reliability, including 3 MP frame recovery, TLV320 PLL tuning, deep-sleep RTC retention, and Home lessons.
+
 ## v1.0.18
 
 Unreleased.

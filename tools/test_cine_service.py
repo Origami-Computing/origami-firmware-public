@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(prefix="cine-service-") as td:
 
     put(
         "Arduino.h",
-        "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n",
+        "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\nstruct SerialLog{template<class...A>void printf(const char*,A...){}};static SerialLog Serial;\n",
     )
     put('services/gallery_receipt.h','extern bool reviewStorage;namespace services {namespace gallery_receipt {inline bool holdForReview(const char*){return reviewStorage;}}}')
     put(
@@ -52,7 +52,7 @@ namespace services{namespace camera{class Session{public:
         r"""#pragma once
 #include <stdint.h>
 #include <stddef.h>
-namespace services{namespace photos{struct Target{uint32_t sequence=0,capturedAtUnix=0;char path[64]={};bool valid()const{return sequence!=0;}};bool initialize();Target prepare();void markCaptured(Target&);bool enqueue(const Target&);bool write(const Target&,const uint8_t*,size_t);bool write(const Target&,const uint8_t*,size_t,const uint8_t*,size_t);}}
+namespace services{namespace photos{struct Target{uint32_t sequence=0,capturedAtUnix=0;char path[64]={};bool valid()const{return sequence!=0;}};struct AsyncMetadata{const char* path;const char* payload;size_t length;};bool initialize();Target prepare();void markCaptured(Target&);bool enqueue(const Target&);bool write(const Target&,const uint8_t*,size_t);bool write(const Target&,const uint8_t*,size_t,const uint8_t*,size_t);bool writeAsync(const Target&,const uint8_t*,size_t,const uint8_t*,size_t,bool,const AsyncMetadata*,bool*,bool*,bool*);bool drainCompleted(char* failedPath=nullptr,size_t failedPathCap=0);bool flushPending(uint32_t timeoutMs=3000u);}}
 """,
     )
     put(
@@ -87,6 +87,9 @@ void markCaptured(Target& t){assert(held);++marked;t.capturedAtUnix=captureTime;
 bool enqueue(const Target& t){assert(!held&&files.count(t.path)&&t.capturedAtUnix==captureTime);++queued;queuedPath=t.path;return !failQueue;}
 bool write(const Target& t,const uint8_t* data,size_t n){if(failWrite)return false;files[t.path].assign(data,data+n);return true;}
 bool write(const Target& t,const uint8_t* data,size_t n,const uint8_t* exif,size_t count){assert(!count||(count>10&&count<=512&&exif[0]==255&&exif[1]==225));embeddedExif.assign(exif,exif+count);return write(t,data,n);}
+bool writeAsync(const Target& t,const uint8_t* data,size_t n,const uint8_t* exif,size_t count,bool,const AsyncMetadata* meta,bool* queuedOut,bool* metaOkOut,bool* asyncOut){if(queuedOut)*queuedOut=false;if(asyncOut)*asyncOut=false;const bool ok=write(t,data,n,exif,count);bool metaOk=false;if(meta&&meta->path&&meta->payload&&meta->length)metaOk=hal::sd::writeFile(meta->path,reinterpret_cast<const uint8_t*>(meta->payload),meta->length);if(metaOkOut)*metaOkOut=metaOk;return ok;}
+bool drainCompleted(char*,size_t){return false;}
+bool flushPending(uint32_t){return true;}
 }namespace camera{
 Session::PrepareResult preparation=Session::PrepareResult::Pending;
 Session::PrepareResult Session::pollPrepareScan(){reserved=true;return preparation;}

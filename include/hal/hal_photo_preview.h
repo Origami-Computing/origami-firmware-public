@@ -1,11 +1,11 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-class JPEGDEC;
 namespace hal {
 namespace display {
-// UI-owned gallery renderer. Originals are read-only. All workspace is PSRAM;
-// release before handing the peripheral reservation to a camera/other app.
+// UI-owned gallery renderer powered by esp_new_jpeg. Originals are read-only.
+// All workspace is PSRAM; release before handing the peripheral reservation to
+// a camera/other app.
 class PhotoPreview {
 public:
   enum class Mode { Reduced, Buffered, Legacy };
@@ -36,10 +36,10 @@ public:
   }
 
 private:
-  JPEGDEC *decoder_ = nullptr;
   uint8_t *jpeg_ = nullptr;
   uint16_t *pixels_ = nullptr;
-  size_t jpegCapacity_ = 0, pixelCapacity_ = 0;
+  uint16_t *decodeBuf_ = nullptr;
+  size_t jpegCapacity_ = 0, pixelCapacity_ = 0, decodeCapacity_ = 0;
   Timing timing_;
   bool cover_ = false, jpegLoaded_ = false;
   bool reduced(const uint8_t *data, int x, int y, int maxW, int maxH);

@@ -20,9 +20,9 @@ namespace services {namespace automation {bool capture=false;bool wantsInputCapt
 unsigned returned=0,landed=0,phases=0;bool s_phoneLessons=false;
 struct {bool wifiOnly=false;void agentReturned(){++returned;}}s_flow;
 void showLanded(){++landed;}void publishTalkPhase(){++phases;}
-bool setupRestart=false;unsigned doneSent=0;
+unsigned doneSent=0;
 char s_talkReply[8]="hi";const char* s_lastLesson=nullptr;
-namespace services {namespace phone_link {bool takeSetupRestart(){const bool r=setupRestart;setupRestart=false;return r;}void publishLesson(const char*,const char* =nullptr){++doneSent;}}}
+namespace services {namespace phone_link {void publishLesson(const char*,const char* =nullptr){++doneSent;}}}
 uint32_t millis(){return now;}void save(){++saved;}void stopSpeech(){++stopped;}
 struct {void println(const char*){}}Serial;
 namespace hal {namespace input {bool a=false,b=false;bool buttonADown(){return a;}bool buttonBDown(){return b;}void suppressUntilButtonsReleased(){++suppressed;}}}
@@ -68,10 +68,6 @@ int main(){
   apps::agent::home=true;serviceBootOffer();
   assert(!s_talkPending&&pushed==p0+1&&!s_phoneLessons&&returned==r0+(phone?0u:1u)&&landed==l0+(phone?1u:0u)&&doneSent==d0+(phone?1u:0u));
  }
- // A setup restart (BLE first after the talk lesson) lands back on the phone page.
- {services::onboarding_progress::progress=services::onboarding_progress::Progress{};services::onboarding_progress::writeOk=true;
-  const unsigned l0=landed,d0=doneSent;nav.levels=1;s_active=false;s_bootChecked=false;s_talkPending=false;setupRestart=true;serviceBootOffer();
-  assert(landed==l0+1&&doneSent==d0+1&&s_active&&!setupRestart);}
 }
 '''
 with tempfile.TemporaryDirectory(dir=root/".cache") as directory:

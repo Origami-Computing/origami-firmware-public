@@ -3,12 +3,12 @@
 #include "services/mp3_player.h"
 
 #include <Arduino.h>
-#include <SD.h>
 #include <cstring>
 #include <soc/soc_memory_types.h>
 
 #include "hal/hal_audio.h"
 #include "hal/hal_bus.h"
+#include "hal/hal_sd.h"
 #include "hal/hal_tasks.h"
 #include "services/background_network.h"
 
@@ -37,9 +37,10 @@ bool Mp3Player::openSession() {
     if (sessionOpen_) return sessionReady_;
     sessionOpen_ = true;
     // Preserve the established Music policy while owning its lifetime here.
-    // Historically a pause timeout is logged by the queue but does not prevent
-    // entering Music; changing that user-visible failure policy is separate.
-    const auto suspension = services::background_network::suspendForMusicAudio();
+    // Give in-flight background uploads 3500 ms to reach a clean boundary before
+    // falling back to lazy retry in ensureReady() / startTrack().
+    const auto suspension = services::background_network::suspendForMusicAudio(3500u);
+    uploadsSuspended_ = suspension.uploadsReady;
     const bool buffersReady = init();
     if (!buffersReady) Serial.println("[mp3] WARNING: buffers unavailable");
     hal::audio::hardwareReset();
@@ -50,8 +51,28 @@ bool Mp3Player::openSession() {
         Serial.println("[mp3] ERROR: decoder task unavailable; internal RAM fragmented");
     }
     // Periodic-network stop is best-effort for audio; only uploads gate readiness.
-    sessionReady_ = suspension.uploadsReady && buffersReady && codecReady && workerReady;
+    sessionReady_ = uploadsSuspended_ && buffersReady && codecReady && workerReady;
     return sessionReady_;
+}
+
+bool Mp3Player::ensureReady() {
+    if (hal::audio::retirementPending() || worker_.cleanupPending()) return false;
+    if (sessionOpen_ && !sessionReady_) {
+        if (!uploadsSuspended_) {
+            const auto suspension = services::background_network::suspendForMusicAudio(3500u);
+            uploadsSuspended_ = suspension.uploadsReady;
+        }
+        const bool buffersReady = (inBuf_ != nullptr && ring_.buf != nullptr) || init();
+        const bool codecReady = hal::audio::ensurePlaybackReady();
+        const bool workerReady = startTask();
+        sessionReady_ = uploadsSuspended_ && buffersReady && codecReady && workerReady;
+        if (!sessionReady_) {
+            Serial.printf("[mp3] ensureReady incomplete: uploads=%u bufs=%u codec=%u worker=%u\n",
+                          uploadsSuspended_ ? 1u : 0u, buffersReady ? 1u : 0u,
+                          codecReady ? 1u : 0u, workerReady ? 1u : 0u);
+        }
+    }
+    return ready();
 }
 
 void Mp3Player::closeSession() {
@@ -66,6 +87,7 @@ void Mp3Player::closeSession() {
     services::audio::media_volume::saveVolume();
     hal::audio::restoreForUiPlayback();
     services::background_network::resumeAfterMusicAudio();
+    uploadsSuspended_ = false;
     sessionReady_ = false;
     sessionOpen_ = false;
 }
@@ -127,6 +149,11 @@ bool Mp3Player::init() {
 // ---------------------------------------------------------------------------
 
 bool Mp3Player::startTrack(const char* path) {
+    // If openSession() saw a transient upload pause timeout, buffer miss, or
+    // codec reset, retry preparing the missing session components before failing.
+    if (sessionOpen_ && !sessionReady_) {
+        (void)ensureReady();
+    }
     // A failed session-open allocation must never produce a false playing
     // state. Retrying worker admission here is safe; it does not replay input.
     if (!startTask()) return false;
@@ -134,8 +161,10 @@ bool Mp3Player::startTrack(const char* path) {
     if (!control) return false;
     if (worker_.cleanupPending()) return false;
     if (!inBuf_ || !ring_.buf) {
-        Serial.println("[mp3] Cannot play: buffers missing");
-        return false;
+        if (!init()) {
+            Serial.println("[mp3] Cannot play: buffers missing");
+            return false;
+        }
     }
 
     if (fileOpen_) stopTrackUnlocked();
@@ -143,7 +172,7 @@ bool Mp3Player::startTrack(const char* path) {
     currentPath_[sizeof(currentPath_) - 1] = 0;
 
     hal::bus::lockSpi();
-    file_ = SD.open(path);
+    file_ = hal::sd::openLocked(path);
     if (!file_) {
         hal::bus::unlockSpi();
         Serial.printf("[mp3] Cannot open: %s\n", path);
@@ -177,12 +206,19 @@ bool Mp3Player::startTrack(const char* path) {
     progress_.reset();
     decodeNoProgressCount_ = 0;
 
-    hal::bus::lockSpi();
-    codec_.fillInput(file_);
-    lastGoodFilePos_ = file_.position();
-    hal::bus::unlockSpi();
-    mp3dec_frame_info_t probe;
-    int samples = codec_.decodeFrame(decodeBuf_, MINIMP3_MAX_SAMPLES_PER_FRAME, &probe);
+    mp3dec_frame_info_t probe{};
+    int samples = 0;
+    // Probe up to 16 iterations so Xing/LAME VBR info headers or leading zero
+    // padding before the first MPEG audio frame do not trigger false format failure.
+    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+        hal::bus::lockSpi();
+        const int rd = codec_.fillInput(file_, attempt > 0u);
+        lastGoodFilePos_ = file_.position();
+        hal::bus::unlockSpi();
+        samples = codec_.decodeFrame(decodeBuf_, MINIMP3_MAX_SAMPLES_PER_FRAME, &probe);
+        if (probe.hz > 0) break;
+        if (samples < 0 || (probe.frame_bytes == 0 && rd <= 0)) break;
+    }
 
     if (probe.hz == 0) {
         Serial.println("[mp3] Cannot detect format");
@@ -205,6 +241,15 @@ bool Mp3Player::startTrack(const char* path) {
     Serial.printf("[mp3] START '%s' %dHz ch=%d %dkbps %uB est=%ums\n",
                   path, probe.hz, probe.channels, probe.bitrate_kbps,
                   (unsigned)fileSize_, (unsigned)info_.durationMs);
+
+    if (!hal::audio::ensurePlaybackReady()) {
+        Serial.println("[mp3] Codec playback ready failed");
+        hal::bus::lockSpi();
+        file_.close();
+        hal::bus::unlockSpi();
+        fileOpen_ = false;
+        return false;
+    }
 
     if (!hal::audio::txBegin((uint32_t)probe.hz)) {
         Serial.println("[mp3] I2S init failed");
@@ -337,7 +382,7 @@ bool Mp3Player::recoverSdFile_() {
     }
 
     file_.close();
-    file_ = SD.open(currentPath_, FILE_READ);
+    file_ = hal::sd::openLocked(currentPath_, FILE_READ);
     if (!file_) {
         fileOpen_ = false;
         Serial.printf("[mp3] SD recover failed reopen path='%s'\n", currentPath_);
@@ -467,77 +512,85 @@ bool Mp3Player::parseID3_() {
     audioStart_ = 0;
     if (!file_.seek(0)) return false;
 
-    uint8_t hdr[10];
-    if (file_.read(hdr, 10) != 10 ||
-        hdr[0] != 'I' || hdr[1] != 'D' || hdr[2] != '3') {
-        return file_.seek(0);
-    }
-    // ID3v2.2/2.3/2.4 share a synchsafe tag size. Never mask malformed
-    // lengths into a plausible offset or seek beyond the actual SD file.
-    const uint8_t version = hdr[3];
-    if (version < 2 || version > 4 || hdr[4] == 0xFF ||
-        ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80)) return false;
-    uint32_t tagSize = ((uint32_t)(hdr[6] & 0x7F) << 21) |
-                       ((uint32_t)(hdr[7] & 0x7F) << 14) |
-                       ((uint32_t)(hdr[8] & 0x7F) << 7)  |
-                        (uint32_t)(hdr[9] & 0x7F);
-    uint32_t tagEnd = 10 + tagSize;
-    const uint32_t footerSize = version == 4 && (hdr[5] & 0x10) ? 10 : 0;
-    if (tagEnd > fileSize_ || footerSize > fileSize_ - tagEnd) return false;
-    audioStart_ = tagEnd + footerSize;
-    if (audioStart_ >= fileSize_) return false;
-    uint32_t pos    = 10;
-
-    // Text extraction is best-effort. Older, unsynchronised or extended tags
-    // still skip correctly, without interpreting their different frame layout.
-    // Bound UI-task work even for a file containing thousands of tiny frames.
-    for (unsigned frames = 0; version >= 3 && !(hdr[5] & 0xC0) &&
-         frames < 128 && tagEnd - pos >= 10; ++frames) {
-        uint8_t fhdr[10];
-        if (!file_.seek(pos)) return false;
-        if (file_.read(fhdr, 10) != 10) break;
-        if (fhdr[0] == 0) break;
-
-        char     frameId[5] = { (char)fhdr[0], (char)fhdr[1],
-                                 (char)fhdr[2], (char)fhdr[3], 0 };
-        uint32_t frameSize  = ((uint32_t)fhdr[4] << 24) | ((uint32_t)fhdr[5] << 16) |
-                              ((uint32_t)fhdr[6] <<  8) |  (uint32_t)fhdr[7];
-        if (version == 4) {
-            if ((fhdr[4] | fhdr[5] | fhdr[6] | fhdr[7]) & 0x80) break;
-            frameSize = ((uint32_t)fhdr[4] << 21) | ((uint32_t)fhdr[5] << 14) |
-                        ((uint32_t)fhdr[6] << 7) | fhdr[7];
+    uint32_t tagStart = 0;
+    // Support consecutive stacked ID3v2 tags (bounded to prevent malformed loops).
+    for (unsigned tagCount = 0; tagCount < 4u; ++tagCount) {
+        if (!file_.seek(tagStart)) return false;
+        uint8_t hdr[10];
+        if (file_.read(hdr, 10) != 10 ||
+            hdr[0] != 'I' || hdr[1] != 'D' || hdr[2] != '3') {
+            break;
         }
-        if (frameSize == 0 || frameSize > tagEnd - pos - 10) break;
-        if (frameSize > 4096 || fhdr[9] != 0) { pos += 10 + frameSize; continue; }
+        // ID3v2.2/2.3/2.4 share a synchsafe tag size. Never mask malformed
+        // lengths into a plausible offset or seek beyond the actual SD file.
+        const uint8_t version = hdr[3];
+        if (version < 2 || version > 4 || hdr[4] == 0xFF ||
+            ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80)) return false;
+        uint32_t tagSize = ((uint32_t)(hdr[6] & 0x7F) << 21) |
+                           ((uint32_t)(hdr[7] & 0x7F) << 14) |
+                           ((uint32_t)(hdr[8] & 0x7F) << 7)  |
+                            (uint32_t)(hdr[9] & 0x7F);
+        if (tagSize > fileSize_ - tagStart || 10u > fileSize_ - tagStart - tagSize) return false;
+        uint32_t tagEnd = tagStart + 10u + tagSize;
+        const uint32_t footerSize = version == 4 && (hdr[5] & 0x10) ? 10 : 0;
+        if (footerSize > fileSize_ - tagEnd) return false;
+        const uint32_t nextTagStart = tagEnd + footerSize;
+        if (nextTagStart >= fileSize_) return false;
+        audioStart_ = nextTagStart;
+        uint32_t pos = tagStart + 10u;
 
-        bool isTIT2 = (strcmp(frameId, "TIT2") == 0);
-        bool isTPE1 = (strcmp(frameId, "TPE1") == 0);
+        // Text extraction is best-effort. Older, unsynchronised or extended tags
+        // still skip correctly, without interpreting their different frame layout.
+        // Bound UI-task work even for a file containing thousands of tiny frames.
+        for (unsigned frames = 0; version >= 3 && !(hdr[5] & 0xC0) &&
+             frames < 128 && tagEnd - pos >= 10; ++frames) {
+            uint8_t fhdr[10];
+            if (!file_.seek(pos)) return false;
+            if (file_.read(fhdr, 10) != 10) break;
+            if (fhdr[0] == 0) break;
 
-        if (isTIT2 || isTPE1) {
-            uint8_t enc;
-            file_.read(&enc, 1);
-            uint32_t textLen = frameSize - 1;
-            if (textLen >= 63) textLen = 62;
-            char* dest = isTIT2 ? info_.title : info_.artist;
-
-            if (enc == 0 || enc == 3) {
-                file_.read((uint8_t*)dest, textLen);
-                dest[textLen] = 0;
-            } else if (enc == 1 || enc == 2) {
-                uint8_t bom[2];
-                if (textLen >= 2) { file_.read(bom, 2); textLen -= 2; }
-                uint32_t out = 0;
-                for (uint32_t i = 0; i < textLen && out < 62; i += 2) {
-                    uint8_t lo, hi;
-                    if (file_.read(&lo, 1) != 1 || file_.read(&hi, 1) != 1) break;
-                    if (lo == 0 && hi == 0) break;
-                    dest[out++] = (lo >= 0x20 && lo < 0x7F && hi == 0) ? (char)lo : '?';
-                }
-                dest[out] = 0;
+            char     frameId[5] = { (char)fhdr[0], (char)fhdr[1],
+                                     (char)fhdr[2], (char)fhdr[3], 0 };
+            uint32_t frameSize  = ((uint32_t)fhdr[4] << 24) | ((uint32_t)fhdr[5] << 16) |
+                                  ((uint32_t)fhdr[6] <<  8) |  (uint32_t)fhdr[7];
+            if (version == 4) {
+                if ((fhdr[4] | fhdr[5] | fhdr[6] | fhdr[7]) & 0x80) break;
+                frameSize = ((uint32_t)fhdr[4] << 21) | ((uint32_t)fhdr[5] << 14) |
+                            ((uint32_t)fhdr[6] << 7) | fhdr[7];
             }
-            if (info_.title[0] && info_.artist[0]) break;
+            if (frameSize == 0 || frameSize > tagEnd - pos - 10) break;
+            if (frameSize > 4096 || fhdr[9] != 0) { pos += 10 + frameSize; continue; }
+
+            bool isTIT2 = (strcmp(frameId, "TIT2") == 0);
+            bool isTPE1 = (strcmp(frameId, "TPE1") == 0);
+
+            if ((isTIT2 && !info_.title[0]) || (isTPE1 && !info_.artist[0])) {
+                uint8_t enc = 0;
+                if (file_.read(&enc, 1) != 1) break;
+                uint32_t textLen = frameSize - 1;
+                if (textLen >= 63) textLen = 62;
+                char* dest = isTIT2 ? info_.title : info_.artist;
+
+                if (enc == 0 || enc == 3) {
+                    file_.read((uint8_t*)dest, textLen);
+                    dest[textLen] = 0;
+                } else if (enc == 1 || enc == 2) {
+                    uint8_t bom[2];
+                    if (textLen >= 2) { file_.read(bom, 2); textLen -= 2; }
+                    uint32_t out = 0;
+                    for (uint32_t i = 0; i < textLen && out < 62; i += 2) {
+                        uint8_t lo, hi;
+                        if (file_.read(&lo, 1) != 1 || file_.read(&hi, 1) != 1) break;
+                        if (lo == 0 && hi == 0) break;
+                        dest[out++] = (lo >= 0x20 && lo < 0x7F && hi == 0) ? (char)lo : '?';
+                    }
+                    dest[out] = 0;
+                }
+                if (info_.title[0] && info_.artist[0]) break;
+            }
+            pos += 10 + frameSize;
         }
-        pos += 10 + frameSize;
+        tagStart = nextTagStart;
     }
     // Format detection must start at MPEG frames, not at album artwork/padding
     // that can be larger than the fixed 16 KiB decoder input buffer.

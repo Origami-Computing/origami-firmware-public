@@ -2,8 +2,15 @@
 #include "services/native_apps.h"
 #endif
 #include "widgets/storage.h"
+#include "core/secrets.h"
 #include "config/backend_host.h"
+#include "core/secrets.h"
 #include "widgets/sync.h"
+#ifdef ARDUINO
+#include "services/storage_actor.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#endif
 #include <atomic>
 #include <mbedtls/sha256.h>
 #include <stdio.h>
@@ -18,10 +25,27 @@ extern "C" {
 namespace widgets { namespace storage {
 namespace {
 using namespace services::custom_apps;
+bool heldTestAccountApp(const Identity& identity){
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+    if(!core::secrets::testBackendOverrideOn())return false;
+    const auto config=core::secrets::backendConfig();
+    char origin[65]={};
+    return accountOrigin(config.url,config.apiKey,origin)&&!strcmp(origin,identity.origin);
+#else
+    (void)identity;return false;
+#endif
+}
 enum class State { Idle, Preparing, Queued, Running, Complete };
 std::atomic<State> state{State::Idle};
 std::atomic<int> progress{-2}; // Preparing=-2, unknown=-1, percentage=0..100, installing=101.
-std::atomic<bool> cancelled{false},discard{false};
+std::atomic<bool> cancelled{false},discard{false},dispatchedToStorageActor{false};
+#ifdef ARDUINO
+portMUX_TYPE claimMux = portMUX_INITIALIZER_UNLOCKED;
+void storageActorWorker(void*);
+bool usesStorageActor(Operation op){
+    return op==Operation::Catalog||op==Operation::FlashCatalog||op==Operation::Load||op==Operation::PrepareNative;
+}
+#endif
 uint32_t serial=0,ticket=0;
 Operation operation;Identity selected;Package payload;Catalog* listing=nullptr;Result outcome;
 core::app_store::Download downloadRequest;
@@ -50,6 +74,7 @@ void cleanup(){
     if(nativePrepared)services::native_apps::discardPrepared();
 #endif
     nativePrepared=false;
+    dispatchedToStorageActor.store(false,std::memory_order_release);
 payload.reset();heap_caps_free(listing);listing=nullptr;state.store(State::Idle,std::memory_order_release);}
 struct Heap {size_t used=0;};
 void* luaAllocate(void* context,void* old,size_t before,size_t after){
@@ -73,8 +98,26 @@ uint32_t request(Operation op,const Identity& id,const uint8_t* bytes,size_t siz
     progress.store(-2);operation=op;selected=id;backendId[0]=backendSlug[0]=0;
     if(remoteId)strcpy(backendId,remoteId);if(slug)strcpy(backendSlug,slug);
     cancelled=false;discard=false;ticket=++serial;if(!ticket)ticket=++serial;
-    if(!sync::startPolling()){cleanup();return 0;}
+    bool viaStorageActor=false;
+#ifdef ARDUINO
+    viaStorageActor=usesStorageActor(op)&&services::storage_actor::running();
+#endif
+    dispatchedToStorageActor.store(viaStorageActor,std::memory_order_release);
+    if(!viaStorageActor&&!sync::startPolling()){cleanup();return 0;}
     state.store(State::Queued,std::memory_order_release);
+#ifdef ARDUINO
+    if(viaStorageActor){
+        if(services::storage_actor::executeAsync(storageActorWorker,reinterpret_cast<void*>(uintptr_t(ticket)))){
+            return ticket;
+        }
+        dispatchedToStorageActor.store(false,std::memory_order_release);
+        if(!sync::startPolling()){
+            State queued=State::Queued;
+            if(state.compare_exchange_strong(queued,State::Preparing))cleanup();
+            return 0;
+        }
+    }
+#endif
     (void)sync::startPolling();   // the worker may have exited while idle (phone setup)
     sync::requestPoll();return ticket;
 }
@@ -110,10 +153,22 @@ DownloadProgress downloadProgress(uint32_t wanted){
     if(value==101)return {DownloadProgress::Phase::Installing,100};
     return {DownloadProgress::Phase::Downloading,value};
 }
-bool pending(){return state.load(std::memory_order_acquire)==State::Queued;}
+bool pending(){return state.load(std::memory_order_acquire)==State::Queued && !dispatchedToStorageActor.load(std::memory_order_acquire);}
 bool networkPending(){return pending() && (operation==Operation::Sync || operation==Operation::Download);}
-void process(bool (*pause)()){
+namespace {
+void processForTicket(uint32_t expectedTicket,bool (*pause)()){
+#ifdef ARDUINO
+    portENTER_CRITICAL(&claimMux);
+    if(state.load(std::memory_order_relaxed)!=State::Queued || (expectedTicket && ticket!=expectedTicket)){
+        portEXIT_CRITICAL(&claimMux);
+        return;
+    }
+    state.store(State::Running,std::memory_order_relaxed);
+    portEXIT_CRITICAL(&claimMux);
+#else
+    (void)expectedTicket;
     State queued=State::Queued;if(!state.compare_exchange_strong(queued,State::Running))return;
+#endif
     workerPause=pause;outcome=Result::Cancelled;
     bool retryDownload=false;
     if(stopping())retryDownload=(operation==Operation::Download||operation==Operation::Receive)&&!cancelled.load();
@@ -129,7 +184,7 @@ void process(bool (*pause)()){
             // The phone delivered the bytes; the store descriptor's hash pins them.
             const uint8_t* body=payload.bytes+sizeof(download);const size_t n=payload.size-sizeof(download);
             uint8_t hash[32];char hex[65];
-            outcome=mbedtls_sha256_ret(body,n,hash,0)?Result::Io:Result::Ok;
+            outcome=mbedtls_sha256(body,n,hash,0)?Result::Io:Result::Ok;
             if(outcome==Result::Ok){for(size_t i=0;i<32;++i)snprintf(hex+i*2,3,"%02x",hash[i]);
                 if(strcmp(hex,downloadRequest.sha256))outcome=Result::Corrupt;}
             if(outcome==Result::Ok){fetched.bytes=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
@@ -153,9 +208,11 @@ void process(bool (*pause)()){
             // whatever store host, URL or storage medium the earlier copy used.
             // Unsigned packages from other URLs stay URL-scoped.
             char originUrl[192];
-            const bool fromStore=!strncmp(downloadRequest.url,KAMI_APP_STORE_URL "/",sizeof(KAMI_APP_STORE_URL));
+            const char* storeBase=core::secrets::appStoreUrl();
+            const size_t storeBaseLen=strlen(storeBase);
+            const bool fromStore=!strncmp(downloadRequest.url,storeBase,storeBaseLen)&&downloadRequest.url[storeBaseLen]=='/';
             const bool storeScoped=view.native||fromStore;
-            const bool urlOk=core::app_store::identityUrl(downloadRequest.url,originUrl);
+            const bool urlOk=core::app_store::identityUrl(downloadRequest.url,originUrl,storeBase);
             if(!urlOk||!accountOrigin(storeScoped?"kami-app-store":originUrl,"public-app-store",selected.origin))
                 outcome=Result::Invalid;
             else outcome=install(selected,fetched.bytes,fetched.size,stopping);
@@ -167,21 +224,33 @@ void process(bool (*pause)()){
     case Operation::PrepareNative:{
         outcome=Result::Incompatible;
 #ifdef ORIGAMI_NATIVE_APPS
-        View view;outcome=inspect(payload.bytes,payload.size,view);
+        View view;
+        if(!payload.bytes){
+            outcome=load(selected,payload,&view);
+        } else {
+            outcome=inspect(payload.bytes,payload.size,view);
+        }
         if(outcome==Result::Ok){
             if(!view.native)outcome=Result::Invalid;
             else if(services::native_apps::prepare(reinterpret_cast<const uint8_t*>(view.source),view.sourceBytes))nativePrepared=true;
             else outcome=Result::Invalid;
         }
+        payload.reset();
         if(nativePrepared&&stopping())outcome=Result::Cancelled;
 #endif
         break;}
-    case Operation::Catalog:{
+    case Operation::Catalog:
+    case Operation::FlashCatalog:{
         // Worker-owned result storage; internal RAM is reserved for radio/DMA.
         void* memory=heap_caps_malloc(sizeof(Catalog),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
         if(!memory){outcome=Result::NoMemory;break;}
-        listing=new(memory) Catalog{};outcome=catalog(*listing);break;}
-    case Operation::Load:outcome=load(selected,payload);break;
+        listing=new(memory) Catalog{};
+        outcome=(operation==Operation::FlashCatalog)?catalogFlash(*listing):catalog(*listing);break;}
+    case Operation::Load:
+        // Widgets synced from a development test account stay held (not
+        // launched) while that override is on, pending the owner's decision.
+        if(heldTestAccountApp(selected)){outcome=Result::Unavailable;break;}
+        outcome=load(selected,payload);break;
     case Operation::Install:
         outcome=validateLua(payload.bytes,payload.size);
         if(outcome==Result::Ok)outcome=install(selected,payload.bytes,payload.size,stopping);break;
@@ -206,19 +275,39 @@ void process(bool (*pause)()){
     state.store(State::Complete,std::memory_order_release);
     if(discard.load(std::memory_order_acquire)){State done=State::Complete;if(state.compare_exchange_strong(done,State::Preparing))cleanup();}
 }
+#ifdef ARDUINO
+void storageActorWorker(void* ctx){
+    processForTicket(static_cast<uint32_t>(uintptr_t(ctx)),nullptr);
+}
+#endif
+} // namespace
+void process(bool (*pause)()){
+    processForTicket(0u,pause);
+}
 bool take(uint32_t wanted,Result& result,Package* package,Catalog* catalogOut,Identity* identity){
     if(state.load(std::memory_order_acquire)!=State::Complete||wanted!=ticket)return false;
     State done=State::Complete;if(!state.compare_exchange_strong(done,State::Preparing))return false;
     if(operation==Operation::PrepareNative&&outcome==Result::Ok)nativePrepared=false; // transfer to UI activation
     result=outcome;if(package){package->reset();package->bytes=payload.bytes;package->size=payload.size;payload.bytes=nullptr;payload.size=0;}
-    if(catalogOut)*catalogOut=listing?*listing:Catalog{};if(identity)*identity=selected;cleanup();return true;
+    if(catalogOut){if(listing)*catalogOut=*listing;else new(catalogOut) Catalog{};}if(identity)*identity=selected;cleanup();return true;
 }
 void cancel(uint32_t wanted){if(state.load()!=State::Idle&&wanted==ticket){cancelled=true;sync::requestPoll();}}
 void abandon(uint32_t wanted){if(state.load(std::memory_order_acquire)==State::Idle||wanted!=ticket)return;
     discard.store(true);cancelled.store(true);
     // A queued job may never gain admission under resource pressure. If the
     // worker has not claimed it, release it now so Retry can enqueue again.
+#ifdef ARDUINO
+    bool claimedQueued=false;
+    portENTER_CRITICAL(&claimMux);
+    if(state.load(std::memory_order_relaxed)==State::Queued && ticket==wanted){
+        state.store(State::Preparing,std::memory_order_relaxed);
+        claimedQueued=true;
+    }
+    portEXIT_CRITICAL(&claimMux);
+    if(claimedQueued){cleanup();return;}
+#else
     State queued=State::Queued;
     if(state.compare_exchange_strong(queued,State::Preparing)){cleanup();return;}
+#endif
     State done=State::Complete;if(state.compare_exchange_strong(done,State::Preparing))cleanup();sync::requestPoll();}
 } }

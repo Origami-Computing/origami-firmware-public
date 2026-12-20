@@ -1,6 +1,5 @@
 #include "core/recording_files.h"
 #include <Arduino.h>
-#include <SD.h>
 #include <cstring>
 #include <time.h>
 #include "core/board_time.h"
@@ -48,7 +47,7 @@ bool makePath(const char* directory, const char* prefix, char* out, size_t capac
 bool hasAudio(const char* path) {
     if (!path || !path[0]) return false;
     hal::bus::lockSpi();
-    File file = SD.open(path, FILE_READ);
+    File file = hal::sd::openLocked(path, FILE_READ);
     const bool result = file && file.size() > 44u;
     if (file) file.close();
     hal::bus::unlockSpi();

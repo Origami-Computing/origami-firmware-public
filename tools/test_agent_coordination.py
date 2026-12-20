@@ -1,5 +1,6 @@
-"""Exercise the real transport pause protocol with a deterministic worker clock."""
+"""Exercise the real transport pause protocol and net_task coordination with a deterministic clock."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -7,6 +8,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    # Step 4.1 retired the --wrap=mbedtls_ssl_handshake shim in favor of native IDF 5.4 TLS.
+    assert not (ROOT / 'src/services/agent_tls_handshake.cpp').exists(), (
+        'retired agent_tls_handshake.cpp --wrap shim should not exist'
+    )
+    pio_ini = (ROOT / 'platformio.ini').read_text()
+    wraps = re.findall(r'-Wl,--wrap=[^\s]+|--wrap=[^\s]+', pio_ini)
+    assert len(wraps) == 0, f'expected 0 --wrap= flags in platformio.ini, found {wraps}'
+
     with tempfile.TemporaryDirectory() as directory:
         temp = Path(directory)
         def write(name, text):
@@ -21,18 +30,12 @@ extern SerialStub Serial;
 ''')
         write('freertos/FreeRTOS.h', '#define pdMS_TO_TICKS(x) (x)\n')
         write('freertos/task.h', '#include <stdint.h>\nusing TaskHandle_t=void*;\nTaskHandle_t xTaskGetCurrentTaskHandle();\nvoid vTaskDelay(uint32_t);\n')
-        write('esp_arduino_version.h', '#define ESP_ARDUINO_VERSION_VAL(a,b,c) ((a)*10000+(b)*100+(c))\n#define ESP_ARDUINO_VERSION ESP_ARDUINO_VERSION_VAL(2,0,17)\n')
-        write('mbedtls/ssl.h', '#pragma once\nstruct mbedtls_ssl_config {int transport=0;};\nstruct mbedtls_ssl_context {const mbedtls_ssl_config* conf=nullptr;int state=0;};\n#define MBEDTLS_SSL_TRANSPORT_STREAM 0\n#define MBEDTLS_SSL_HANDSHAKE_OVER 16\n#define MBEDTLS_ERR_SSL_WANT_READ -0x6900\nint mbedtls_ssl_handshake_step(mbedtls_ssl_context*);\n#define MBEDTLS_ERR_SSL_INTERNAL_ERROR -0x6C00\n')
         write('main.cpp', r'''
 #include "services/agent_coordination.h"
 #include <Arduino.h>
 #include <cassert>
-#include <initializer_list>
 #include <functional>
 #include <type_traits>
-#include <mbedtls/ssl.h>
-bool pollCancel=false, pollWorker=false;
-namespace services {namespace net_poll {bool cancelHandshakeForCurrentTask(){return pollCancel;} bool isCurrentWorker(){return pollWorker;}}}
 namespace control=services::agent_coordination;
 SerialStub Serial;
 uint32_t now=0; bool workerResponds=false;
@@ -40,28 +43,22 @@ std::function<void()> duringWait;
 int workerIdentity, otherIdentity;
 void* task=&otherIdentity;
 void* xTaskGetCurrentTaskHandle() { return task; }
-int calls=0, result=0;
-mbedtls_ssl_context context;
-int steps=0, stepResult=0;
-int mbedtls_ssl_handshake_step(mbedtls_ssl_context* ssl){++steps;if(!stepResult)++ssl->state;return stepResult;}
-extern "C" int __wrap_mbedtls_ssl_handshake(mbedtls_ssl_context*);
-extern "C" int __real_mbedtls_ssl_handshake(mbedtls_ssl_context* ssl) {
-    assert(ssl==&context); ++calls; return result;
-}
-void checkHandshake(bool cancel) {
-    for (int code : {0, -0x6900, -0x6880, -0x7000}) {
-        result=code; const int before=calls;
-        assert(__wrap_mbedtls_ssl_handshake(&context)==(cancel?MBEDTLS_ERR_SSL_INTERNAL_ERROR:code));
-        assert(calls==before+(cancel?0:1));
-    }
-}
+int inlineSuspends=0, wakeCalls=0;
+void onInlineSuspend(){ ++inlineSuspends; }
+void onWake(){ ++wakeCalls; }
 uint32_t millis() { return now; }
 void vTaskDelay(uint32_t ms) {
     now+=ms;
     if(duringWait){auto callback=duringWait;duringWait=nullptr;callback();}
     if (control::suspendRequested()) {
-        task=&otherIdentity; checkHandshake(false);
-        task=&workerIdentity; checkHandshake(true);
+        task=&otherIdentity; assert(!control::cancelHandshakeForCurrentTask());
+        task=&workerIdentity; assert(control::cancelHandshakeForCurrentTask());
+        {
+            control::BackgroundIoScope bg;
+            assert(control::isOwnerTask() && !control::isCurrentWorker());
+            assert(!control::cancelHandshakeForCurrentTask());
+        }
+        assert(control::isCurrentWorker() && control::cancelHandshakeForCurrentTask());
         // Cancellation alone is not an acknowledgment: the nonresponding
         // case must still time out until worker cleanup explicitly acks.
         if (workerResponds) control::acknowledgeSuspended();
@@ -69,17 +66,6 @@ void vTaskDelay(uint32_t ms) {
     }
 }
 int main() {
-    mbedtls_ssl_config config;context.conf=&config;pollWorker=true;
-    // Each stage returns to Arduino for its deadline check, without declaring
-    // a partially negotiated connection successful. Fatal and WANT errors survive.
-    for(int i=0;i<16;++i)assert(__wrap_mbedtls_ssl_handshake(&context)==(i==15?0:MBEDTLS_ERR_SSL_WANT_READ));
-    assert(steps==16&&calls==0);
-    assert(__wrap_mbedtls_ssl_handshake(&context)==0&&steps==16);
-    context.state=0;
-    for(int code:{-0x6900,-0x6880,-0x7000}){stepResult=code;assert(__wrap_mbedtls_ssl_handshake(&context)==code);}
-    pollCancel=true;int before=steps;assert(__wrap_mbedtls_ssl_handshake(&context)==MBEDTLS_ERR_SSL_INTERNAL_ERROR&&steps==before);
-    pollCancel=false;pollWorker=false;context.conf=nullptr;
-
     using Pause=control::TransportPause;
     static_assert(!std::is_copy_constructible<Pause>::value,"pause ownership is unique");
     static_assert(!std::is_move_constructible<Pause>::value,"addresses retain ownership");
@@ -95,17 +81,36 @@ int main() {
     assert(!control::isSessionActive());
     control::setSessionActive(true); assert(control::isSessionActive());
     control::setSessionActive(false); assert(!control::isSessionActive());
-    checkHandshake(false); // No registered worker.
-    pollCancel=true; checkHandshake(true);
-    pollCancel=false; checkHandshake(false);
-    task=&workerIdentity; control::bindCurrentWorker(); checkHandshake(false);
+    control::setWorkerPhase(control::WorkerPhase::SocketLoop);
+    assert(!control::isOwnerTask() && !control::isCurrentWorker() && !control::cancelHandshakeForCurrentTask());
+    task=&workerIdentity; control::bindCurrentWorker();
+    assert(control::isOwnerTask() && control::isCurrentWorker() && !control::cancelHandshakeForCurrentTask());
+    control::setInlineSuspendHook(onInlineSuspend);
+    control::setWakeHook(onWake);
+    // Same-task pause inside net_task invokes inline suspend and acknowledges immediately without blocking.
+    {
+        const int beforeInline=inlineSuspends;
+        const auto beforeTime=now;
+        Pause sameTask;
+        assert(sameTask.pollAcquire() && sameTask.held() && control::suspendRequested());
+        assert(inlineSuspends==beforeInline+1 && now==beforeTime);
+        // Nested BackgroundIoScope suppresses isCurrentWorker() and handshake cancellation during background HTTP.
+        control::BackgroundIoScope bg;
+        assert(control::isOwnerTask() && !control::isCurrentWorker());
+        assert(!control::cancelHandshakeForCurrentTask());
+    }
+    assert(!control::suspendRequested());
     task=&otherIdentity;
+    assert(!control::isOwnerTask() && !control::isCurrentWorker());
     {
       Pause pending;
       const auto before=now;
+      const int wakesBefore=wakeCalls;
       assert(!pending.pollAcquire() && pending.held() && control::suspendRequested());
+      assert(wakeCalls==wakesBefore+1);
       assert(!pending.pollAcquire() && now==before);
       pending.release();assert(!control::suspendRequested());
+      assert(wakeCalls==wakesBefore+2);
       assert(!pending.pollAcquire());control::acknowledgeSuspended();
       assert(pending.pollAcquire() && now==before);
     }
@@ -113,7 +118,7 @@ int main() {
     Pause first,second,unused;
     assert(!first.acquire(20)); // Never acknowledge.
     assert(now==20&&!first.held()&&!control::suspendRequested());
-    task=&workerIdentity; checkHandshake(false); task=&otherIdentity;
+    task=&workerIdentity; assert(!control::cancelHandshakeForCurrentTask()); task=&otherIdentity;
     workerResponds=true;
     assert(first.acquire(20));
     const auto acknowledgedAt=now;
@@ -122,7 +127,7 @@ int main() {
     unused.release();assert(control::suspendRequested());
     first.release();first.release();assert(control::suspendRequested());
     // Ownership may be passed sequentially to a different cleanup task.
-    task=&workerIdentity;second.release();checkHandshake(false);task=&otherIdentity;
+    task=&workerIdentity;second.release();assert(!control::cancelHandshakeForCurrentTask());task=&otherIdentity;
     assert(!control::suspendRequested());
     // A new first owner must wait, even if the worker never observed the gap.
     workerResponds=false;
@@ -151,7 +156,7 @@ int main() {
 
 ''')
         subprocess.run([shutil.which('c++') or 'c++', '-std=c++11', '-fsanitize=address,undefined', '-I'+str(temp), '-I'+str(ROOT/'include'),
-                        str(ROOT/'src/services/agent_coordination.cpp'), str(ROOT/'src/services/agent_tls_handshake.cpp'), str(temp/'main.cpp'), '-o', str(temp/'check')], check=True)
+                        str(ROOT/'src/services/agent_coordination.cpp'), str(temp/'main.cpp'), '-o', str(temp/'check')], check=True)
         subprocess.run([str(temp/'check')], check=True)
         write('concurrent.cpp', r'''
 #include "services/agent_coordination.h"
@@ -161,7 +166,6 @@ int main() {
 #include <chrono>
 #include <thread>
 #include <vector>
-namespace services {namespace net_poll {bool cancelHandshakeForCurrentTask(){return false;}}}
 namespace control=services::agent_coordination;
 SerialStub Serial;
 const auto epoch=std::chrono::steady_clock::now();
@@ -208,7 +212,7 @@ int main(){
         subprocess.run([str(temp/'concurrent')], check=True, timeout=30)
 
     print('PASS 8,000 concurrent owner cycles with modeled socket worker under sanitizers')
-    print('PASS owned transport pauses: startup, idempotence, overlap, timeout isolation, cross-task release, fresh acknowledgment, rollover, destructor cleanup and scoped TLS cancellation under sanitizers')
+    print('PASS owned transport pauses: startup, idempotence, overlap, timeout isolation, cross-task release, fresh acknowledgment, rollover, destructor cleanup, inline net_task suspend, BackgroundIoScope and 0 --wrap flags under sanitizers')
 
 
 if __name__ == '__main__':

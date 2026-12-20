@@ -41,11 +41,13 @@ void build(ui::scene::Scene& s,int16_t,int16_t){
  s.addRect("wifi.heading",{24,60,232,1},kRule);
  const auto vs=services::phone_link::visitState();
  const char* first=vs==VS::Ready?"Open Kami on your phone.":vs==VS::Unavailable?"Bluetooth unavailable.":"Turning on Bluetooth...";
- const char* second=vs==VS::Ready?"Pick a network there.":vs==VS::Unavailable?"Scan a QR instead.":"";
- label(s,"wifi.body",{16,76,248,20},first);
- if(second[0])label(s,"wifi.body2",{16,100,248,20},second);
+ const char* second=vs==VS::Ready?"Go to the Wi-Fi section":vs==VS::Unavailable?"Scan a QR instead.":"";
+ const char* third=vs==VS::Ready?"in the app to join.":"";
+ label(s,"wifi.body",{16,74,248,20},first);
+ if(second[0])label(s,"wifi.body2",{16,96,248,20},second);
+ if(third[0])label(s,"wifi.body3",{16,118,248,20},third);
  char now[48];
- if(hal::wifi::connected()){snprintf(now,sizeof(now),"On %s",hal::wifi::getSTASSID());label(s,"wifi.current",{16,132,248,20},now);}
+ if(hal::wifi::connected()){snprintf(now,sizeof(now),"On %s",hal::wifi::getSTASSID());label(s,"wifi.current",{16,140,248,20},now);}
  s.addRect("wifi.footer",{24,164,232,1},kRule);
  label(s,"wifi.hint",{16,172,248,20},"C: scan QR   A: back");
 }

@@ -1,7 +1,7 @@
 #include "services/imu_sensor_calibration.h"
+#include "core/store.h"
 
 #include <Arduino.h>
-#include <Preferences.h>
 
 #include "hal/hal_imu.h"
 
@@ -21,12 +21,7 @@ Record s_active{};
 bool s_hasActive = false;
 
 bool readStored(Record* out) {
-  Preferences prefs;
-  if (!prefs.begin(kNamespace, false)) return false;
-  const size_t length = prefs.getBytesLength(kKey);
-  const size_t read = length == sizeof(Record) ? prefs.getBytes(kKey, out, sizeof(Record)) : 0;
-  prefs.end();
-  return read == sizeof(Record) && cal::isValid(*out);
+  return core::store::getBlobRw(kNamespace, kKey, out, sizeof(Record)) && cal::isValid(*out);
 }
 
 void install(const Record* record) {
@@ -66,12 +61,7 @@ bool active(Record* out) {
 
 bool clear() {
   install(nullptr);
-  Preferences prefs;
-  if (!prefs.begin(kNamespace, false)) return false;
-  if (prefs.isKey(kKey)) prefs.remove(kKey);
-  const bool gone = !prefs.isKey(kKey);
-  prefs.end();
-  return gone;
+  return core::store::removeKeyIfPresent(kNamespace, kKey);
 }
 
 SaveResult solveAndSave(const PoseSet& poses, Solution* outSolution) {
@@ -80,13 +70,11 @@ SaveResult solveAndSave(const PoseSet& poses, Solution* outSolution) {
   if (!cal::solve(poses, &solution)) return SaveResult::Implausible;
   if (outSolution) *outSolution = solution;
   const Record record = cal::makeRecord(solution);
-  Preferences prefs;
-  if (!prefs.begin(kNamespace, false)) return SaveResult::WriteFailed;
-  const size_t written = prefs.putBytes(kKey, &record, sizeof(record));
-  prefs.end();
   Record readBack{};
-  if (written != sizeof(record) || !readStored(&readBack) ||
-      readBack.checksum != record.checksum) return SaveResult::WriteFailed;
+  if (!core::store::putBlob(kNamespace, kKey, &record, sizeof(record)) ||
+      !readStored(&readBack) || readBack.checksum != record.checksum) {
+    return SaveResult::WriteFailed;
+  }
   install(&readBack);
   return SaveResult::Saved;
 }

@@ -19,8 +19,12 @@
 #include "hal/hal_display.h"
 #include "hal/hal_input.h"
 #include "scene/screen.h"
+#include "assets/menu_extra_icons.h"
+#include "assets/settings_icons.h"
 #include "ui/draw.h"
 #include "ui/list_view.h"
+#include "ui/menu_confirm.h"
+#include "ui/menu_list.h"
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
 #include "nav_handler.h"
@@ -31,6 +35,7 @@ namespace apps {
 namespace audio_recordings {
 
 static services::audio::Library s_library{services::audio::Library::Kind::Recordings};
+static char s_durations[services::audio::Library::kCapacity][8];
 static bool s_deleteMarked[services::audio::Library::kCapacity];
 static int  s_browseIdx = 0;
 static int  s_trackIdx = -1;
@@ -53,6 +58,7 @@ extern const ::scene::Screen kScreenAudioRecordingsBrowser;
 extern const ::scene::Screen kScreenAudioRecordingsNowPlaying;
 
 static ui::ListView s_browser;
+static ui::menu_list::State s_menuState;
 
 static constexpr int kVisBars = services::audio::WavPlayer::kVisBars;
 static uint8_t s_visHeight[kVisBars];
@@ -69,7 +75,12 @@ static int sProgLastChunkCount = -1;
 static int sProgLastFilledPx = 0;
 static uint32_t sProgLastElSec = UINT32_MAX;
 
-static inline bool usesDirect() { return s_sub == PLAYING; }
+// Now Playing animates straight on the panel, but its first frame is composed in
+// the framebuffer so the status bar and the player appear in one transfer.
+enum class FirstFrame : uint8_t { Done, Composing, Drawn };
+static FirstFrame s_firstFrame = FirstFrame::Done;
+
+static inline bool usesDirect() { return s_sub == PLAYING && s_firstFrame == FirstFrame::Done; }
 
 static inline TFT_eSPI& wavTft() {
   return usesDirect() ? hal::display::directTft() : hal::display::tft();
@@ -96,11 +107,19 @@ static void setSubState(SubState target) {
   const SubState prev = s_sub;
   s_sub = target;
   if (target == PLAYING && prev != PLAYING) {
-    hal::display::enterOptimizedRender();
+    s_firstFrame = FirstFrame::Composing;
   } else if (target != PLAYING && prev == PLAYING) {
+    s_firstFrame = FirstFrame::Done;
     hal::display::exitOptimizedRender();
     s_browserNeedsRedraw = true;
   }
+}
+
+// The navigator has drawn and the loop has sent the composed frame.
+static void finishFirstFrame() {
+  if (s_firstFrame != FirstFrame::Drawn) return;
+  s_firstFrame = FirstFrame::Done;
+  hal::display::enterOptimizedRender();
 }
 
 static inline int volBarX() { return wavTft().width() - kScreenInsetX - kVolBarW; }
@@ -312,6 +331,59 @@ static void drawTransportRowFull() {
   hal::display::endDirectDraw();
 }
 
+static uint32_t readLe32(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t probeWavDurationMs(const char* path) {
+  if (!path || !path[0]) return 0;
+  hal::sd::StreamReader file;
+  if (!hal::sd::openStream(path, &file)) return 0;
+  uint8_t riff[12];
+  uint32_t byteRate = 0;
+  uint32_t dataBytes = 0;
+  if (hal::sd::readStream(&file, riff, sizeof(riff)) == sizeof(riff) &&
+      memcmp(riff, "RIFF", 4) == 0 && memcmp(riff + 8, "WAVE", 4) == 0) {
+    size_t pos = 12;
+    for (int chunk = 0; chunk < 8 && pos + 8 <= file.size; ++chunk) {
+      uint8_t hdr[8];
+      if (!hal::sd::seekStream(&file, pos) ||
+          hal::sd::readStream(&file, hdr, sizeof(hdr)) != sizeof(hdr)) break;
+      const uint32_t sz = readLe32(hdr + 4);
+      if (memcmp(hdr, "fmt ", 4) == 0 && sz >= 16) {
+        uint8_t fmt[16];
+        if (hal::sd::readStream(&file, fmt, sizeof(fmt)) == sizeof(fmt)) {
+          byteRate = readLe32(fmt + 8);
+        }
+      } else if (memcmp(hdr, "data", 4) == 0) {
+        dataBytes = sz;
+        if (byteRate > 0) break;
+      }
+      const size_t step = 8 + (size_t)sz + (sz & 1u);
+      if (step <= 8 || pos + step > file.size) break;
+      pos += step;
+    }
+  }
+  hal::sd::closeStream(&file);
+  if (byteRate == 0 || dataBytes == 0) return 0;
+  return (uint32_t)(((uint64_t)dataBytes * 1000ULL) / byteRate);
+}
+
+static void loadLibraryAndDurations() {
+  s_library.load();
+  for (int i = 0; i < s_library.count(); ++i) {
+    const uint32_t ms = probeWavDurationMs(s_library[i]);
+    if (ms > 0) {
+      const uint32_t secs = (ms + 500u) / 1000u;
+      snprintf(s_durations[i], sizeof(s_durations[i]), "%lu:%02lu",
+               (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
+    } else {
+      s_durations[i][0] = '\0';
+    }
+  }
+}
+
 static int browserRowCount() {
   return s_library.count() > 0 ? s_library.count() + 1 : 0;
 }
@@ -321,7 +393,7 @@ static int deleteRowCount() {
 }
 
 static int browserSelectedFileIndex() {
-  return s_browser.selected > 0 ? s_browser.selected - 1 : -1;
+  return (s_browser.selected >= 0 && s_browser.selected < s_library.count()) ? s_browser.selected : -1;
 }
 
 static int deleteSelectedFileIndex() {
@@ -354,73 +426,94 @@ static void syncBrowserSelectionToFileIndex() {
   if (s_browseIdx < 0) s_browseIdx = 0;
   if (s_browseIdx >= s_library.count()) s_browseIdx = s_library.count() - 1;
   s_browser.totalItems = browserRowCount();
-  s_browser.selected = s_browseIdx + 1;
+  s_browser.selected = s_browseIdx;
+  s_browser.visibleRows = 4;
   s_browser.clampScroll();
 }
 
 static ui::ListItem browserItemFn(int idx, void*) {
   static char s_name[48];
+  ui::ListItem item;
   if (s_sub == DELETE_SELECT) {
     if (idx == 0) {
       const int count = markedCount();
-      snprintf(s_name, sizeof(s_name), "Delete selected (%d)", count);
+      snprintf(s_name, sizeof(s_name), "Delete (%d)", count);
+      item.label = s_name;
+      item.icon = assets::settings_icons::kDeleteStill;
+      item.spinColor = ui::icon_motion::color::kRed;
+      item.opensScreen = false;
+      item.fg = count > 0 ? kUiFg : kUiMuted;
     } else if (idx == 1) {
       strlcpy(s_name, allMarked() ? "Clear all" : "Select all", sizeof(s_name));
+      item.label = s_name;
+      item.icon = assets::settings_icons::kCheckStill;
+      item.spinColor = ui::icon_motion::color::kGreen;
+      item.opensScreen = false;
+      item.fg = kUiFg;
     } else {
       const int fileIdx = idx - 2;
-      char name[40];
-      s_library.name(fileIdx, name, sizeof(name));
-      snprintf(s_name, sizeof(s_name), "%c %s", s_deleteMarked[fileIdx] ? '*' : ' ', name);
+      s_library.name(fileIdx, s_name, sizeof(s_name));
+      item.label = s_name;
+      item.icon = assets::menu_extra_icons::kWaveform;
+      item.spinColor = ui::icon_motion::color::kYellow;
+      item.iconSize = 20;
+      item.opensScreen = false;
+      item.choice = true;
+      item.checked = s_deleteMarked[fileIdx];
+      item.fg = kUiFg;
     }
   } else {
-    if (idx == 0) {
-      strlcpy(s_name, "Delete recordings", sizeof(s_name));
+    if (idx < s_library.count()) {
+      s_library.name(idx, s_name, sizeof(s_name));
+      item.label = s_name;
+      item.icon = assets::menu_extra_icons::kWaveform;
+      item.spinColor = ui::icon_motion::color::kYellow;
+      item.iconSize = 20;
+      item.value = s_durations[idx][0] ? s_durations[idx] : nullptr;
+      item.opensScreen = true;
+      item.fg = kUiFg;
     } else {
-      s_library.name(idx - 1, s_name, sizeof(s_name));
+      strlcpy(s_name, "Delete recordings", sizeof(s_name));
+      item.label = s_name;
+      item.icon = assets::settings_icons::kDeleteStill;
+      item.spinColor = ui::icon_motion::color::kRed;
+      item.opensScreen = true;
+      item.fg = kUiFg;
     }
   }
-  ui::ListItem item;
-  item.label = s_name;
-  item.opensScreen = s_sub != DELETE_SELECT;
-  item.choice = s_sub == DELETE_SELECT && idx >= 2;
-  item.checked = item.choice && s_deleteMarked[idx - 2];
-  item.fg = (idx == 0) ? TFT_ORANGE : kUiFg;
   return item;
 }
 
 static void buildBrowserScene(ui::scene::Scene& scene, int16_t width, int16_t height) {
   scene.clear();
   ui::scene::Builder b(scene, width, height);
-  b.clearContent(kUiBg);
   if (s_sub == CONFIRM_DELETE) {
+    b.clearContent(kUiBg);
     const int count = markedCount();
     char msg[112];
     snprintf(msg,sizeof(msg),"Delete %d selected recording%s? This cannot be undone.",count,count==1?"":"s");
     ui::kami_message::message(scene,width,height,"recordings.delete",msg);
     ui::morning_style::footer(scene,width,height,"B: Yes",ui::morning_style::Icon::Cancel,"A: Back",ui::morning_style::Icon::Retry);
-  } else if (s_sub == DELETE_SELECT) {
-    if (s_library.count() == 0) {
-      b.emptyState("recordings.empty", "No playable recordings");
-
-    } else {
-      s_browser.totalItems = deleteRowCount();
-      s_browser.clampScroll();
-      s_browser.buildScene(scene, 0, kSystemStatusBarH, width,
-                           height - kSystemStatusBarH - 8,
-                           browserItemFn, nullptr,
-                           kUiSelBg, kUiSelFg, kUiBg, kUiMuted, kUiFg);
-
-    }
   } else if (s_library.count() == 0) {
-    b.emptyState("recordings.empty", "No playable recordings");
-  } else {
-    s_browser.totalItems = browserRowCount();
+    ui::menu_confirm::Rows rows = {};
+    rows[1] = ui::menu_confirm::Row::helper("No playable recordings");
+    ui::menu_confirm::buildScene(scene, "recordings.empty", width, height, rows);
+  } else if (s_sub == DELETE_SELECT) {
+    scene.addRect("recordings.bg", {0, 0, width, height}, kUiBg, 0, 0);
+    s_browser.totalItems = deleteRowCount();
+    s_browser.visibleRows = 4;
     s_browser.clampScroll();
-    s_browser.buildScene(scene, 0, kSystemStatusBarH, width,
-                         height - kSystemStatusBarH - 8,
+    s_browser.buildScene(scene, 0, 0, width, height,
                          browserItemFn, nullptr,
                          kUiSelBg, kUiSelFg, kUiBg, kUiMuted, kUiFg);
-
+  } else {
+    scene.addRect("recordings.bg", {0, 0, width, height}, kUiBg, 0, 0);
+    s_browser.totalItems = browserRowCount();
+    s_browser.visibleRows = 4;
+    s_browser.clampScroll();
+    s_browser.buildScene(scene, 0, 0, width, height,
+                         browserItemFn, nullptr,
+                         kUiSelBg, kUiSelFg, kUiBg, kUiMuted, kUiFg);
   }
   ui::scene::applySourceLayout(scene, "recordings", "browser");
 }
@@ -457,6 +550,7 @@ static void enterDeleteSelectMode() {
   s_browser.totalItems = deleteRowCount();
   s_browser.selected = 0;
   s_browser.scrollFirst = 0;
+  s_menuState = ui::menu_list::State{};
   setSubState(DELETE_SELECT);
   s_browserNeedsRedraw = true;
   hal::display::markAllDirty();
@@ -475,6 +569,7 @@ static void cancelDeleteMode() {
   s_deleteTarget = DELETE_NONE;
   setSubState(BROWSER);
   syncBrowserSelectionToFileIndex();
+  s_menuState = ui::menu_list::State{};
   s_browserNeedsRedraw = true;
   hal::display::markAllDirty();
 }
@@ -482,6 +577,7 @@ static void cancelDeleteMode() {
 static void cancelDelete() {
   s_deleteTarget = DELETE_NONE;
   setSubState(DELETE_SELECT);
+  s_menuState = ui::menu_list::State{};
   s_browserNeedsRedraw = true;
   hal::display::markAllDirty();
 }
@@ -501,13 +597,14 @@ static void deleteMarkedRecordings() {
   Serial.printf("[recordings] Delete selected: requested=%d removed=%d missing=%d queue=%d failed=%d\n",
                 result.requested, result.removed, result.missing,
                 result.queueRemoved, result.failed);
-  s_library.load();
+  loadLibraryAndDurations();
   s_browseIdx = 0;
   s_trackIdx = -1;
   clearDeleteMarks();
   s_deleteTarget = DELETE_NONE;
   setSubState(BROWSER);
   syncBrowserSelectionToFileIndex();
+  s_menuState = ui::menu_list::State{};
   s_browserNeedsRedraw = true;
   hal::display::markAllDirty();
 }
@@ -543,7 +640,7 @@ static bool startTrack(int trackIdx) {
     return false;
   }
   s_browseIdx = trackIdx;
-  s_browser.selected = trackIdx + 1;
+  s_browser.selected = trackIdx;
   s_lastProgressMs = 0;
   showNowPlaying();
   return true;
@@ -612,7 +709,7 @@ static void handleTrackEnded() {
 
 static void prepareBrowserWorkflow() {
   setSubState(BROWSER);
-  s_library.load();
+  loadLibraryAndDurations();
 }
 
 static void appResume() {
@@ -626,8 +723,9 @@ static void appEnter() {
   s_deleteTarget = DELETE_NONE;
   clearDeleteMarks();
   s_browseIdx = 0;
-  s_browser.selected = 1;
+  s_browser.selected = 0;
   s_browser.scrollFirst = 0;
+  s_menuState = ui::menu_list::State{};
   memset(s_visHeight, 0, sizeof(s_visHeight));
   s_visLastMs = s_lastProgressMs = 0;
 
@@ -646,6 +744,8 @@ static void appExit() {
 void tick() {
   uint32_t now = millis();
   if (s_sub != PLAYING) return;
+  finishFirstFrame();
+  if (s_firstFrame != FirstFrame::Done) return;
 
   if (s_player.consumeWantsNextTrack()) {
     Serial.printf("[recordings] EOT -> %s\n", playModeName());
@@ -672,6 +772,7 @@ void tick() {
 
 void onInput(hal::input::InputEvent ev) {
   using ET = hal::input::EventType;
+  finishFirstFrame();
 
   if (ev.type == ET::Scroll && ev.delta != 0) {
     if (s_sub == BROWSER && s_library.count() > 0) {
@@ -756,7 +857,27 @@ void onInput(hal::input::InputEvent ev) {
 }
 
 void onDraw(TFT_eSprite& canvas) {
-  if (s_sub == PLAYING || !s_browserNeedsRedraw) return;
+  if (s_sub == PLAYING) return;
+  if (s_sub == BROWSER || s_sub == DELETE_SELECT) {
+    if (s_library.count() == 0) {
+      if (!s_browserNeedsRedraw) return;
+      ui::menu_confirm::Rows rows = {};
+      rows[1] = ui::menu_confirm::Row::helper("No playable recordings");
+      ui::menu_confirm::draw(canvas, rows);
+      hal::display::markAllDirty();
+      s_browserNeedsRedraw = false;
+      return;
+    }
+    s_browser.totalItems = (s_sub == DELETE_SELECT) ? deleteRowCount() : browserRowCount();
+    if (const auto band = s_menuState.draw(canvas, s_browser,
+            [](int i) { return browserItemFn(i, nullptr); },
+            millis(), s_browserNeedsRedraw)) {
+      hal::display::markDirtyRect(0, band.y0, 280, band.y1 - band.y0);
+    }
+    s_browserNeedsRedraw = false;
+    return;
+  }
+  if (!s_browserNeedsRedraw) return;
   drawBrowser(canvas);
 }
 
@@ -781,13 +902,21 @@ bool onChord() {
 
 static void enterBrowserScreen() {
   syncBrowserSelectionToFileIndex();
+  s_menuState = ui::menu_list::State{};
   s_browserNeedsRedraw = true;
   hal::display::markAllDirty();
 }
 
 static void enterNowPlayingScreen() {
   setSubState(PLAYING);
+  if (s_firstFrame != FirstFrame::Done) s_firstFrame = FirstFrame::Composing;
   drawNowPlaying();
+  if (s_firstFrame != FirstFrame::Done) hal::display::markAllDirty();
+}
+
+// Runs only while the first frame is still in the framebuffer.
+static void nowPlayingComposed(TFT_eSprite&) {
+  if (s_firstFrame == FirstFrame::Composing) s_firstFrame = FirstFrame::Drawn;
 }
 
 static void screenTick(uint32_t) {
@@ -814,7 +943,7 @@ const ::scene::Screen kScreenAudioRecordingsNowPlaying = {
     screenTick,
     onInput,
     onChord,
-    nullptr,
+    nowPlayingComposed,
     "now-playing",
     buildNowPlayingScene,
     &screen_chrome_layout::kMusicNowPlayingTopBarColor,
@@ -843,6 +972,9 @@ static const ::scene::Screen* const kScreens[] = {
 };
 
 static AppPresentation presentationPolicy() {
+    if (s_sub == BROWSER || s_sub == DELETE_SELECT) {
+        return {true, true, AppPresentation::StatusBar::Hidden};
+    }
     return {false, false, AppPresentation::StatusBar::DirectWhenOptimized};
 }
 static core::health::RuntimePolicy runtimePolicy() {

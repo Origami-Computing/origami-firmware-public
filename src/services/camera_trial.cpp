@@ -2,7 +2,6 @@
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 #include <Arduino.h>
 #include <esp_camera.h>
-#include <SD.h>
 #include "hal/hal_bus.h"
 #include "hal/hal_sd.h"
 
@@ -96,8 +95,8 @@ bool SettleTrial::finish(bool restored) {
            (unsigned long)(writeDoneMs - readyMs), width, height, (unsigned)bytes,
            saved ? 1 : 0, restored ? 1 : 0, path);
   hal::bus::lockSpi();
-  const bool newManifest = !SD.exists(manifestPath);
-  File manifest = SD.open(manifestPath, FILE_APPEND);
+  const bool newManifest = !hal::sd::existsLocked(manifestPath);
+  File manifest = hal::sd::openLocked(manifestPath, FILE_APPEND);
   bool manifestOk = (bool)manifest;
   if (manifest) {
     if (newManifest) manifestOk = manifest.println(header) == strlen(header) + 2;

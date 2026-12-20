@@ -149,7 +149,8 @@ void VideoRecording::write() {
         frames_.store(++count);
         byteTail_.store(slot.end);
         tail_.store(tail + 1); // Slot can now be reused by producer.
-        if (count == kMaxFrames || lastAt - firstAt >= kMaxDurationMs || movieBytes >= 256u * 1024 * 1024) break;
+        if (count == kMaxFrames || lastAt - firstAt >= kMaxDurationMs ||
+            finishedBytes(core::avi::kHeaderBytes, movieBytes + core::avi::chunkBytes(kFrameBytes), count + 1) > kMaxFileBytes) break;
     }
     state_.store(State::Finishing);
     if (ok && count) {

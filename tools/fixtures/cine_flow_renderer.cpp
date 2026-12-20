@@ -85,9 +85,9 @@ struct Box {
 struct Node {
   Box rect;
   std::string text;
-  uint16_t fg = 0, bg = 0;
+  uint16_t fg = 0, bg = 0, bgColor = 0;
   unsigned size = 1, radius = 0;
-  bool label = false, bitmapTransparent = false, scrollOnFocus = false;
+  bool label = false, bitmapTransparent = false, scrollOnFocus = false, smoothFill = false;
   TextAlign align = TextAlign::TopLeft;
 };
 struct Scene {
@@ -241,8 +241,8 @@ int main(int argc, char **argv) {
       ui::scene::Scene scene;
       build(scene, 280, 240);
       scene.render(c);
-      ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0,
-                        0xffff);
+      ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false,
+                        0, 0, 0, 255, 0xffff);
       std::string id = selected == 0   ? "settings-ss"
                        : selected == 1 ? "settings-color"
                                        : "settings-back";
@@ -256,8 +256,8 @@ int main(int argc, char **argv) {
     ui::scene::Scene scene;
     build(scene, 280, 240);
     scene.render(c);
-    ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0,
-                      0xffff);
+    ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false,
+                      0, 0, 0, 255, 0xffff);
     c.save(out + (state == View::Opening ? "/preparing.ppm" : "/error.ppm"));
   }
   Canvas splash;
@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
   centered("Opening", mid - 36, 1, kUiMuted);
   centered("Camera", mid - 6, 3, kUiFg);
   centered("...", mid + 28, 1, kUiAccent);
-  ui::drawBarGlyphs(splash, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0,
-                    0xffff);
+  ui::drawBarGlyphs(splash, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false,
+                    0, 0, 0, 255, 0xffff);
   splash.save(out + "/opening.ppm");
 }

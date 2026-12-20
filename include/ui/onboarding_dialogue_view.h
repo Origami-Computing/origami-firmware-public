@@ -65,7 +65,7 @@ template<class C> void websiteArrow(C& c,unsigned ms,int shift){
  c.fillRect(87,204,16,3,ink);c.fillRect(100,204,3,18,ink);
  for(int i=0;i<7;++i){c.fillRect(94+i,215+i,3,3,ink);c.fillRect(106-i,215+i,3,3,ink);}
 }
-template<class C> void websiteContent(C& c,unsigned ms,unsigned scroll,int shiftOverride=-1){
+template<class C> void websiteContent(C& c,unsigned ms,unsigned scroll,int shiftOverride=-1,bool staging=core::release_policy::stagingBuild){
  const unsigned position=scroll==999?0:std::min(scroll,kWebsiteScrollMax);
  // Seven wheel steps retain the exact full-QR endpoint, with intermediate views.
  const int shift=shiftOverride<0?websiteShift(position):shiftOverride;
@@ -80,9 +80,9 @@ template<class C> void websiteContent(C& c,unsigned ms,unsigned scroll,int shift
  // The entire 29-module code plus four-module white border fits at 4px/module.
  // Draw exact modules, without bitmap scaling or antialiasing QR edges.
  content.fillRect(64,240-shift,148,148,kUiBg);
- if(core::release_policy::stagingBuild){
+ if(!core::release_policy::productionOnly&&staging){
   uint8_t temporary[qrcodegen_BUFFER_LEN_FOR_VERSION(6)],qr[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
-  if(qrcodegen_encodeText(assets::onboarding_website::kUrl,temporary,qr,qrcodegen_Ecc_LOW,2,6,qrcodegen_Mask_AUTO,true)){
+  if(qrcodegen_encodeText(KAMI_STAGING_ONBOARDING_WEB_URL,temporary,qr,qrcodegen_Ecc_LOW,2,6,qrcodegen_Mask_AUTO,true)){
    const int size=qrcodegen_getSize(qr),module=148/(size+8),x0=(280-size*module)/2;
    for(int y=0;y<size;++y)for(int x=0;x<size;++x)if(qrcodegen_getModule(qr,x,y))content.fillRect(x0+module*x,256+module*y-shift,module,module,kUiFg);
   }
@@ -93,7 +93,7 @@ template<class C> void websiteContent(C& c,unsigned ms,unsigned scroll,int shift
  websiteArrow(c,ms,shift);
 }
 
-template<class C> void dialogue(C& c,unsigned page,unsigned ms,unsigned scroll=999,bool automaticScanner=false,int websiteShiftOverride=-1){
+template<class C> void dialogue(C& c,unsigned page,unsigned ms,unsigned scroll=999,bool automaticScanner=false,int websiteShiftOverride=-1,bool staging=core::release_policy::stagingBuild){
  c.fillRect(0,0,280,240,kUiBg);
  ui::pixel_dialogue::draw(c,{kDialogueX,kDialogueY,kDialogueW,(page==8||page==9)?162:104},kUiDialogueBorder,kUiDialogueFill);
  speechCorner(c,kDialogueX,kDialogueY);
@@ -101,7 +101,7 @@ template<class C> void dialogue(C& c,unsigned page,unsigned ms,unsigned scroll=9
  ui::raster::mask(c,assets::kami_dialogue::kEyes,kMiniEyeX+4,kMiniEyeY+7,16,10,kUiFg,kRed);
  if(page!=28)arrows(c,hasBack(page),true,page==9&&!automaticScanner);
  if(page==9&&!automaticScanner)qrIcon(c);
- if(page==8){websiteContent(c,ms,scroll,websiteShiftOverride);return;}
+ if(page==8){websiteContent(c,ms,scroll,websiteShiftOverride,staging);return;}
  textViewport(c,copy(page),ms<450?0:(ms-450)/kCharacterMs,scroll,38,88,page==9?6:4);
  if(page==9&&automaticScanner)return;
  if(ms<ready(page)){

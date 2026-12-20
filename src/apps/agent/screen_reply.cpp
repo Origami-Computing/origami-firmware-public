@@ -15,6 +15,8 @@
 #include "core/str_utils.h"
 #include "hal/hal_input.h"
 #include "ui/agent_conversation.h"
+#include "ui/kami_reply_renderer.h"
+#include "ui/reply_renderer.h"
 
 namespace apps {
 namespace agent {
@@ -31,6 +33,7 @@ void scheduleNextMiniBlink(AgentState& s, uint32_t nowMs) {
 
 void onEnter(AgentState& s) {
     render::computeDialogueLayout(s);
+    ui::resetReplyRenderState();
     if(s.restoringReply){
         s.restoringReply=false;s.followReply=false;s.viewInit=false;s.replyDoneCue=true;
         s.miniEyesOpen=true;scheduleNextMiniBlink(s,millis());
@@ -79,10 +82,26 @@ void onTick(AgentState& s, uint32_t nowMs) {
 
 // ── Scroll helpers ──────────────────────────────────────────────────────────
 
+int measureSegmentLines(const AgentState& s, const char* text) {
+    if (!text || !text[0] || s.agentTextW <= 0) return 0;
+    ui::ReplyModel model{};
+    model.kind            = render::typewriterInProgress(s) ? ui::ReplyKind::Streaming
+                                                            : ui::ReplyKind::Answer;
+    model.streamingActive = (model.kind == ui::ReplyKind::Streaming);
+    model.bodyText        = text;
+    model.revision        = s.replyRevision;
+    const int16_t px = ui::replyRenderer()->measureHeight(model, (int16_t)s.agentTextW);
+    if (px <= 0) return 0;
+    const int pitch = s.agentLineH > 0 ? s.agentLineH : ui::agent_conversation::pitch;
+    return (px + pitch - 1) / pitch;
+}
+
 bool scrollByLines(AgentState& s, int delta) {
     if(s.documentVisible && s.documentText) {
-        const int maximum=std::max(0,ui::agent_conversation::count(s.documentText)-4);
-        s.documentScroll=std::max(0,std::min(maximum,s.documentScroll+delta));
+        const int maximum=std::max(0,ui::agent_conversation::count(s.documentText)-ui::agent_conversation::documentRows(false));
+        const int next=std::max(0,std::min(maximum,s.documentScroll+delta));
+        (void)ui::replyRenderer()->handleScroll((int16_t)delta);
+        s.documentScroll=next;
         render::paintReplyText(s);return true;
     }
     if (delta == 0)                       return false;
@@ -90,16 +109,15 @@ bool scrollByLines(AgentState& s, int delta) {
     if (s.conv.segmentCount() <= 0)        return false;
     if (!s.conv.ensure())                  return false;
 
-    // Compute the highest valid scrollLines value for the current segment.
-    // (Was a `bounds` lambda when scroll could span segments; we only need the
-    // current segment's maxStart now.)
+    // Compute the highest valid scrollLines value for the current segment via
+    // the active IReplyRenderer so swapped renderers control layout metrics.
     int maxStart = 0;
     if (s.msgIndex >= 0 && s.msgIndex < s.conv.segmentCount()) {
         const char* seg = s.conv.segment(s.msgIndex);
         if (seg && seg[0]) {
             core::str::utf8LossyToAscii(seg, s.conv.wrapScratch(),
                                         s.conv.wrapScratchSize());
-            const int n = ui::agent_conversation::count(s.conv.wrapScratch());
+            const int n = measureSegmentLines(s, s.conv.wrapScratch());
             maxStart = (n > s.agentMaxLines) ? (n - s.agentMaxLines) : 0;
         }
     }
@@ -113,6 +131,7 @@ bool scrollByLines(AgentState& s, int delta) {
     s.followReply=ns==maxStart;
     if (ns == s.scrollLines) return false;
     s.scrollLines = ns;
+    (void)ui::replyRenderer()->handleScroll((int16_t)delta);
     render::snapTypewriterToView(s);
     render::paintReplyText(s);
     return true;
@@ -147,22 +166,25 @@ void onInput(AgentState& s, hal::input::InputEvent ev) {
         s.documentVisible=false;render::paintReplyShell(s);return;
     }
     if (ev.type == ET::ButtonA_Tap) {
-        // A goes BACK through segments. On the first segment there is nothing
-        // to go back to, so fall through to the legacy "A exits" gesture.
-        if (s.msgIndex > 0) {
+        // During onboarding Talk, A exits immediately to Home from any segment.
+        // Otherwise A goes BACK through segments and exits on the first segment.
+        if (s.onboardingTalk || s.msgIndex == 0) {
+            flow::returnToHome();
+        } else {
             s.msgIndex--;
             s.scrollLines = 0;
             s.followReply=false;
             render::snapTypewriterToView(s);
             render::paintReplyText(s);
-        } else {
-            flow::returnToHome();
         }
         return;
     }
     if (ev.type == ET::ButtonB_Tap) {
+        // B is Next, then Exit on the last of several pages once Kami has
+        // finished sending. One page: B has no label and does nothing.
+        // Onboarding Talk keeps its own "Press A to continue" contract.
         if (advancePage(s)) return;
-        flow::returnToHome();
+        if (s.onboardingTalk || (s.conv.segmentCount() > 1 && !flow::isSessionActive())) flow::returnToHome();
         return;
     }
 }

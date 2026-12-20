@@ -8,7 +8,6 @@
 #include "core/board_time.h"
 #include "core/menu_config.h"
 #include "hal/hal_io.h"
-#include "services/morning_quote.h"
 
 #include <Arduino.h>
 #include <ctype.h>
@@ -35,8 +34,15 @@ struct QEntry {
   char     msg[128];
 };
 
-static QEntry s_q[AUTOMATION_QUEUE_MAX];
-static services::recipe_alerts::Queue s_recipes;
+#ifdef ESP_PLATFORM
+#include <esp_attr.h>
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
+
+static EXT_RAM_BSS_ATTR QEntry s_q[AUTOMATION_QUEUE_MAX];
+static EXT_RAM_BSS_ATTR services::recipe_alerts::Queue s_recipes;
 static bool s_recipeEnabled = false;
 static bool s_alert_recipe = false;
 static int    s_q_count = 0;
@@ -60,6 +66,18 @@ static bool s_ota_pending = false;
 static uint32_t s_effect_phase_ms = 0;
 static bool     s_user_activity_pulse = false;
 static bool     s_morning_routine_pending = false;
+static MorningRingHook     s_on_morning_ring = nullptr;
+static MorningCompleteHook s_on_morning_complete = nullptr;
+
+void setMorningHooks(MorningRingHook onRing, MorningCompleteHook onComplete) {
+  s_on_morning_ring = onRing;
+  s_on_morning_complete = onComplete;
+}
+
+static void notifyMorningComplete() {
+  s_morning_routine_pending = true;
+  if (s_on_morning_complete) s_on_morning_complete();
+}
 
 // ---------------------------------------------------------------------------
 // Time / queue
@@ -116,7 +134,7 @@ static void startAlert(const QEntry& e) {
   if (e.kind == AlertKind::Morning) {
     s_morning_entry = e;
     s_morning.start(millis());
-    services::morning_quote::requestForEpoch(e.fire_at > 0 ? e.fire_at : ::time(nullptr));
+    if (s_on_morning_ring) s_on_morning_ring(e.fire_at > 0 ? e.fire_at : ::time(nullptr));
     Serial.println("[morning] ringing");
   }
   strlcpy(s_alert_msg, e.msg, sizeof(s_alert_msg));
@@ -181,7 +199,7 @@ static void dismissAlert() {
   }
   if (s_morning.phase == core::morning_alarm::Phase::Greeting && !s_alert_active) {
     s_morning.phase = core::morning_alarm::Phase::Idle;
-    s_morning_routine_pending = true;
+    notifyMorningComplete();
     s_user_activity_pulse = true;
     return;
   }
@@ -421,7 +439,7 @@ void service(uint32_t millis_now) {
   s_morning.tick(millis_now, s_alert_active);
   if (previousPhase == core::morning_alarm::Phase::Greeting &&
       s_morning.phase == core::morning_alarm::Phase::Idle) {
-    s_morning_routine_pending = true;
+    notifyMorningComplete();
     Serial.println("[morning] routine requested");
   }
   if (previousPhase == core::morning_alarm::Phase::Sleeping &&

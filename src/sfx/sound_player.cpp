@@ -7,14 +7,22 @@ void initSoundPlayer(SoundPlayer& n) {
     n.repeating = false;
     n.repeatGapMs = 0;
     n.repeatAtMs = 0;
+    n.lastPumpMs = 0;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     n.startedCount = n.completedCount = n.renderedFrames = 0;
 #endif
 }
 
 void SoundPlayer::playFromDef(const SfxDef& def, uint32_t now) {
+    if (sfx::scaledVolumeBasisPoints() <= 0) {
+        playing = false;
+        voice.stop();
+        if (repeating) repeatAtMs = now + repeatGapMs;
+        return;
+    }
     const uint16_t durMs = (uint16_t)(def.duration * 1000.f + 0.5f);
     playing = true;
+    lastPumpMs = 0;
     voice.start(def);
     if (!sfx::beginPlaybackSession()) {
         playing = false;
@@ -37,6 +45,7 @@ void SoundPlayer::repeatFromDef(const SfxDef& def, uint16_t gapMs, uint32_t now)
 void SoundPlayer::stop() {
     playing = false;
     repeating = false;
+    lastPumpMs = 0;
     voice.stop();
 }
 
@@ -47,9 +56,16 @@ void SoundPlayer::service(uint32_t now) {
         }
         return;
     }
-    // Prime two chunks on a new sound. Combined with the low-rate DMA profile,
-    // this puts 35-46 ms ahead of the speaker before the UI draws the alert.
-    const uint8_t chunks = voice.pos == 0 ? 2 : 1;
+    // Prime two chunks (46.4 ms) on a new sound; on subsequent passes, catch up
+    // when display flushes or I2C work delayed service past one 23.2 ms chunk
+    // so the 4x256 low-rate I2S DMA ring never starves.
+    uint8_t chunks = 1;
+    if (voice.pos == 0) {
+        chunks = 2;
+    } else if (lastPumpMs != 0 && (int32_t)(now - lastPumpMs) >= 23) {
+        const uint32_t behind = (uint32_t)(now - lastPumpMs) / 23u;
+        chunks = behind >= 2u ? 3 : 2;
+    }
     for (uint8_t chunk = 0; chunk < chunks; ++chunk) {
         const int previousPosition = voice.pos;
         const bool more = voice.pump();
@@ -60,10 +76,12 @@ void SoundPlayer::service(uint32_t now) {
         (void)previousPosition;
 #endif
         if (more) {
+            lastPumpMs = now ? now : 1u;
             sfx::notePlaybackActivity(millis() + 8000u);
             continue;
         }
         playing = false;
+        lastPumpMs = 0;
         if (repeating) repeatAtMs = now + repeatGapMs;
         return;
     }

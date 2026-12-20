@@ -35,7 +35,7 @@ namespace hal {namespace input {
 enum class EventType {Scroll,ButtonA_Tap,ButtonB_Tap,ButtonC_Tap,ButtonA_Release,ButtonB_Release};
 struct InputEvent {EventType type;int delta=0;};bool a=false,b=false;bool buttonADown(){return a;}bool buttonBDown(){return b;}uint32_t heldMs=0;bool chordDown(){return a&&b;}uint32_t chordHeldMs(){return heldMs;}
 }}
-namespace render {bool scrollListeningReply(AgentState&,int){return false;}}
+namespace render {bool scrollListeningReply(AgentState&,int){return false;}int pages=0;bool nextListeningPage(AgentState&){++pages;return true;}}
 void returnToHome(){++homes;s_state.handsFree=s_state.handsFreeReady=false;s_state.stage=Stage::Eyes;s_state.continuous=false;}
 void finishRecording(){++ends;}
 namespace flow {using ::returnToHome;using ::finishRecording;void leaveAgentMode();bool takeTapAsAgentMode(uint32_t);}
@@ -74,6 +74,8 @@ int main(){
  assert(services::vibration::pulses==2&&!services::agent_speech::allowed);
  // Agent mode input: C and releases do nothing; A closes a document first, then leaves.
  onInput(s_state,{ET::ButtonC_Tap});onInput(s_state,{ET::ButtonA_Release});assert(homes==0&&ends==0);
+ // B shows the next page of Kami's answer; it never leaves agent mode.
+ onInput(s_state,{ET::ButtonB_Tap});assert(render::pages==1&&homes==0&&s_state.stage==Stage::Recording);
  s_state.documentVisible=true;s_state.documentId[0]='x';onInput(s_state,{ET::ButtonA_Tap});
  assert(closed==1&&!s_state.documentVisible&&homes==0);
  speakerFree=false;onInput(s_state,{ET::ButtonA_Tap});assert(homes==1&&s_state.stage==Stage::Eyes);
@@ -110,4 +112,4 @@ with tempfile.TemporaryDirectory() as directory:
     p = Path(directory); (p/'test.cpp').write_text(code)
     subprocess.run(['c++','-I'+str(root/'include'),'-std=c++17','-fsanitize=address,undefined',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)
-print('PASS A+B gesture: mic opens on press with start held; hold releases push-to-talk, tap converts the same session to agent mode; agent-mode exit by A/A+B/silence; cues wait for the mic; guards')
+print('PASS A+B gesture: mic opens on press with start held; hold releases push-to-talk, tap converts the same session to agent mode; B pages in agent mode; agent-mode exit by A/A+B/silence; cues wait for the mic; guards')

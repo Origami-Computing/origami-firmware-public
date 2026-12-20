@@ -27,13 +27,14 @@ inline bool parse(const char* text, Download& out) {
 // Protocol 2 pins package bytes while retaining the original URL-scoped install
 // identity. Only our exact builder endpoint and UUID query have this meaning;
 // arbitrary origins, paths and query parameters remain distinct identities.
-inline bool identityUrl(const char* url, char (&out)[192]) {
-    if(!url)return false;const size_t n=strnlen(url,sizeof(out));
+inline bool identityUrl(const char* url, char (&out)[192], const char* storeBaseUrl = KAMI_APP_STORE_URL) {
+    if(!url||!storeBaseUrl)return false;const size_t n=strnlen(url,sizeof(out));
     if(!n||n>=sizeof(out))return false;
     memcpy(out,url,n+1);
-    static const char prefix[]=KAMI_APP_STORE_URL "/api/app-store/builder-";
-    if(strncmp(url,prefix,sizeof(prefix)-1))return true;
-    const char* code=url+sizeof(prefix)-1;
+    const size_t baseLen=strlen(storeBaseUrl);
+    static const char pathPrefix[]="/api/app-store/builder-";
+    if(strncmp(url,storeBaseUrl,baseLen)||strncmp(url+baseLen,pathPrefix,sizeof(pathPrefix)-1))return true;
+    const char* code=url+baseLen+sizeof(pathPrefix)-1;
     if(strlen(code)<6||code[0]<'2'||code[0]>'9')return true;
     for(unsigned i=1;i<6;++i)if(code[i]<'0'||code[i]>'9')return true;
     static const char suffix[]="/package.kapp?v=";

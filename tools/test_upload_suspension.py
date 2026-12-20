@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess,tempfile,sys
 ROOT=Path(__file__).resolve().parents[1]
-assert 'services::uploads::tick();\n                services::background_network::tick();' in (ROOT/'src/services.cpp').read_text()
+assert 'services::uploads::tick();\n            services::background_network::tick();' in (ROOT/'src/services.cpp').read_text()
 with tempfile.TemporaryDirectory() as directory:
     root=Path(directory)
     def write(name,text):
@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as directory:
     write('Arduino.h', '#pragma once\n#include <stdint.h>\n#include "upload_queue.h"\nuint32_t millis();')
     write('freertos/FreeRTOS.h', '#pragma once\n#define pdMS_TO_TICKS(x) (x)')
     write('freertos/task.h', '#pragma once\n#include <stdint.h>\nusing TaskHandle_t=void*;\nTaskHandle_t xTaskGetCurrentTaskHandle();\nvoid vTaskDelay(uint32_t);')
-    write('core/memory.h', '#pragma once\n#include <cstddef>\nnamespace core {namespace memory {struct Snapshot {size_t dramFree,dramLargest;};inline Snapshot snapshot(){return {65536,32768};}}}')
+    write('core/memory.h', '#pragma once\n#include <cstddef>\nnamespace core {namespace memory {struct Snapshot {size_t dramFree,dramLargest,dmaFree,dmaLargest;};inline Snapshot snapshot(){return {65536,32768,32768,16384};}}}')
     write('core/watchdog.h', 'namespace core {namespace watchdog {void feed();}}')
     write('upload_queue.h',r'''#pragma once
 #include <stdint.h>
@@ -18,21 +18,31 @@ struct Logger {void println(const char*){} template<class... T> void printf(cons
 extern int queueTicks;
 struct UploadQueue {
  enum class NetworkAdmission : uint8_t {Acquired,Busy,LowMemory};
- void retryAccountWaits(){}
+ void cleanVideoRecords(uint32_t){}
  void setNetworkCoordinator(NetworkAdmission(*)(uint32_t),void(*)());
- bool init();void tick(){++queueTicks;}bool workerRunning();void requestStopForVoice();bool stopWorkerForVoice(uint32_t);bool resumeWorker();
+ bool init();void tick(){++queueTicks;}bool hasWorkReady(){return false;}bool stepUpload(){return false;}bool workerRunning();void requestStopForVoice();bool stopWorkerForVoice(uint32_t);bool resumeWorker();
+ bool videoWorkWaiting(){return false;}
+ void setVideosHeld(bool){} void setPhoneRoute(bool){} void setTestFixturesOnly(bool){}
 };''')
+    # Routing (5c/D3) collaborators of uploads.cpp: no phone, no hotspot, Wi-Fi up.
+    write('services/phone_link.h','#pragma once\nnamespace services {namespace phone_link {inline bool connected(){return false;} inline bool agentRelayCapable(){return false;}}}')
+    write('services/video_hotspot.h','#pragma once\nnamespace services {namespace video_hotspot {inline bool active(){return false;}}}')
+    write('hal/hal_power.h','#pragma once\n#include <stdint.h>\nnamespace hal {namespace power {struct Status {uint8_t battery_percent=100;};inline Status read(){return {};} inline bool externalPowerPresent(const Status&){return true;}}}')
+    write('hal/hal_wifi.h','#pragma once\n#include <stdint.h>\nnamespace hal {namespace wifi {inline bool connected(){return true;} enum class WifiNeed:uint8_t{VideoUpload=1,Ota=2,Setup=4}; inline void setWifiNeeded(WifiNeed,bool){}}}')
     # Suspension is exercised signed in; signed-out gating is covered by test_upload_discovery_admission.py.
     write('core/secrets.h','#pragma once\nnamespace core {namespace secrets {struct BackendConfig {char url[16]="https://x",apiKey[16]="key";};inline BackendConfig backendConfig(){return {};}}}')
     write('services/video_upload_accounts.h','#include <stdint.h>\nnamespace services {namespace video_upload_accounts {inline uint32_t revision(){return 1;}}}')
     write('services/morning_quote.h','#include <stdint.h>\nnamespace services {namespace morning_quote {bool pollPeripheralPause();bool suspendForPeripheralIo(uint32_t);void resumeAfterPeripheralIo();}}')
     write('core/menu_config.h','')
-    write('services/net_poll.h','#include <stdint.h>\nnamespace services {namespace net_poll {bool onboardingRegistrationPriority();void requestStop();bool running();bool stop(uint32_t);bool start();void requestStart();bool startRequested();}}')
+    write('services/net_poll.h','#include <stdint.h>\nnamespace services {namespace net_poll {bool onboardingRegistrationPriority();void requestStop();bool running();bool stop(uint32_t);bool start();void requestStart();bool startRequested();inline bool networkAdmitted(){return true;}}}')
     write('hal/hal_sd.h','namespace hal {namespace sd {bool mounted();}}')
-    write('widgets/sync.h','#include <stdint.h>\n#include <stddef.h>\nnamespace widgets {namespace sync {inline size_t reclaimablePollingStackBytes(){return 10240;}inline bool reclaimPollingStack(uint32_t){return true;}inline void restartPollingIfRequested(){}void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
+    write('widgets/sync.h','#include <stdint.h>\n#include <stddef.h>\nnamespace widgets {namespace sync {void requestPollingPause();bool pollingPaused();bool suspendPolling(uint32_t);void resumePolling();}}')
     write('services/photo_upload_backlog.h','#include "upload_queue.h"\nnamespace services {namespace photo_upload_backlog {inline void tick(UploadQueue&) {}}}')
     write('services/media_upload_index.h','#include "upload_queue.h"\nnamespace services {namespace media_upload_index {inline void tick(UploadQueue&) {}}}')
+    write('services/failed_media.h','#include "upload_queue.h"\nnamespace services {namespace failed_media {inline void tick(UploadQueue&) {}}}')
+    write('services/gallery_receipt.h','#include <stdint.h>\nnamespace services {namespace gallery_receipt {inline bool moveOlderReceipts(uint32_t){return false;}}}')
     write('services/firmware_update.h','namespace services {namespace firmware_update {inline bool noticeInFlight(){return false;}}}')
+    write('services/net_actor.h','#pragma once\n#include <stdint.h>\nnamespace services {namespace net_actor {inline void wake(){} inline void setBackgroundPaused(bool){} inline bool backgroundPauseRequested(){return false;} inline bool backgroundBusy(){return false;} inline bool waitBackgroundQuiesced(uint32_t){return true;}}}')
     write('main.cpp',r'''
 #include "services/uploads.h"
 #include "services/background_network.h"
@@ -194,8 +204,9 @@ int main(int argc,char** argv){using namespace services::uploads;using namespace
  assert(voice.poller==AudioSuspension::Poller::NotRequested && music.poller==AudioSuspension::Poller::NotRequested);
  assert(!suspendForPeripheralIo(30) && trace.empty());}
  assert(readyQueue()==nullptr);
- auto idle=suspendForMusicAudio();assert(idle.uploadsReady&&idle.poller==AudioSuspension::Poller::NotRequested);assert(trace.empty());
- auto absent=suspendForKamiVoice();assert(absent.uploadsReady&&absent.poller==AudioSuspension::Poller::StopPending);
+ // Music audio pauses background work cleanly even before queue init (single net_task actor).
+ auto idle=suspendForMusicAudio();assert(idle.uploadsReady&&idle.poller==AudioSuspension::Poller::Stopped);assert(trace=="n");trace.clear();resumeAfterMusicAudio();trace.clear();
+ auto absent=suspendForKamiVoice();assert(absent.uploadsReady&&absent.poller==AudioSuspension::Poller::Stopped);
  assert(trace=="sw"&&voicePriorityActive());trace.clear();resumeAfterKamiVoice();assert(trace=="W");trace.clear();serviceTick();assert(trace=="N");trace.clear();
  // Voice must never initialize SD or synchronously wait for existing workers.
  mounted=true;initOk=false;assert(suspendForKamiVoice().uploadsReady);assert(trace=="sw");

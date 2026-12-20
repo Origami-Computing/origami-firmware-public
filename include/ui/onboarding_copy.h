@@ -52,5 +52,6 @@ static constexpr const char* nav_congrats = "Congrats, you're all done!";
 static constexpr const char* nav_reminder = "To redo this tutorial, open Menu > Settings > Redo Tutorial.";
 static constexpr const char* nav_talk = "Hold A+B together while speaking to talk to me.";
 static constexpr const char* nav_wheel = "Rotate the scroll wheel\nto open my menu";
-static constexpr const char* leap_caption = "Let's keep going on your phone";
+static constexpr const char* phone_waiting_caption = "Pair your device\nwith the Kami app.";
+static constexpr const char* leap_caption = "Continue onboarding\non your phone";
 }}

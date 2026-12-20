@@ -32,13 +32,15 @@ struct HTTPClient {int length=0;Stream stream;bool alive=true;String encoding;
 #include "services/bounded_http.h"
 #include <cassert>
 uint32_t now=0;
+uint32_t feeds=0, lastFeed=0;
+namespace core { namespace watchdog { void feed(){ ++feeds; lastFeed=now; } } }
 int main(){using services::bounded_http::read;String out;HTTPClient h;
  h.length=4;h.stream.body="abcd";assert(read(h,4,out)&&out.s=="abcd");
  h.length=5;h.stream.body="12345";h.stream.reads=0;assert(!read(h,4,out)&&h.stream.reads==0&&out.length()==0);
  h.length=-1;assert(!read(h,100,out)&&h.stream.reads==0);
  h.length=4;h.encoding="chunked";assert(!read(h,100,out)&&h.stream.reads==0);
  h.encoding="";h.stream.body="ab";h.alive=false;assert(!read(h,100,out)&&out.length()==0);
- h.alive=true;h.stream.stalled=true;now=0;assert(!read(h,100,out)&&out.length()==0&&now>=10000);
+ h.alive=true;h.stream.stalled=true;now=0;feeds=0;lastFeed=0;assert(!read(h,100,out)&&out.length()==0&&now>=10000&&feeds>=35&&uint32_t(now-lastFeed)<=300);
  h.stream.stalled=false;h.stream.body=std::string(1024,'x');h.length=1024;assert(read(h,1024,out)&&out.length()==1024);
 }
 ''')

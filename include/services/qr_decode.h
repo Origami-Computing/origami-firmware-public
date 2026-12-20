@@ -15,10 +15,12 @@ const char* workerStartError();
 bool workerReady();
 void logDiagnostics();
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
 // Idle-only, one-shot worker shutdown acknowledgment delay (0..10000 ms).
 bool delayNextWorkerStopForDevelopment(uint32_t milliseconds);
 // One-shot allocation fault: 1=job queue, 2=result queue, 3=task. Idle only.
 bool failNextWorkerStartForDevelopment(unsigned stage);
+#endif
 bool testStoppedSubmissionForDevelopment();
 bool testWorkerDecodeForDevelopment();
 #endif

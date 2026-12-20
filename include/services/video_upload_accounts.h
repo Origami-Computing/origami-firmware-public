@@ -13,6 +13,14 @@ struct Review {
 // credential -> origin/user identity and the current account-switch epoch.
 // Rejects stale responses; no network, navigation, or upload-session mutations.
 bool observe(const core::secrets::BackendRequest&,const char* userId,const char* name);
+// UI task (phone_link), right after the phone that is connected handed Kami
+// these credentials (account.link) in the same link session. `owner` is the
+// account tag that phone stated in its hello (same formula as observe:
+// backend URL + stable user ID). The phone already holds the key it gave Kami,
+// so its tag is as trustworthy as the key; it lets uploads start without
+// Kami's own Wi-Fi (D3 parks it while the phone carries Kami). /api/profile
+// later confirms or replaces it. Writes the SD mapping and NVS; no network.
+bool adoptLinkedOwner(const core::secrets::BackendRequest&,const char* owner);
 // Any task, no network. Verified owner tag (64 hex: backend URL + stable user ID)
 // for the current credentials; false until /api/profile has been observed for them.
 bool currentOwner(char (&owner)[65]);
@@ -46,7 +54,9 @@ bool decide(const Review&,bool send);
 // Phone link hello only: one-way hashes so the phone can tell whether this Kami
 // is on the phone's account. `key` is the credential binding of the current
 // backend URL + account key (empty when no key is saved). `owner` is the
-// verified account binding (backend URL + "user:<id>"), empty until /api/profile
-// has confirmed it for these exact credentials. Never exposes the key or ID.
+// verified account binding (backend URL + "user:<id>"), empty until it is known
+// for these exact credentials: /api/profile, the linking phone
+// (adoptLinkedOwner), or the SD record kept from either (the same sources as
+// identityKnown). Reads at most one SD record. Never exposes the key or ID.
 void phoneIdentity(char (&key)[65],char (&owner)[65]);
 } }
