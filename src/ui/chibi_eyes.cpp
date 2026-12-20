@@ -1,4 +1,5 @@
 #include "ui/chibi_eyes.h"
+#include "ui/kami_eye_renderer.h"
 #include "hal/hal_display.h"
 #include "assets/kami_chibi_eyes.h"
 #include "ui/alpha_bitmap.h"
@@ -35,10 +36,29 @@ const char* name(Expression expression) {
   return "wake";
 }
 
-void draw(TFT_eSPI& display, Expression expression, int16_t x, int16_t y,
-          uint16_t foreground, uint16_t background) {
+namespace detail {
+void drawDirect(TFT_eSPI& display, Expression expression, int16_t x, int16_t y,
+                uint16_t foreground, uint16_t background) {
   drawAlphaBitmap(display, x, y, kWidth, kHeight, bitmap(expression), kWidth, kHeight,
                   foreground, background);
+}
+}  // namespace detail
+
+void draw(TFT_eSPI& display, Expression expression, int16_t x, int16_t y,
+          uint16_t foreground, uint16_t background) {
+  EyeRenderState state{};
+  state.mode        = EyeMode::Alarms;
+  state.expression  = static_cast<uint8_t>(expression);
+  state.renderPath  = EyeRenderPath::Framebuffer;
+  state.flags       = kEyeFlagStaticFrame;
+  state.accentColor = foreground;
+  state.bgColor     = background;
+  state.regionX     = x;
+  state.regionY     = y;
+  state.regionW     = kWidth;
+  state.regionH     = kHeight;
+  state.surface     = &display;
+  (void)eyeRenderer()->render(state);
 }
 
 } } // namespace ui::chibi_eyes

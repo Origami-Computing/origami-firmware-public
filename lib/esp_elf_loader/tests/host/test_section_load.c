@@ -251,19 +251,34 @@ int main(void)
     esp_elf_deinit(&got_elf);
 
     /* A non-word-aligned .text and .got.loc must be padded safely without
-     * writing beyond the executable allocation or reading beyond the image. */
+     * writing beyond the executable allocation or reading beyond the image.
+     * Moreover, when 1-byte-aligned .rodata immediately follows unaligned
+     * .text (v_addr == text.v_addr + text.size), .rodata symbols and
+     * R_XTENSA_RELATIVE literals must map to .rodata in D-bus RAM, never
+     * into .text's padding bytes or its I-bus alias. */
     got_image.shdr[1].size = 3;
+    got_image.shdr[2].addr = 0x1003;
     got_image.shdr[3].size = 7;
+    got_image.got_loc[0] = 0x1003;
     esp_elf_t partial = {0};
     assert(call_load_section(&partial, (const uint8_t *)&got_image) == 0);
     assert(partial.text_alloc_size == 0x48);
+    assert(partial.sec[ELF_SEC_TEXT].size == 3);
     assert(memcmp(partial.ptext, got_image.text, 3) == 0);
     assert(partial.ptext[3] == 0);
     assert(memcmp(partial.ptext + 0x40, got_image.got_loc, 7) == 0);
     assert(partial.ptext[0x47] == 0);
+    assert(esp_elf_map_sym(&partial, 0x1003) == partial.sec[ELF_SEC_RODATA].addr);
+    assert(esp_elf_map_sym(&partial, 0x1003) != (uintptr_t)(partial.ptext + 3));
+    elf32_rela_t adj_rela = { .info = ELF_R_INFO(0, 5), .offset = 0x1040 };
+    assert(esp_elf_arch_relocate(&partial, &adj_rela, NULL, 0) == 0);
+    assert(((uint32_t *)(void *)(partial.ptext + 0x40))[0] ==
+           (uint32_t)partial.sec[ELF_SEC_RODATA].addr);
     esp_elf_deinit(&partial);
     got_image.shdr[1].size = sizeof(got_image.text);
+    got_image.shdr[2].addr = 0x1020;
     got_image.shdr[3].size = sizeof(got_image.got_loc);
+    got_image.got_loc[0] = 0x1020;
 
     /* A literal pool placed before/inside .text or with a misaligned
      * PC-relative offset must be rejected, not allocate an invalid span. */

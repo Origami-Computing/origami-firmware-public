@@ -5,6 +5,9 @@
 #include <Wire.h>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
+#if defined(CONFIG_RTC_CLK_SRC_INT_8MD256) && CONFIG_RTC_CLK_SRC_INT_8MD256
+#include <esp_private/esp_sleep_internal.h>
+#endif
 
 namespace hal { namespace shipping {
 namespace {
@@ -63,6 +66,17 @@ void sleep(uint32_t retrySeconds,bool expectedUsb) {
     else if(hal::sleep_pins::armExpanderWake()!=ESP_OK) retrySeconds=30;
     if(ok && unused.usb!=expectedUsb) retrySeconds=1;
     if(retrySeconds) esp_sleep_enable_timer_wakeup(uint64_t(retrySeconds)*1000000ULL);
+#if defined(CONFIG_RTC_CLK_SRC_INT_8MD256) && CONFIG_RTC_CLK_SRC_INT_8MD256
+    // The RTC slow clock is RC_FAST/256 on rev4 (no 32 kHz crystal). IDF 5.4.2
+    // deep_sleep_start() powers RC_FAST down unless ESP_SLEEP_RTC_USE_RC_FAST_MODE
+    // is active, which stops the RTC controller and with it the EXT0 wake: a
+    // pure-EXT0 shelf sleep then never sees the USB removal/insertion edge and
+    // the lock cannot be exited without a power-on reset. Keep RC_FAST on for
+    // every shipping sleep, with or without a retry timer (shipping lock runs
+    // before core::time::init()).
+    (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_ON);
+    (void)esp_sleep_sub_mode_config(ESP_SLEEP_RTC_USE_RC_FAST_MODE, true);
+#endif
     Serial.printf("[shipping] sleeping retry_s=%lu\n",(unsigned long)retrySeconds);
     Serial.flush(); esp_deep_sleep_start();
 }

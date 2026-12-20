@@ -9,10 +9,35 @@
 #include "assets/golf_art.h"
 #include "core/golf.h"
 #include "ui/golf_help.h"
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+#include "kapp_kres_art.h"
+#endif
 
 namespace ui {
 namespace golf {
 using namespace core::golf;
+
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+namespace {
+kapp_kres::ArtCache* g_drawKres = nullptr;
+doodle_art::Font g_font11 = {};
+doodle_art::Font g_font13 = {};
+doodle_art::Font g_font25 = {};
+golf_art::Sprite g_flags[6] = {};
+golf_art::Sprite g_clubs[4] = {};
+}  // namespace
+
+void setDrawKresCache(kapp_kres::ArtCache* cache) {
+  g_drawKres = cache;
+  g_font11 = {nullptr, doodle_art::glyphs11};
+  g_font13 = {nullptr, doodle_art::glyphs13};
+  g_font25 = {nullptr, doodle_art::glyphs25};
+  for (int i = 0; i < 6; ++i) g_flags[i] = {};
+  for (int i = 0; i < 4; ++i) g_clubs[i] = {};
+}
+#elif defined(KAMI_KAPP_MODULE)
+void setDrawKresCache(kapp_kres::ArtCache*) {}
+#endif
 
 namespace gfx {
 
@@ -27,12 +52,84 @@ inline uint16_t mixPacked(uint32_t fg32, uint16_t bg, uint32_t a32) {
 }
 inline uint32_t alpha32(unsigned a) { return (a + 4) >> 3; }
 const doodle_art::Font& font(int size) {
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+  switch (size) {
+    case 11:
+      if (!g_font11.glyphs) g_font11.glyphs = doodle_art::glyphs11;
+      if (!g_font11.alpha && g_drawKres) g_font11.alpha = g_drawKres->loadU8("doodle/alpha11", sizeof(doodle_art::alpha11));
+      return g_font11;
+    case 25:
+      if (!g_font25.glyphs) g_font25.glyphs = doodle_art::glyphs25;
+      if (!g_font25.alpha && g_drawKres) g_font25.alpha = g_drawKres->loadU8("doodle/alpha25", sizeof(doodle_art::alpha25));
+      return g_font25;
+    default:
+      if (!g_font13.glyphs) g_font13.glyphs = doodle_art::glyphs13;
+      if (!g_font13.alpha && g_drawKres) g_font13.alpha = g_drawKres->loadU8("doodle/alpha13", sizeof(doodle_art::alpha13));
+      return g_font13;
+  }
+#else
   switch (size) {
     case 11: return doodle_art::font11;
     case 25: return doodle_art::font25;
     default: return doodle_art::font13;           // 16 and 30 map to 13 and 25 (each font costs flash)
   }
+#endif
 }
+
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+const golf_art::Sprite& getFlag(int idx) {
+  struct Dim { uint8_t w, h; int8_t ax, ay; const char* pxId; const char* aId; };
+  static const Dim kDims[6] = {
+      {14, 17, 2, 15, "golf/flag_small0_px", "golf/flag_small0_a"},
+      {14, 17, 2, 15, "golf/flag_small1_px", "golf/flag_small1_a"},
+      {14, 17, 2, 15, "golf/flag_small2_px", "golf/flag_small2_a"},
+      {32, 43, 2, 41, "golf/flag_big0_px",   "golf/flag_big0_a"},
+      {32, 43, 2, 41, "golf/flag_big1_px",   "golf/flag_big1_a"},
+      {32, 43, 2, 41, "golf/flag_big2_px",   "golf/flag_big2_a"},
+  };
+  if (idx < 0 || idx >= 6) idx = 0;
+  if (!g_flags[idx].px) {
+    const Dim& d = kDims[idx];
+    g_flags[idx].w = d.w;
+    g_flags[idx].h = d.h;
+    g_flags[idx].ax = d.ax;
+    g_flags[idx].ay = d.ay;
+    if (g_drawKres) {
+      const size_t n = (size_t)d.w * (size_t)d.h;
+      g_flags[idx].px = g_drawKres->loadU16(d.pxId, n);
+      g_flags[idx].a = g_drawKres->loadU8(d.aId, n);
+    }
+  }
+  return g_flags[idx];
+}
+
+const golf_art::Sprite& getClubIcon(int idx) {
+  struct Dim { uint8_t w, h; const char* pxId; const char* aId; };
+  static const Dim kDims[4] = {
+      {19, 20, "golf/club_wood_px",   "golf/club_wood_a"},
+      {19, 20, "golf/club_iron_px",   "golf/club_iron_a"},
+      {19, 20, "golf/club_wedge_px",  "golf/club_wedge_a"},
+      {19, 19, "golf/club_putter_px", "golf/club_putter_a"},
+  };
+  if (idx < 0 || idx >= 4) idx = 0;
+  if (!g_clubs[idx].px) {
+    const Dim& d = kDims[idx];
+    g_clubs[idx].w = d.w;
+    g_clubs[idx].h = d.h;
+    g_clubs[idx].ax = 0;
+    g_clubs[idx].ay = 0;
+    if (g_drawKres) {
+      const size_t n = (size_t)d.w * (size_t)d.h;
+      g_clubs[idx].px = g_drawKres->loadU16(d.pxId, n);
+      g_clubs[idx].a = g_drawKres->loadU8(d.aId, n);
+    }
+  }
+  return g_clubs[idx];
+}
+#else
+inline const golf_art::Sprite& getFlag(int idx) { return golf_art::kFlags[idx]; }
+inline const golf_art::Sprite& getClubIcon(int idx) { return golf_art::kClubIcons[idx]; }
+#endif
 inline float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
 // A horizontal run of one colour at one alpha (clipped).
@@ -150,7 +247,9 @@ void line(uint16_t* c, float x0, float y0, float x1, float y1, float width, uint
 }
 
 int textWidth(const char* s, int size) {
+  if (!s) return 0;
   const doodle_art::Font& f = font(size);
+  if (!f.glyphs) return 0;
   int w = 0;
   for (; *s; ++s) {
     const unsigned ch = (unsigned char)*s;
@@ -160,6 +259,7 @@ int textWidth(const char* s, int size) {
 }
 
 static void glyphs(uint16_t* c, const char* s, int x, int baseline, const doodle_art::Font& f, uint16_t col, uint8_t alpha) {
+  if (!s || !f.alpha || !f.glyphs) return;
   for (; *s; ++s) {
     const unsigned ch = (unsigned char)*s;
     if (ch < 32 || ch >= 127) continue;
@@ -194,6 +294,7 @@ const uint16_t kWhite = rgb(255, 255, 255), kGold = rgb(255, 214, 90), kSoft = r
 constexpr int kStripY = 224, kBoxY = 190, kColY = kFeedbackY, kColH = kFeedbackH, kColW = kFeedbackW;
 
 void sprite(uint16_t* c, const golf_art::Sprite& sp, int x, int y, bool flip = false) {
+  if (!sp.px || !sp.a) return;
   for (int j = 0; j < sp.h; ++j)
     for (int i = 0; i < sp.w; ++i) {
       const int si = j * sp.w + (flip ? sp.w - 1 - i : i);
@@ -232,7 +333,7 @@ void drawFlagAt(uint16_t* c, const Scene& s, float wx, float wy, bool big) {
   disc(c, px, py, cup, cup, rgb(20, 30, 20), 230);
   const float pole = big ? 40.0f : 14.0f;
   line(c, px, py, px + pole * 0.55f, py + pole * 0.22f, big ? 2.0f : 1.2f, rgb(0, 0, 0), 70);   // shadow
-  const golf_art::Sprite& f = golf_art::kFlags[(big ? 3 : 0) + (s.frame / 3) % 3];
+  const golf_art::Sprite& f = getFlag((big ? 3 : 0) + (s.frame / 3) % 3);
   sprite(c, f, (int)lroundf(px) - f.ax, (int)lroundf(py) - f.ay);
 }
 
@@ -396,7 +497,7 @@ void drawHud(uint16_t* c, const Scene& s) {
   snprintf(buf, sizeof(buf), s.club == kPutter ? "%d yd max" : "%d yd", (int)lroundf(s.clubYd));
   const int bw = cw > textWidth(buf, 11) + 34 ? cw : textWidth(buf, 11) + 34;
   panel(c, 4, kBoxY, bw, 32, 175);
-  sprite(c, golf_art::kClubIcons[clubIcon(s.club)], 7, kBoxY + 6);
+  sprite(c, getClubIcon(clubIcon(s.club)), 7, kBoxY + 6);
   text(c, club(s.club).name, 30, kBoxY + 14, 13, kWhite);
   text(c, buf, 30, kBoxY + 27, 11, kGold, 0, false);
   snprintf(buf, sizeof(buf), "pin %d yd", (int)lroundf(s.toPin));

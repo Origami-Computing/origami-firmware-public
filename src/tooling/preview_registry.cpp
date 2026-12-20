@@ -1,7 +1,16 @@
+#if !defined(KAMI_KAPP_GAMES_ONLY)
 #if defined(KAMI_GAMES) && KAMI_GAMES
 #include "apps/tennis_app.h"
 #include "apps/bowling_app.h"
 #include "apps/golf_app.h"
+#endif
+#include "apps/doodle_jump_app.h"
+#include "apps/dumb_flappy_bird_app.h"
+#include "apps/pong_app.h"
+#include "apps/tetris_app.h"
+#include "apps/trex_app.h"
+#else
+#include "apps/game_launcher_app.h"
 #endif
 #include "tooling/preview_registry.h"
 
@@ -13,8 +22,6 @@
 #include "apps/audio_recordings_app.h"
 #include "apps/boot_app.h"
 #include "apps/cine_camera_app.h"
-#include "apps/doodle_jump_app.h"
-#include "apps/dumb_flappy_bird_app.h"
 #include "apps/hardware_test_app.h"
 #include "apps/imu_calibration_app.h"
 #include "apps/menu_app.h"
@@ -22,17 +29,13 @@
 #include "apps/mp3_menu_app.h"
 #include "apps/ota_update_app.h"
 #include "apps/pomodoro_app.h"
-#include "apps/pong_app.h"
+#include "apps/stopwatch_app.h"
 #include "apps/settings_menu_app.h"
 #include "apps/media_adoption_app.h"
 #include "apps/custom_apps_settings_app.h"
-#include "apps/steps_app.h"
 #include "apps/timer_app.h"
 #include "apps/tutorial_app.h"
-#include "apps/tetris_app.h"
-#include "apps/trex_app.h"
 #include "apps/voice_recorder_app.h"
-#include "apps/wifi_portal_app.h"
 #include "apps/wifi_setup_app.h"
 #include "scene/screen.h"
 
@@ -219,17 +222,6 @@ static const InputBinding kHardwareTestInputs[] = {
     {"A+B", "pop Hardware Test", "nav:pop"},
 };
 
-static const InputBinding kStepsInputs[] = {
-    {"rotary", "adjust daily goal by 500 per step (1000..30000)", "steps:main"},
-    {"A press", "reset today's step count", "steps:main"},
-    {"A+B", "pop Steps", "nav:pop"},
-};
-
-static const InputBinding kWifiPortalInputs[] = {
-    {"A press", "close portal and return", "nav:pop"},
-    {"A+B", "pop Wi-Fi Portal", "nav:pop"},
-};
-
 static const InputBinding kWifiSetupInputs[] = {
     {"A tap", "normal: leave; tutorial: go back before result, ignored on result", "self-or-pop"},
     {"C tap", "normal: retry error or leave success; tutorial: unused", "self-or-pop"},
@@ -326,6 +318,15 @@ static const InputBinding kPomodoroInputs[] = {
     {"B tap", "outside settings: start, pause/resume, or acknowledge completion and start next interval", "pomodoro:timer"},
     {"C tap", "open settings; in settings: edit/lock selected field", "pomodoro:timer"},
     {"A+B", "in settings: save and return; otherwise pop Pomodoro", "self-or-pop"},
+};
+
+static const InputBinding kStopwatchInputs[] = {
+    {"B tap", "start, or stop and keep the time", "stopwatch:stopwatch"},
+    {"A tap", "while running: record a lap", "stopwatch:stopwatch"},
+    {"C tap", "reset to zero and clear laps", "stopwatch:stopwatch"},
+    {"rotary", "scroll laps when more than three", "stopwatch:stopwatch"},
+    {"A hold", "release after 600 ms: pop Stopwatch", "nav:pop"},
+    {"A+B", "pop Stopwatch", "nav:pop"},
 };
 
 static const InputBinding kImuCalibrationInputs[] = {
@@ -447,10 +448,6 @@ static const ScreenHints kSettingsHints[] = {
     HINTS("about", "scene-screen", "src/apps/settings_menu_app.cpp", kSettingsAboutInputs),
 };
 
-static const ScreenHints kStepsHints[] = {
-    HINTS("main", "scene-screen", "src/apps/steps_app.cpp", kStepsInputs),
-};
-
 static const ScreenHints kTetrisHints[] = {
     HINTS("game", "scene-screen", "src/apps/tetris_app.cpp", kTetrisInputs),
 };
@@ -466,6 +463,10 @@ static const ScreenHints kPongHints[] = {
 
 static const ScreenHints kPomodoroHints[] = {
     HINTS("timer", "scene-screen/direct-audio", "src/apps/pomodoro_app.cpp", kPomodoroInputs),
+};
+
+static const ScreenHints kStopwatchHints[] = {
+    HINTS("stopwatch", "scene-screen", "src/apps/stopwatch_app.cpp", kStopwatchInputs),
 };
 
 
@@ -492,10 +493,6 @@ static const ScreenHints kDumbFlappyBirdHints[] = {
 
 static const ScreenHints kHardwareHints[] = {
     HINTS("test", "scene-screen", "src/apps/hardware_test_app.cpp", kHardwareTestInputs),
-};
-
-static const ScreenHints kWifiPortalHints[] = {
-    HINTS("portal", "scene-screen", "src/apps/wifi_portal_app.cpp", kWifiPortalInputs),
 };
 
 static const ScreenHints kWifiSetupHints[] = {
@@ -547,10 +544,14 @@ static const ScreenHints kOtaHints[] = {
 static const AppInfo kApps[] = {
     {&apps::media_adoption::app, nullptr, 0},
     {&apps::custom_apps_settings::app, nullptr, 0},
+#if !defined(KAMI_KAPP_GAMES_ONLY)
 #if defined(KAMI_GAMES) && KAMI_GAMES
     {&apps::tennis::app, nullptr, 0},
     {&apps::bowling::app, nullptr, 0},
     {&apps::golf::app, nullptr, 0},
+#endif
+#else
+    {&apps::game_launcher::app, nullptr, 0},
 #endif
     {&apps::tutorial::app, kTutorialHints, static_cast<uint8_t>(sizeof(kTutorialHints) / sizeof(kTutorialHints[0]))},
     {&apps::agent::app, kKamiHints, static_cast<uint8_t>(sizeof(kKamiHints) / sizeof(kKamiHints[0]))},
@@ -558,16 +559,17 @@ static const AppInfo kApps[] = {
     {&apps::boot::app, kBootHints, static_cast<uint8_t>(sizeof(kBootHints) / sizeof(kBootHints[0]))},
     {&apps::cine_camera::app, kCameraHints, static_cast<uint8_t>(sizeof(kCameraHints) / sizeof(kCameraHints[0]))},
     {&apps::settings_menu::app, kSettingsHints, static_cast<uint8_t>(sizeof(kSettingsHints) / sizeof(kSettingsHints[0]))},
-    {&apps::steps::app, kStepsHints, static_cast<uint8_t>(sizeof(kStepsHints) / sizeof(kStepsHints[0]))},
     {&apps::pomodoro::app, kPomodoroHints, static_cast<uint8_t>(sizeof(kPomodoroHints) / sizeof(kPomodoroHints[0]))},
+    {&apps::stopwatch::app, kStopwatchHints, static_cast<uint8_t>(sizeof(kStopwatchHints) / sizeof(kStopwatchHints[0]))},
     {&apps::imu_calibration_app::app, kImuCalibrationHints, static_cast<uint8_t>(sizeof(kImuCalibrationHints) / sizeof(kImuCalibrationHints[0]))},
+#if !defined(KAMI_KAPP_GAMES_ONLY)
     {&apps::dumb_flappy_bird::app, kDumbFlappyBirdHints, static_cast<uint8_t>(sizeof(kDumbFlappyBirdHints) / sizeof(kDumbFlappyBirdHints[0]))},
     {&apps::doodle_jump::app, kDoodleJumpHints, static_cast<uint8_t>(sizeof(kDoodleJumpHints) / sizeof(kDoodleJumpHints[0]))},
     {&apps::pong::app, kPongHints, static_cast<uint8_t>(sizeof(kPongHints) / sizeof(kPongHints[0]))},
     {&apps::tetris::app, kTetrisHints, static_cast<uint8_t>(sizeof(kTetrisHints) / sizeof(kTetrisHints[0]))},
     {&apps::trex::app, kTrexHints, static_cast<uint8_t>(sizeof(kTrexHints) / sizeof(kTrexHints[0]))},
+#endif
     {&apps::hardware_test::app, kHardwareHints, static_cast<uint8_t>(sizeof(kHardwareHints) / sizeof(kHardwareHints[0]))},
-    {&apps::wifi_portal::app, kWifiPortalHints, static_cast<uint8_t>(sizeof(kWifiPortalHints) / sizeof(kWifiPortalHints[0]))},
     {&apps::wifi_setup::app, kWifiSetupHints, static_cast<uint8_t>(sizeof(kWifiSetupHints) / sizeof(kWifiSetupHints[0]))},
     {&apps::mp3_menu::app, kMusicHints, static_cast<uint8_t>(sizeof(kMusicHints) / sizeof(kMusicHints[0]))},
     {&apps::audio_recordings::app, kRecordingsHints, static_cast<uint8_t>(sizeof(kRecordingsHints) / sizeof(kRecordingsHints[0]))},

@@ -8,6 +8,7 @@ namespace ui { namespace timer_controls {
 constexpr uint16_t kActive=0xFA89; // approved coral #ff5149
 constexpr uint16_t kInactive=0xBDF7;
 constexpr uint16_t kLavender=0xC5BF; // #c4b5fd, quantized to RGB565
+constexpr uint16_t kCountdownInk=0x7B5E; // lavender family, deep enough for white paper (#7b69f0)
 template<class C> void back(C& c) {
  c.fillRect(25,22,25,3,kUiFg);
  for(int i=0;i<7;++i){c.fillRect(24+i,22-i,3,3,kUiFg);c.fillRect(24+i,22+i,3,3,kUiFg);}
@@ -34,10 +35,5 @@ inline RingPose ringingPose(uint32_t ms,int eye) {
   if(age>=0)after+=(n%2==0?1:-1)*.75f*expf(-age*25)*sinf(age*6.283185307f*11);
  }
  return {5*sinf(phase),1.8f*(sinf(phase-lag)-sinf(phase))+after};
-}
-template<class C> void homePill(C& c,uint32_t seconds) {
- c.fillRoundRect(100,40,80,25,12,kUiFg);
- char value[16];snprintf(value,sizeof(value),"%02lu:%02lu",(unsigned long)(seconds/60),(unsigned long)(seconds%60));
- c.setTextFont(1);c.setTextSize(2);c.setTextColor(kLavender,kUiFg);c.setTextDatum(4);c.drawString(value,140,53);c.setTextDatum(0);
 }
 } }

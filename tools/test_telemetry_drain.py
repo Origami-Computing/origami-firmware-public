@@ -54,7 +54,7 @@ String buildLogsBody(const core::telemetry_queue::Item*,int){return "{}";}
 // LOGI models the real facade: every call becomes another outbound item.
 #define LOGI(...) core::telemetry_queue::add(core::telemetry_queue::KIND_VERBOSE)
 struct {template<class... T>void printf(const char*,T...){++localReports;}} Serial;
-''' + function('bool ok2xx(') + '\n' + function('bool retryable(') + '\n' + function('int postUsageBatch(') + '\n' + function('void drainTelemetry(') + r'''
+''' + function('bool ok2xx(') + '\n' + function('bool retryable(') + '\n' + function('int postUsageBatch(') + '\n' + (function('bool drainTelemetryOne(') + '\nvoid drainTelemetry(){ while(!drainTelemetryOne()){} }\n' if 'bool drainTelemetryOne(' in source else function('void drainTelemetry(')) + r'''
 int main(){
  using namespace core::telemetry_queue;
  // One external event must drain to idle, with no self-generated traffic.

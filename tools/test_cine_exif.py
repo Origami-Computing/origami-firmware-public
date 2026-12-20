@@ -22,12 +22,14 @@ with tempfile.TemporaryDirectory(prefix="cine-exif-") as td:
     p = Path(td)
     (p / "services").mkdir()
     (p / "Arduino.h").write_text("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n")
+    (p / "FS.h").write_text('#pragma once\nnamespace fs { class File; }\n#ifndef FILE_READ\n#define FILE_READ "r"\n#endif\n')
     (p / "SPI.h").write_text("#pragma once\n")
     (p / "services/uploads.h").write_text(r'''#pragma once
 #include <stddef.h>
 #include <stdint.h>
 namespace services {namespace uploads {
 struct Queue {struct Counts{};Counts counts(){return {};}uint32_t generatePath(const char*,const char*,char*,size_t){return 0;}
+ bool advanceImageSequenceAtLeast(uint32_t){return true;}
  bool enqueue(const char*,const char*,const char*,bool,uint32_t){return false;}};
 inline bool ensureInit(){return true;} inline Queue& queue(){static Queue q;return q;}
 inline Queue* readyQueue(){return &queue();}
@@ -65,6 +67,9 @@ namespace hal {namespace bus {void lockSpi(){assert(locks++==0);}void unlockSpi(
 namespace sd {static bool s_mounted=true;bool ensureMediaMounted(){return s_mounted;}bool exists(const char* p){return files.count(p);}
  bool mounted(){return s_mounted;}bool ensureDir(const char*){return true;}
  bool removeFile(const char* p){assert(locks==0);return files.erase(p)>0;}
+ bool openDirectory(const char*,DirectoryReader&){return false;}
+ DirectoryResult nextDirectoryEntry(DirectoryReader&,char*,size_t,bool&){return DirectoryResult::End;}
+ void closeDirectory(DirectoryReader&){}
 '''
     cpp += function(source, "bool writeFileParts(") + "\n" + function(source, "bool writeFile(")
     cpp += r'''

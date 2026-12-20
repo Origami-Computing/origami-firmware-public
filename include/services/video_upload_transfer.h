@@ -3,7 +3,15 @@
 namespace services { namespace video_upload {
 enum class BackendOperation { Admit, Status, Complete, Recover };
 enum class BackendOutcome { Reply, HttpError, Retry, Cancelled, Invalid, NoMemory };
-struct BackendResult { BackendOutcome outcome; unsigned httpStatus; };
+struct BackendResult {
+    BackendOutcome outcome;
+    unsigned httpStatus;
+    uint32_t elapsedMs;
+    int tlsErr;
+    BackendResult(BackendOutcome o = BackendOutcome::Invalid, unsigned status = 0,
+                  uint32_t elapsed = 0, int tls = 0)
+        : outcome(o), httpStatus(status), elapsedMs(elapsed), tlsErr(tls) {}
+};
 // Same worker/reservation/cancellation contract as transfer. HTTPS only. Sends
 // the owned backend snapshot's key + bearer only to its configured origin; the
 // snapshot must match record.backendBinding. No redirects, persistence or media
@@ -14,7 +22,20 @@ BackendResult request(BackendOperation operation,const core::secrets::BackendReq
                       const Resume& record,core::video_upload::Response& output,
                       bool (*checkpoint)(void*),void* context);
 enum class Transfer { Progress, Verify, Uncertain, Retry, Cancelled, Invalid, Storage, NoMemory };
-struct TransferResult { Transfer outcome; unsigned httpStatus; };
+struct TransferResult {
+    Transfer outcome;
+    unsigned httpStatus;
+    const char* stage;
+    uint32_t offset;
+    uint32_t chunkBytes;
+    uint32_t elapsedMs;
+    int tlsErr;
+    TransferResult(Transfer o = Transfer::Invalid, unsigned status = 0,
+                   const char* st = "none", uint32_t off = 0,
+                   uint32_t chunk = 0, uint32_t elapsed = 0, int tls = 0)
+        : outcome(o), httpStatus(status), stage(st), offset(off),
+          chunkBytes(chunk), elapsedMs(elapsed), tlsErr(tls) {}
+};
 // One admitted UploadQ worker only; caller owns network reservation and immutable
 // source. Inputs must come from the validated backend response and saved resume
 // state. Uses only scoped storage credentials, never backend credentials.

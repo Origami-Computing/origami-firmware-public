@@ -4,7 +4,7 @@ import subprocess,tempfile
 ROOT=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
  p=Path(directory)
- for name in ['hal/hal_display.h','hal/hal_input.h','nav_handler.h','scene/screen.h','ui/list_view.h','ui/nav_controls.h','ui/scene.h','esp_heap_caps.h']:
+ for name in ['Arduino.h','assets/menu_icons.h','config/ui_theme.h','hal/hal_display.h','hal/hal_input.h','nav_handler.h','scene/screen.h','ui/list_view.h','ui/menu_confirm.h','ui/menu_list.h','ui/menu_icon_colors.h','ui/nav_controls.h','ui/scene.h','esp_heap_caps.h']:
   f=p/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text('#pragma once\n')
  (p/'test.cpp').write_text(r'''
 #include "app.h"
@@ -13,16 +13,22 @@ with tempfile.TemporaryDirectory() as directory:
 #include <cstring>
 #include <cstdlib>
 #include <string>
+uint32_t millis(){return 0;}
+constexpr uint16_t kUiBg=0,kUiFg=1,kUiMuted=2,kUiSelBg=3,kUiSelFg=4;
+namespace assets {namespace menu_icons {static const uint8_t kStub[1]={};const uint8_t* const kPong=kStub,* const kTennis=kStub,* const kBowling=kStub,* const kGolf=kStub,* const kBlocks=kStub,* const kDinosaur=kStub,* const kJump=kStub,* const kBird=kStub,* const kGames=kStub,* const kCode=kStub,* const kSdCard=kStub;}}
 bool noMemory=false;int allocations=0;
 constexpr int MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 void* heap_caps_malloc(size_t n,int){if(noMemory)return nullptr;++allocations;return malloc(n);}
 void heap_caps_free(void* p){if(p)--allocations;free(p);}
 class TFT_eSprite{};
-namespace hal {namespace input {enum class EventType{Enter,Back,Scroll};struct InputEvent{EventType type;int delta=0;};}namespace display {void markAllDirty(){}}}
+namespace hal {namespace input {enum class EventType{Enter,Back,Scroll};struct InputEvent{EventType type;int delta=0;};}namespace display {void markAllDirty(){}void markDirtyRect(int,int,int,int){}}}
 namespace ui {
-struct Rect{int x,y,w,h;};struct ListItem{const char* label="";int fg=0;bool opensScreen=false;};
+struct Rect{int x,y,w,h;};struct ListItem{const char* label="";int fg=0;bool opensScreen=false;const uint8_t* icon=nullptr;uint8_t iconSize=0;uint16_t spinColor=0;};
+namespace menu_icon_colors {inline uint16_t spinColor(const uint8_t* icon){return icon?1:0;}}
 namespace scene {enum class TextAlign{TopCenter};struct Scene {std::string message;void clear(){message.clear();}void addRect(const char*,Rect,int){}void addLabel(const char* id,Rect,const char* t,int,int,int,TextAlign){if(!strcmp(id,"apps.message"))message=t;}void render(TFT_eSprite&,int,int){}};Scene& scratchScene(){static Scene s;return s;}}
-struct ListView{int selected=0,scrollFirst=0,totalItems=0;void clampScroll(){if(selected>=totalItems)selected=totalItems?totalItems-1:0;}void scroll(int n){selected+=n;if(selected<0)selected=0;clampScroll();}void buildScene(scene::Scene&,int,int,int,int,ListItem(*fn)(int,void*),void* c,int,int,int,int,int){for(int i=0;i<totalItems;++i)assert(fn(i,c).label);}};
+struct ListView{int selected=0,scrollFirst=0,totalItems=0,visibleRows=4;void clampScroll(){if(selected>=totalItems)selected=totalItems?totalItems-1:0;}void scroll(int n){selected+=n;if(selected<0)selected=0;clampScroll();}void buildScene(scene::Scene&,int,int,int,int,ListItem(*fn)(int,void*),void* c,int,int,int,int,int){for(int i=0;i<totalItems;++i){assert(fn(i,c).label);assert(!fn(i,c).icon||fn(i,c).spinColor);}}};
+namespace menu_list {struct Band{int y0=0,y1=0;explicit operator bool()const{return false;}};struct State{template<class F>Band draw(TFT_eSprite&,const ListView&,F,uint32_t,bool){return {};}};}
+namespace menu_confirm {struct Row{static Row info(const char*,const char*){return {};}};using Rows=Row[4];void fitValue(char*,size_t){}void twoChoice(Rows&,const Row&,const Row&,const char*,const char*,int){}void buildScene(scene::Scene&,const char*,int16_t,int16_t,const Rows&){}void draw(TFT_eSprite&,const Rows&){}}
 namespace nav {bool isBackTap(hal::input::InputEvent e){return e.type==hal::input::EventType::Back;}bool isEnterTap(hal::input::InputEvent e){return e.type==hal::input::EventType::Enter;}}
 }
 namespace scene {struct Screen{const char* name;void(*enter)();void(*exit)();void(*tick)(uint32_t);void(*input)(hal::input::InputEvent);bool(*chord)();void(*draw)(TFT_eSprite&);const char* id;void(*build)(ui::scene::Scene&,int16_t,int16_t);};}

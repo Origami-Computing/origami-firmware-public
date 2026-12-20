@@ -1,8 +1,10 @@
 #include "services/tls_trust.h"
+#include "hal/hal_wifi.h"
 #include <Arduino.h>
 #include <WiFiClientSecure.h>
 #include <atomic>
 #include <cstring>
+#include <esp_crt_bundle.h>
 #include <esp_err.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
@@ -10,22 +12,21 @@
 #include <mbedtls/x509_crt.h>
 
 #ifdef KAMI_TLS_TEST_TRUST
-extern const uint8_t roots[] asm("_binary__tls_test_roots_bundle_start");
+extern const uint8_t roots[] asm("_binary_roots_bundle_start");
+extern const uint8_t roots_end[] asm("_binary_roots_bundle_end");
 #else
-extern const uint8_t roots[] asm("_binary_certs_mozilla_bundle_start");
+extern const uint8_t roots[] asm("_binary_mozilla_bundle_start");
+extern const uint8_t roots_end[] asm("_binary_mozilla_bundle_end");
 #endif
 
 // Verification against the pre-indexed bundle (tools/gen_crt_bundle.py): count,
 // then per root (sorted by DER subject) subject and SubjectPublicKeyInfo.
 //
-// Arduino's own bundle support is replaced through linker wraps because it
-// (1) keeps one process-wide index that every setCACertBundle() frees and
-// rebuilds under other tasks' in-flight handshakes, and (2) only trusts a chain
-// whose top certificate's ISSUER is a bundle root. Servers commonly send a
-// trusted root cross-signed by a retired one (api.kami.so sends GTS Root R4
-// signed by GlobalSign Root CA, which Mozilla removed); PEM verification
-// accepted that because GTS Root R4 itself is trusted. The callback below
-// accepts both: the issuer's signature, or the certificate being a bundle root.
+// In Hybrid ESP-IDF 5.4 + Arduino 3.x, this unit directly provides the
+// esp_crt_bundle_* API (zero --wrap linker flags) so the bundle index is built
+// once, never freed mid-handshake, and accepts cross-signed roots (e.g.
+// api.kami.so serves GTS Root R4 cross-signed by retired GlobalSign Root CA;
+// GTS Root R4 itself is a trusted Mozilla root).
 namespace {
 constexpr size_t kMaxRoots = 256;
 const uint8_t* s_entries[kMaxRoots];
@@ -76,11 +77,13 @@ bool signedByRoot(const mbedtls_x509_crt* child, const uint8_t* root) {
     mbedtls_pk_context key;
     mbedtls_pk_init(&key);
     bool ok = mbedtls_pk_parse_public_key(&key, keyOf(root), keyLen(root)) == 0;
-    const mbedtls_md_info_t* md = mbedtls_md_info_from_type(child->sig_md);
+    const mbedtls_md_info_t* md = mbedtls_md_info_from_type(child->MBEDTLS_PRIVATE(sig_md));
     unsigned char hash[MBEDTLS_MD_MAX_SIZE];
     ok = ok && md && mbedtls_md(md, child->tbs.p, child->tbs.len, hash) == 0 &&
-         mbedtls_pk_verify_ext(child->sig_pk, child->sig_opts, &key, child->sig_md,
-                               hash, mbedtls_md_get_size(md), child->sig.p, child->sig.len) == 0;
+         mbedtls_pk_verify_ext(child->MBEDTLS_PRIVATE(sig_pk), child->MBEDTLS_PRIVATE(sig_opts),
+                               &key, child->MBEDTLS_PRIVATE(sig_md),
+                               hash, mbedtls_md_get_size(md),
+                               child->MBEDTLS_PRIVATE(sig).p, child->MBEDTLS_PRIVATE(sig).len) == 0;
     mbedtls_pk_free(&key);
     return ok;
 }
@@ -100,23 +103,33 @@ int verifyAgainstBundle(void*, mbedtls_x509_crt* crt, int, uint32_t* flags) {
     // A child still needs a strong signature, even when its issuer is trusted.
     if ((*flags & ~MBEDTLS_X509_BADCERT_BAD_MD) != MBEDTLS_X509_BADCERT_NOT_TRUSTED) return 0;
     const uint8_t* issuer = findRoot(crt->issuer_raw);
-    if (*flags == MBEDTLS_X509_BADCERT_NOT_TRUSTED && issuer && signedByRoot(crt, issuer)) { *flags = 0; return 0; }
+    if (*flags == MBEDTLS_X509_BADCERT_NOT_TRUSTED && issuer && signedByRoot(crt, issuer)) {
+        *flags = 0;
+        return 0;
+    }
     const uint8_t* self = findRoot(crt->subject_raw);
-    if (self && isRoot(crt, self)) { *flags = 0; return 0; }
+    if (self && isRoot(crt, self)) {
+        *flags = 0;
+        return 0;
+    }
     return 0; // Leave NOT_TRUSTED; the handshake fails with a verification error.
 }
 }  // namespace
 
-extern "C" void __wrap_arduino_esp_crt_bundle_set(const uint8_t* bundle) {
+extern "C" esp_err_t esp_crt_bundle_set(const uint8_t* bundle, size_t) {
     if (bundle != roots) Serial.println("[tls] ignored a foreign certificate bundle");
     buildIndex();
+    return ESP_OK;
 }
 
-extern "C" void __wrap_arduino_esp_crt_bundle_detach(void*) {
+extern "C" void esp_crt_bundle_detach(mbedtls_ssl_config* conf) {
     // The index is immutable for the life of the firmware.
+    if (conf) {
+        mbedtls_ssl_conf_verify(conf, nullptr, nullptr);
+    }
 }
 
-extern "C" esp_err_t __wrap_arduino_esp_crt_bundle_attach(void* conf) {
+extern "C" esp_err_t esp_crt_bundle_attach(void* conf) {
     buildIndex();
     if (conf) {
         auto* ssl = static_cast<mbedtls_ssl_config*>(conf);
@@ -128,17 +141,25 @@ extern "C" esp_err_t __wrap_arduino_esp_crt_bundle_attach(void* conf) {
     return ESP_OK;
 }
 
+extern "C" bool esp_crt_bundle_in_use(const mbedtls_x509_crt* ca_chain) {
+    return ca_chain == &s_dummyCa;
+}
+
 namespace services { namespace tls {
 const uint8_t* rootBundle() { return roots; }
+size_t rootBundleSize() { return static_cast<size_t>(roots_end - roots); }
 void useRootBundle(WiFiClientSecure& client) {
-    client.setCACertBundle(roots);
+    // Every backend TLS client passes here just before connecting.
+    hal::wifi::logCoexHeap("tls connect");
+    client.setCACertBundle(roots, rootBundleSize());
     // TCP connect timeouts do not bound Arduino's separate 120-second TLS
     // handshake default. Every shared-trust caller needs a finite handshake.
     client.setHandshakeTimeout(8); // seconds; below the 15-second worker watchdog
 }
 void init() {
     buildIndex();
-    Serial.printf("[tls] root bundle ready: %u roots\n", (unsigned)s_count);
+    Serial.printf("[tls] root bundle ready: %u roots (%u B)\n",
+                  (unsigned)s_count, (unsigned)rootBundleSize());
 }
 #ifdef KAMI_TLS_TEST_TRUST
 const bool kTestTrustEnabled = true;

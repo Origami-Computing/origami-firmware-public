@@ -8,6 +8,7 @@
 #include "app.h"
 #include "services/firmware_update.h"
 #include "core/menu_config.h"
+#include "core/store.h"
 #include "services/ota_client.h"
 #include "hal/hal_display.h"
 #include "hal/hal_input.h"
@@ -54,15 +55,6 @@ static bool     s_topFocus     = true;    // list screens: top action vs Exit
 static services::firmware_update::Session s_session;
 static const char* s_resourceError = nullptr;
 
-static bool reserveNetwork() {
-    using Result = services::firmware_update::Session::Result;
-    switch (s_session.reserveNetwork()) {
-    case Result::Ready: return true;
-    case Result::BackgroundBusy: s_resourceError = "background network busy"; break;
-    case Result::AgentBusy: s_resourceError = "voice network busy"; break;
-    }
-    return false;
-}
 static services::ota_client::ReleaseChannel s_channel =
     services::ota_client::ReleaseChannel::Production;
 
@@ -82,11 +74,19 @@ static bool isListState(State st) {
 }
 
 static void setState(State st) {
+    const bool wasList = isListState(s_state);
     if (st != s_state || !isListState(st)) s_topFocus = true;
     s_state      = st;
     s_needRedraw = true;
     hal::display::markAllDirty();
+    if (st != ST_CHECKING && st != ST_DOWNLOADING && st != ST_FLASHING && st != ST_SUCCESS) {
+        s_session.close();
+    }
     if (!s_appActive) return;
+    NavHandler::instance().runtimePolicyChanged();
+    if (wasList != isListState(st)) {
+        NavHandler::instance().invalidateChrome();
+    }
     const bool progress =
         st == ST_DOWNLOADING || st == ST_FLASHING || st == ST_SUCCESS;
     const ::scene::Screen* target = progress ? &kScreenOtaProgress : &kScreenOtaCheck;
@@ -99,6 +99,8 @@ static void setState(State st) {
 
 void enter() {
     s_appActive    = true;
+    // D3: updates download over Wi-Fi, which is off while the phone carries Kami.
+    hal::wifi::setWifiNeeded(hal::wifi::WifiNeed::Ota, true);
     s_resourceError = nullptr;
     s_flashBegun   = false;
     s_written      = 0;
@@ -107,6 +109,7 @@ void enter() {
     s_retryAfterMs = 0;
     s_release      = {};
     s_channel      = services::ota_client::releaseChannel();
+    (void)services::firmware_update::cancelPendingNotice();
     if (services::firmware_update::noticeBusy()) {
         setState(ST_CHECKING);
         return;
@@ -123,8 +126,9 @@ void enter() {
 }
 
 void exitApp() {
+    hal::wifi::setWifiNeeded(hal::wifi::WifiNeed::Ota, false);
     services::ota_client::abortFlash();
-    if (!services::firmware_update::noticeBusy()) s_session.close();
+    s_session.close();
     s_flashBegun = false;
     s_appActive = false;
 }
@@ -133,22 +137,50 @@ void exitApp() {
 // Tick — state machine pump
 // ---------------------------------------------------------------------------
 
+static bool reserveNetwork() {
+    using Result = services::firmware_update::Session::Result;
+    switch (s_session.pollNetwork()) {
+    case Result::Waiting: return false;
+    case Result::Ready: return true;
+    case Result::BackgroundBusy: s_resourceError = "background network busy"; break;
+    case Result::AgentBusy: s_resourceError = "voice network busy"; break;
+    }
+    setState(ST_ERROR);
+    return false;
+}
+
 void tick() {
     switch (s_state) {
 
         case ST_CHECKING: {
             // The fetch blocks this task; paint "Checking..." before it starts.
             if (s_needRedraw) return;
+            (void)services::firmware_update::cancelPendingNotice();
             if (services::firmware_update::noticeBusy()) return;
-            if (!reserveNetwork()) { setState(ST_ERROR); return; }
             if (!hal::wifi::connected()) { setState(ST_NO_WIFI); return; }
+            if (!reserveNetwork()) return;
             // Wait out the retry delay before issuing the next attempt.
             if (s_retryAfterMs != 0) {
                 if ((uint32_t)(millis() - s_retryAfterMs) < 3000u) return;
                 s_retryAfterMs = 0;
             }
             if (!services::ota_client::fetchLatestRelease(s_channel, &s_release)) {
-                if (s_checkRetries < 3) {
+                auto isTransient = [](const char* err) {
+                    if (!err || !err[0]) return true;
+                    auto has = [err](const char* needle) {
+                        for (const char* h = err; *h; ++h) {
+                            const char* a = h;
+                            const char* b = needle;
+                            while (*a && *b && *a == *b) { ++a; ++b; }
+                            if (!*b) return true;
+                        }
+                        return false;
+                    };
+                    return has("waiting for network time") || has("network error") ||
+                           has("connect failed") || has("incomplete") ||
+                           has("disconnected") || has("HTTP 5") || has("HTTP 429");
+                };
+                if (s_checkRetries < 3 && isTransient(services::ota_client::lastError())) {
                     s_checkRetries++;
                     s_retryAfterMs = millis();
                     s_needRedraw   = true;
@@ -170,13 +202,24 @@ void tick() {
         case ST_CONFIRM:
         case ST_FOUND:
         case ST_UP_TO_DATE:
+            break;  // idle — waiting for user input
         case ST_NO_WIFI:
+            // Wi-Fi was parked for the phone (D3) or still joining: continue
+            // once it is up, as if the user had entered with Wi-Fi.
+            if (hal::wifi::connected()) { setState(ST_CONFIRM); break; }
+            {
+                // Repaint when "Connecting..." turns into "No WiFi" (or back).
+                static int lastComing = -1;
+                const int coming = (hal::wifi::connecting() || hal::wifi::parkedForPhone()) ? 1 : 0;
+                if (coming != lastComing) { lastComing = coming; s_needRedraw = true; }
+            }
+            break;
         case ST_ERROR:
             break;  // idle — waiting for user input
 
         case ST_DOWNLOADING: {
             if (!s_flashBegun) {
-                if (!reserveNetwork()) { setState(ST_ERROR); return; }
+                if (!reserveNetwork()) return;
                 if (!services::ota_client::beginFlash(s_release)) {
                     setState(ST_ERROR);
                     return;
@@ -211,6 +254,7 @@ void tick() {
 
         case ST_SUCCESS: {
             if ((uint32_t)(millis() - s_successMs) >= 2000u) {
+                (void)core::store::flushSync(3000u);
                 delay(100);
                 ESP.restart();
             }
@@ -236,6 +280,7 @@ void onInput(hal::input::InputEvent ev) {
         return;
     }
     if (ev.type != ET::ButtonA_Tap && ev.type != ET::ButtonC_Tap) return;
+    if (s_state == ST_FLASHING || s_state == ST_SUCCESS) return;
 
     // Exit and LB both leave the app from any idle screen.
     const bool exitChoice = ui::nav::isEnterTap(ev) && isListState(s_state) && !s_topFocus;
@@ -265,6 +310,7 @@ void onInput(hal::input::InputEvent ev) {
 }
 
 bool onChord() {
+    if (s_state == ST_FLASHING || s_state == ST_SUCCESS) return true;
     s_session.cancel();
     return false;  // let NavHandler pop
 }
@@ -343,10 +389,13 @@ static const char* listScenePrefix(State state) {
 
 // Version, then Channel / Status / New, then the action and Exit. `release`
 // holds the New value and must outlive the rows' use.
-static void listRows(State state, char* release, size_t releaseSize,
+static void listRows(State state, char* currentVer, size_t currentVerSize,
+                     char* release, size_t releaseSize,
                      ui::choice_list::Row (&rows)[ui::choice_list::kRows]) {
     using Row = ui::choice_list::Row;
-    rows[0] = Row::info("Version", OTA_FIRMWARE_VERSION);
+    snprintf(currentVer, currentVerSize, "%s", OTA_FIRMWARE_VERSION);
+    ui::choice_list::fitValue(currentVer, currentVerSize);
+    rows[0] = Row::info("Version", currentVer);
     const char* action = "Check for update";
     if (state == ST_FOUND) {
         releaseVersion(release, releaseSize);
@@ -377,17 +426,24 @@ static void buildOtaScene(ui::scene::Scene& scene, State state) {
         case ST_FOUND: {
             // Scene mirror for tooling; the device paints the list in onDraw.
             scene.clear();
+            char currentVer[sizeof(s_release.tag)];
             char release[sizeof(s_release.tag)];
             ui::choice_list::Row rows[ui::choice_list::kRows];
-            listRows(state, release, sizeof(release), rows);
+            listRows(state, currentVer, sizeof(currentVer), release, sizeof(release), rows);
             ui::choice_list::buildScene(scene, listScenePrefix(state), 280, 240, rows);
             break;
         }
 
         case ST_NO_WIFI:
             addHeader(scene, channelTitle);
-            addStatus(scene, "status.no_wifi.0", "No WiFi connection.", kUiMuted, 0);
-            addStatus(scene, "status.no_wifi.1", "Connect to WiFi first.", kUiMuted, 1);
+            // D3: Wi-Fi is coming back for the update (parked for the phone or
+            // still joining); the tick continues once it is up.
+            if (hal::wifi::connecting() || hal::wifi::parkedForPhone()) {
+                addStatus(scene, "status.no_wifi.0", "Connecting to WiFi...", kUiMuted, 0);
+            } else {
+                addStatus(scene, "status.no_wifi.0", "No WiFi connection.", kUiMuted, 0);
+                addStatus(scene, "status.no_wifi.1", "Connect to WiFi first.", kUiMuted, 1);
+            }
             addFooter(scene, "LB: Back");
             break;
 
@@ -409,6 +465,7 @@ static void buildOtaScene(ui::scene::Scene& scene, State state) {
         case ST_ERROR: {
             addHeader(scene,"Update failed");
             const char* remaining=s_resourceError?s_resourceError:services::ota_client::lastError();
+            if (!remaining || !remaining[0]) remaining = "Update check failed.";
             // Keep diagnostics legible at the standard size instead of shrinking
             // the entire speech bubble when the transport returns a long reason.
             for(int row=0;*remaining && row<5;++row) {
@@ -444,9 +501,10 @@ void onDraw(TFT_eSprite& canvas) {
     s_needRedraw = false;
 
     if (isListState(s_state)) {
+        char currentVer[sizeof(s_release.tag)];
         char release[sizeof(s_release.tag)];
         ui::choice_list::Row rows[ui::choice_list::kRows];
-        listRows(s_state, release, sizeof(release), rows);
+        listRows(s_state, currentVer, sizeof(currentVer), release, sizeof(release), rows);
         ui::choice_list::draw(canvas, rows);
         hal::display::markAllDirty();
         return;

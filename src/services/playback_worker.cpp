@@ -3,7 +3,7 @@
 namespace services { namespace audio {
 PlaybackWorker* PlaybackWorker::pending_ = nullptr;
 
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
 namespace {
 std::atomic<uint32_t> finishDelayMs{0};
 std::atomic<bool> finishDelayActive{false};

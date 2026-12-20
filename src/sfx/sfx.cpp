@@ -1,7 +1,6 @@
 #include "sfx/sfx.h"
 
 #include <Arduino.h>
-#include <Preferences.h>
 
 #include "services/media_volume.h"
 #include "sfx/audio_group.h"
@@ -9,52 +8,21 @@
 #include "sfx/sfx_typewriter.h"
 
 namespace sfx {
-namespace {
-
-constexpr char kPrefsNs[] = "sfxvol";
-constexpr char kVolumeKey[] = "ui";
-
-int s_volume = 100;
-bool s_loaded = false;
-
-int clampVolume(int v) {
-    if (v < 0) return 0;
-    if (v > 100) return 100;
-    return v;
-}
-
-}  // namespace
 
 void loadVolume() {
-    if (s_loaded) return;
-    Preferences p;
-    if (p.begin(kPrefsNs, true)) {
-        s_volume = clampVolume((int)p.getUChar(kVolumeKey, (uint8_t)s_volume));
-        p.end();
-    }
-    s_loaded = true;
+    services::audio::media_volume::load();
 }
 
 void saveVolume() {
-    loadVolume();
-    Preferences p;
-    if (!p.begin(kPrefsNs, false)) {
-        Serial.println("[sfx-vol] save failed: NVS open");
-        return;
-    }
-    p.putUChar(kVolumeKey, (uint8_t)s_volume);
-    p.end();
-    Serial.printf("[sfx-vol] saved ui=%d\n", s_volume);
+    services::audio::media_volume::saveVolume();
 }
 
 int volume() {
-    loadVolume();
-    return s_volume;
+    return services::audio::media_volume::volume();
 }
 
 void setVolume(int vol0to100) {
-    loadVolume();
-    s_volume = clampVolume(vol0to100);
+    services::audio::media_volume::setVolume(vol0to100);
 }
 
 int scaledVolumeBasisPoints() {
@@ -62,7 +30,12 @@ int scaledVolumeBasisPoints() {
 }
 
 void play(const SfxDef& def) {
+    if (scaledVolumeBasisPoints() <= 0) return;
     if (!beginPlaybackSession()) return;
+    if (scaledVolumeBasisPoints() <= 0) {
+        notePlaybackActivity(millis() + 8000u);
+        return;
+    }
 
     SfxVoice voice;
     voice.start(def);

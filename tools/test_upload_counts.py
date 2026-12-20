@@ -54,6 +54,7 @@ void xSemaphoreGive(TestMutex* m) { assert(heldMutex==m); heldMutex=nullptr; m->
 #include "upload_queue.h"
 #undef private
 #include "upload_queue_policy.h"
+namespace services { namespace outbox { inline void dumpDebugState() {} } }
 unsigned millis() { return 100; }
 struct SerialStub {
     std::string text;
@@ -75,6 +76,11 @@ int main() {
     auto counts=queue.counts();
     assert(counts.total==4 && counts.pending==1 && counts.failed==1 && counts.active==1);
     assert(queue.size()==4 && queue.pendingCount()==1 && queue.failedCount()==1);
+    assert(counts.videos==0);
+    // videos: pending video items only (in-flight and failed videos are not held).
+    for (auto& item : items) strcpy(item.type,"video");
+    assert(queue.counts().videos==1);
+    for (auto& item : items) item.type[0]=0;
     strcpy(items[0].lastError,"HTTP 401");
     assert(queue.counts().retrying==1 && queue.counts().pending==1);
     items[0].status=QSTATUS_UPLOADING;

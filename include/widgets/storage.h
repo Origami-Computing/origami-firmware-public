@@ -7,7 +7,7 @@ using services::custom_apps::Identity;
 using services::custom_apps::Package;
 using services::custom_apps::Catalog;
 using services::custom_apps::Result;
-enum class Operation { Catalog, Load, Install, Import, Remove, InitializeFlash, Sync, Download, PrepareNative, Receive };
+enum class Operation { Catalog, FlashCatalog, Load, Install, Import, Remove, InitializeFlash, Sync, Download, PrepareNative, Receive };
 // UI task only. Returns a nonzero operation ticket or zero if busy/unavailable.
 // Submission owns a copy of package bytes. No storage/network I/O on UI task.
 uint32_t request(Operation,const Identity& = Identity{},const uint8_t* bytes=nullptr,size_t size=0,

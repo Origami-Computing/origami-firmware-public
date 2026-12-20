@@ -15,10 +15,8 @@
 #include "core/menu_config.h"
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#include <Preferences.h>
-#include <WiFi.h>
 #include <esp_heap_caps.h>
-#include <soc/esp32s3/spiram.h>
+#include <esp_psram.h>
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
@@ -40,11 +38,8 @@ bool saveReport(uint32_t passed, uint32_t failed, bool accepted) {
 bool configureWifi(const char* ssid, const char* password) {
     if (!ssid || !password || !*ssid || strlen(ssid)>32 || strlen(password)>63) return false;
     if (!core::secrets::addWifiNetwork(ssid, password)) return false;
-    Preferences p;
-    if (!p.begin("factory", false)) return false;
-    bool ok = p.putString("wifi_ssid", ssid) == strlen(ssid); p.end();
     // Joining is deferred until the Wi-Fi test, after camera teardown.
-    return ok;
+    return core::store::putString("factory", "wifi_ssid", ssid);
 }
 void Session::close() {
     recording_.close(); playback_.closeSession(); network_.close();
@@ -74,10 +69,10 @@ void Session::start(Check check, uint32_t now) {
     snprintf(detail_,sizeof(detail_),"Checking...");
     if (check==Check::Memory) {
         auto* block=static_cast<uint32_t*>(heap_caps_malloc(4096,MALLOC_CAP_SPIRAM));
-        bool ok=block && esp_spiram_get_size()>=8*1024*1024 && ESP.getFlashChipSize()>=16*1024*1024;
+        bool ok=block && esp_psram_get_size()>=8*1024*1024 && ESP.getFlashChipSize()>=16*1024*1024;
         if(block){volatile uint32_t* probe=block;for(unsigned i=0;i<1024;++i)probe[i]=0x5aa50000u^i;
             for(unsigned i=0;i<1024;++i)ok=ok && probe[i]==(0x5aa50000u^i);heap_caps_free(block);}
-        passed_=ok;failed_=!ok;snprintf(detail_,sizeof(detail_),"Flash %uMB / PSRAM %uMB",ESP.getFlashChipSize()/1048576,unsigned(esp_spiram_get_size()/1048576));
+        passed_=ok;failed_=!ok;snprintf(detail_,sizeof(detail_),"Flash %uMB / PSRAM %uMB",ESP.getFlashChipSize()/1048576,unsigned(esp_psram_get_size()/1048576));
     } else if(check==Check::Storage) {
         const char* path="/.factory-test-tmp"; char readback[32]={};
         const char payload[]="Kami SD read/write check";
@@ -100,8 +95,8 @@ void Session::start(Check check, uint32_t now) {
         failed_=!cameraHeld_ || !camera_.start(HAL_CAMERA_FRAMESIZE_QVGA,HAL_CAMERA_PIXFORMAT_JPEG);
         started_=millis();snprintf(detail_,sizeof(detail_),"%s",failed_?"Camera unavailable / init failed":"Reading JPEG frames...");
     } else if(check==Check::Wifi) {
-        Preferences p;ssid_[0]=0;
-        if(p.begin("factory",true)){p.getString("wifi_ssid",ssid_,sizeof(ssid_));p.end();}
+        ssid_[0]=0;
+        (void)core::store::getString("factory", "wifi_ssid", ssid_, sizeof(ssid_), /*readOnly=*/true);
         failed_=!*ssid_ || !wifi_provision::connectSaved(ssid_);
         snprintf(detail_,sizeof(detail_),"%s",failed_?"Provision office Wi-Fi over USB":"Waiting for office network + DHCP");
 
@@ -193,8 +188,9 @@ void Session::tick(uint32_t now) {
         }
         passed_=frames_>=3;snprintf(detail_,sizeof(detail_),"Valid JPEG frames: %lu / 3",(unsigned long)frames_);
     }else if(check_==Check::Wifi){
-        passed_=hal::wifi::connected() && WiFi.SSID()==ssid_ && hal::wifi::getSTAIP().addr!=0;
-        if(passed_)snprintf(detail_,sizeof(detail_),"Office connected / RSSI %d dBm",int(WiFi.RSSI()));
+        char liveSsid[33]={};
+        passed_=hal::wifi::connected() && hal::wifi::currentSsid(liveSsid,sizeof(liveSsid)) && !strcmp(liveSsid,ssid_) && hal::wifi::getSTAIP().addr!=0;
+        if(passed_)snprintf(detail_,sizeof(detail_),"Office connected / RSSI %d dBm",int(hal::wifi::rssi()));
     }
     if(check_!=Check::AudioQuality && now-started_>(check_==Check::Ota?180000u:45000u) && !passed_ && !operatorReady_)failed_=true;
     if(passed_||failed_)close();

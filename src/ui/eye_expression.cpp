@@ -79,7 +79,9 @@ void eye(kami_expression::Shape shape,float cx,float cy,float nominal,float squa
     x-=33.5f;y-=45.5f;
     const float c=cosf(angle),s=sinf(angle);
     Point p={cx+(x*c-y*s)*unit,cy+(x*s+y*c)*unit*squash};
-    if(!first)line(previous,p,weight*fminf(1.f,squash));previous=p;first=false;
+    if(!first)line(previous,p,weight*fminf(1.f,squash));
+    previous=p;
+    first=false;
   };
   if(shape==Shape::Spiral){for(int i=0;i<=64;++i){float a=i/64.f*4*3.14159265f,r=23*i/64.f;point(33.5f+cosf(a)*r,45.5f+sinf(a)*r);}return;}
   if(shape==Shape::Squeeze){
@@ -142,7 +144,8 @@ void drawWakeFace(TFT_eSPI& t,int x,int y,int w,int h,float amount){
       px=(px-33.5f)*unit+(side?1:-1)*centerSeparation(88,kHomeSpacing)*.5f;
       py=(py-45.5f)*unit;
       Point p={x+w*.5f+px*c-py*s,y+h*.5f+px*s+py*c};
-      if(i)line(previous,p,11*unit);previous=p;
+      if(i)line(previous,p,11*unit);
+      previous=p;
     }
   }
   raster(t,x,y,w,h,0xffff,false,4);

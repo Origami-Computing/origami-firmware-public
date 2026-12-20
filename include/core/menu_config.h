@@ -170,6 +170,11 @@
 #define OTA_BASE_URL ""
 #endif
 
+// Written by scripts/build_cache.py from platformio.ini, so a version bump does
+// not change the compiler command of every file.
+#if !defined(OTA_FIRMWARE_VERSION) && __has_include("origami_firmware_version.h")
+#include "origami_firmware_version.h"
+#endif
 #ifndef OTA_FIRMWARE_VERSION
 #define OTA_FIRMWARE_VERSION "v0.0.0"
 #endif

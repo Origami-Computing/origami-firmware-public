@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix="kami-vibration-") as directory:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     write("Arduino.h", "#include <stdint.h>\n#include <stdio.h>\nuint32_t millis();\n")
-    write("hal/hal_io.h", "namespace hal { namespace io { void setVibration(bool); } }\n")
+    write("hal/hal_io.h", "namespace hal { namespace io { void setVibration(bool); bool writeVibration(bool); } }\n")
     write("core/store.h", "#include <stddef.h>\nnamespace core { namespace store { bool getBlob(const char*,const char*,void*,size_t); bool putBlob(const char*,const char*,const void*,size_t); } }\n")
     write("services/haptic_playback.h", "#pragma once\n#include <cstdint>\n#include \"core/haptic_effect.h\"\nnamespace services { namespace haptic_playback { struct Status {bool playing=false; uint32_t maxGapUs=0,transitions=0;}; inline void stop(bool=false){} inline bool start(const core::haptic::Effect&){return false;} inline bool startLoop(const core::haptic::Effect&,unsigned=4000){return false;} inline void renewLoop(){} inline Status status(){return Status{};} }}\n")
     write("test.cpp", r'''
@@ -34,7 +34,7 @@ static Pattern persisted{};
 static bool readable=false, writable=true, corrupt=false;
 static bool savedHaptics=true, hapticsSaved=false;
 uint32_t millis(){return now;}
-namespace hal { namespace io { void setVibration(bool value){writes.push_back(value);} } }
+namespace hal { namespace io { void setVibration(bool value){writes.push_back(value);} bool writeVibration(bool value){setVibration(value);return true;} } }
 namespace core { namespace store {
 bool getBlob(const char* space,const char* key,void* value,size_t size){
  if(!strcmp(key,"haptics")){assert(size==sizeof(bool));if(!hapticsSaved)return false;memcpy(value,&savedHaptics,size);return true;}

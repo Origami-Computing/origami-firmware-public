@@ -40,6 +40,8 @@ void setInputCurrentMode(InputCurrentMode mode);
 bool chargerPgActiveLow();
 /** CHG raw level — LOW = asserted = "charger actively pushing current to the cell". */
 bool chargerChgActiveLow();
+/** Single I2C port read for both PG and CHG active-low states. Returns false on I2C timeout/uninitialized. */
+bool readChargerPins(bool* pgActiveLow, bool* chgActiveLow);
 /** Legacy alias used by older call sites — returns PG ("input present"). */
 bool chargerStatsActiveLow();
 
@@ -121,6 +123,8 @@ bool readPowerSwitch();
 bool readPowerSwitchLevel(bool& down);
 /** One I2C transaction window: read A/B/C twice each (debounced). Use for chord / edge pairing. */
 bool readButtonsSnapshot(bool* outA, bool* outB, bool* outC = nullptr);
+/** One I2C transaction window: read A/B/C and SW1 power switch from Port 1 twice (debounced). */
+bool readButtonsAndPowerSnapshot(bool* outA, bool* outB, bool* outC, bool* outPwrSw);
 
 /**
  * Returns true once when an A+B chord is detected. rev4: poll-only (the TCA6424A

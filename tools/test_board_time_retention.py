@@ -23,10 +23,10 @@ extern FakeSerial Serial;
 void configTzTime(const char* tz, const char*, const char*);
 ''',
     'esp_attr.h': '#pragma once\n#define RTC_NOINIT_ATTR\n',
-    'esp_sntp.h': '#pragma once\n#include <sys/time.h>\ntypedef void (*sntp_sync_time_cb_t)(struct timeval*);\nvoid sntp_set_time_sync_notification_cb(sntp_sync_time_cb_t);\n',
+    'esp_sntp.h': '#pragma once\n#include <sys/time.h>\ntypedef void (*sntp_sync_time_cb_t)(struct timeval*);\nvoid sntp_set_time_sync_notification_cb(sntp_sync_time_cb_t);\ninline void esp_sntp_stop(void) {}\n',
     'esp_system.h': '#pragma once\ntypedef enum { ESP_RST_UNKNOWN, ESP_RST_POWERON, ESP_RST_EXT, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_INT_WDT, ESP_RST_TASK_WDT, ESP_RST_WDT, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT } esp_reset_reason_t;\nesp_reset_reason_t esp_reset_reason();\n',
     'esp_newlib.h': '#pragma once\nvoid esp_sync_counters_rtc_and_frc(void);\n',
-    'core/store.h': '#pragma once\n#include <stdint.h>\nnamespace core { namespace store { uint32_t getU32(const char*, const char*, uint32_t); bool putU32(const char*, const char*, uint32_t); } }\n',
+    'core/store.h': '#pragma once\n#include <stdint.h>\nnamespace core { namespace store { uint32_t getU32(const char*, const char*, uint32_t); bool putU32(const char*, const char*, uint32_t); bool getString(const char*, const char*, char*, unsigned long, bool = true); bool putString(const char*, const char*, const char*); } }\n',
     'esp_private/esp_clk.h': '#pragma once\n#include <stdint.h>\nuint32_t esp_clk_slowclk_cal_get(void);\n',
     'esp_timer.h': '#pragma once\n#include <stdint.h>\nint64_t esp_timer_get_time();\n',
     'freertos/FreeRTOS.h': '#pragma once\ntypedef int portMUX_TYPE;\n#define portMUX_INITIALIZER_UNLOCKED 0\n#define portENTER_CRITICAL(x) (void)(x)\n#define portEXIT_CRITICAL(x) (void)(x)\n',
@@ -68,6 +68,8 @@ static int g_rtcSyncs = 0; static bool g_nvsHas = false, g_nvsOk = true; static 
 namespace core { namespace store {
 uint32_t getU32(const char* ns, const char* key, uint32_t def) { assert(!strcmp(ns, "clock") && !strcmp(key, "sleep_ppm")); return g_nvsHas ? g_nvsPpm : def; }
 bool putU32(const char*, const char*, uint32_t v) { ++g_nvsWrites; if (!g_nvsOk) return false; g_nvsHas = true; g_nvsPpm = v; return true; }
+bool getString(const char*, const char*, char*, unsigned long, bool) { return false; }
+bool putString(const char*, const char*, const char*) { return true; }
 } }
 extern "C" void esp_sync_counters_rtc_and_frc(void) { ++g_rtcSyncs; }
 void configTzTime(const char* tz, const char*, const char*) { ++g_sntpStarts; setenv("TZ", tz, 1); tzset(); }

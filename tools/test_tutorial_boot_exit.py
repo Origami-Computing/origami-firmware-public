@@ -10,6 +10,7 @@ code=r'''
 #include <stdint.h>
 #include <initializer_list>
 #include <cassert>
+#include <cstring>
 bool s_active=false,s_talkPending=false,s_agentStarted=false,s_bootChecked=false;
 uint32_t now=0;
 unsigned pushed=0,popped=0,saved=0,stopped=0,suppressed=0,marks=0;
@@ -17,12 +18,12 @@ int app;
 struct Flow {static constexpr unsigned kPowerResume=165;};
 namespace ui {namespace kami_motion {bool playing=false;bool active(unsigned){return playing;}}}
 namespace services {namespace automation {bool capture=false;bool wantsInputCapture(){return capture;}}}
-unsigned returned=0,landed=0,phases=0;bool s_phoneLessons=false;
-struct {bool wifiOnly=false;void agentReturned(){++returned;}}s_flow;
+unsigned returned=0,landed=0,phases=0;bool s_phoneLessons=false,s_phoneLessonsDone=false;
+struct {bool wifiOnly=false;unsigned page=0;void agentReturned(){++returned;}void setPage(unsigned p){page=p;}}s_flow;
 void showLanded(){++landed;}void publishTalkPhase(){++phases;}
-bool setupRestart=false;unsigned doneSent=0;
+unsigned doneSent=0;
 char s_talkReply[8]="hi";const char* s_lastLesson=nullptr;
-namespace services {namespace phone_link {bool takeSetupRestart(){const bool r=setupRestart;setupRestart=false;return r;}void publishLesson(const char*,const char* =nullptr){++doneSent;}}}
+namespace services {namespace phone_link {void publishLesson(const char*,const char* =nullptr){++doneSent;}}}
 uint32_t millis(){return now;}void save(){++saved;}void stopSpeech(){++stopped;}
 struct {void println(const char*){}}Serial;
 namespace hal {namespace input {bool a=false,b=false;bool buttonADown(){return a;}bool buttonBDown(){return b;}void suppressUntilButtonsReleased(){++suppressed;}}}
@@ -32,7 +33,7 @@ Progress load(){return progress;}
 bool save(unsigned p,bool,unsigned,bool,bool,bool,bool){if(writeOk)progress.page=p;return writeOk;}
 bool markOffered(){++marks;if(writeOk)progress.offered=true;return writeOk;}
 }}
-namespace apps {namespace agent {bool home=true;bool isAtHomescreen(){return home;}}}
+namespace apps {namespace agent {bool home=true;bool isAtHomescreen(){return home;}void setOnboardingTalkMode(bool){}}}
 struct NavHandler {
  int levels=1;bool overlay=false;
  static NavHandler& instance(){static NavHandler nav;return nav;}
@@ -63,17 +64,14 @@ int main(){
  // Talk lesson: the agent's turn is mirrored, then the return goes to the
  // device outro, or back to the phone when the phone started the lessons.
  for(int phone=0;phone<2;++phone){
-  nav.levels=1;s_talkPending=true;s_agentStarted=false;s_phoneLessons=phone;apps::agent::home=false;
+  nav.levels=1;s_talkPending=true;s_agentStarted=false;s_phoneLessons=phone;s_phoneLessonsDone=false;s_lastLesson="reply";apps::agent::home=false;
   const unsigned p0=pushed,ph0=phases,r0=returned,l0=landed,d0=doneSent;serviceBootOffer();assert(s_agentStarted&&s_talkPending&&phases==ph0+1&&pushed==p0);
   apps::agent::home=true;serviceBootOffer();
   assert(!s_talkPending&&pushed==p0+1&&!s_phoneLessons&&returned==r0+(phone?0u:1u)&&landed==l0+(phone?1u:0u)&&doneSent==d0+(phone?1u:0u));
  }
- // A setup restart (BLE first after the talk lesson) lands back on the phone page.
- {services::onboarding_progress::progress=services::onboarding_progress::Progress{};services::onboarding_progress::writeOk=true;
-  const unsigned l0=landed,d0=doneSent;nav.levels=1;s_active=false;s_bootChecked=false;s_talkPending=false;setupRestart=true;serviceBootOffer();
-  assert(landed==l0+1&&doneSent==d0+1&&s_active&&!setupRestart);}
 }
 '''
+(root/".cache").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/".cache") as directory:
     p=Path(directory);(p/'test.cpp').write_text(code)
     subprocess.run(shlex.split(os.environ.get('CXX','c++'))+['-std=c++14',str(p/'test.cpp'),'-o',str(p/'test.exe')],check=True)
@@ -84,6 +82,7 @@ print('PASS first boot and unfinished reboot resume, completed migration, and no
 policy_start=source.index('static core::health::RuntimePolicy runtimePolicy() {')
 policy_end=source.index('\n}',policy_start)+2
 policy=source[policy_start:policy_end]
+(root/".cache").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/".cache") as directory:
     p=Path(directory)
     (p/'policy.cpp').write_text('#include "core/health_policy.h"\n#include <cassert>\nbool active; bool sessionActive(){return active;}\n'+policy+'\nint main(){active=true;auto p=runtimePolicy();assert(!p.allowPowerSleep&&!p.allowBatterySleep&&!p.allowIdleReturn);active=false;p=runtimePolicy();assert(p.allowPowerSleep&&p.allowBatterySleep);}')

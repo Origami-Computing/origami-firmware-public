@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cctype>
 #include <atomic>
 #include <esp_attr.h>
 extern "C" {
@@ -13,6 +15,10 @@ extern "C" {
 #include <esp_timer.h>
 #include <esp_private/esp_clk.h>  // esp_clk_slowclk_cal_get: RC period IDF uses
 #if defined(ORIGAMI_RTC_SLOW_8MD256)
+#include <esp_sleep.h>
+#if defined(CONFIG_RTC_CLK_SRC_INT_8MD256) && CONFIG_RTC_CLK_SRC_INT_8MD256
+#include <esp_private/esp_sleep_internal.h>
+#endif
 #include <soc/rtc.h>
 #endif
 #include <freertos/FreeRTOS.h>
@@ -26,7 +32,9 @@ extern "C" {
 namespace core {
 namespace time {
 
-static constexpr const char* kTimezone = "PST8PDT,M3.2.0,M11.1.0";
+static constexpr const char* kStoreTzKey = "tz_posix";
+static constexpr size_t kTzCap = 64;
+static char s_tz[kTzCap] = "PST8PDT,M3.2.0,M11.1.0";   // UI task; fallback US Pacific
 static constexpr time_t kSyncedEpochThreshold = (time_t)kValidEpochThreshold;
 
 // Survives deep sleep and software/panic/WDT resets, exactly like the RTC timer
@@ -58,19 +66,28 @@ static int64_t s_sampleMonoUs = 0;
 static uint32_t s_sampleSyncs = 0;
 
 // RC slow clock frequency (Hz) from a Q13.19 period in microseconds.
-#if defined(ORIGAMI_RTC_SLOW_8MD256)
+#if defined(ORIGAMI_RTC_SLOW_8MD256) && !defined(CONFIG_RTC_CLK_SRC_INT_8MD256)
 static constexpr uint32_t kTrialCalCycles = 2048;
 #endif
 
 #if defined(ORIGAMI_RTC_SLOW_8MD256)
-// Trial: boot re-selects the sdkconfig RC source, so select 8MD256 again here.
-// esp_clk_slowclk_cal_set banks elapsed ticks at the old period before writing
-// the new one, and esp_sleep_start keeps the 8M oscillator on for this source.
 static void selectTrialSlowClock() {
+#if defined(CONFIG_RTC_CLK_SRC_INT_8MD256) && CONFIG_RTC_CLK_SRC_INT_8MD256
+  // IDF 5.4+ selects and calibrates 8MD256 natively in bootloader + esp_clk_init().
+  // Because the bootloader already set RTC_SLOW_CLK to RC_FAST_D256, app-stage
+  // rtc_clk_slow_src_set() skips esp_sleep_sub_mode_config(ESP_SLEEP_RTC_USE_RC_FAST_MODE, true).
+  // Enable both the RC_FAST PD option (light sleep) and the RTC_USE_RC_FAST
+  // sub-mode (required by deep_sleep_start() to clear RTC_SLEEP_PD_INT_8M).
+  (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_ON);
+  (void)esp_sleep_sub_mode_config(ESP_SLEEP_RTC_USE_RC_FAST_MODE, true);
+#else
+  // Legacy precompiled IDF 4.4 fallback: boot re-selects the default RC source,
+  // so switch to 8MD256 at runtime and re-calibrate.
   rtc_clk_8m_enable(true, true);
   rtc_clk_slow_freq_set(RTC_SLOW_FREQ_8MD256);
   const uint32_t cal = rtc_clk_cal(RTC_CAL_RTC_MUX, kTrialCalCycles);
   if (cal) esp_clk_slowclk_cal_set(cal);
+#endif
 }
 #endif
 
@@ -93,13 +110,32 @@ static void onSntpSync(struct timeval* tv) {
   s_syncs.fetch_add(1);
 }
 
+// POSIX TZ: std name (3+ letters or <...>), offset, optional dst name and rule.
+// Light check of the character set and shape; newlib parses the rest.
+static bool validPosixTz(const char* tz) {
+  if (!tz) return false;
+  const size_t n = strlen(tz);
+  if (n < 4 || n >= kTzCap) return false;
+  if (!(isalpha((unsigned char)tz[0]) || tz[0] == '<')) return false;
+  bool digit = false;
+  for (size_t i = 0; i < n; ++i) {
+    const char c = tz[i];
+    if (isdigit((unsigned char)c)) digit = true;
+    else if (!isalpha((unsigned char)c) && !strchr("<>+-,.:/", c)) return false;
+  }
+  return digit;   // an offset is mandatory
+}
+
 void init() {
 #if defined(ORIGAMI_RTC_SLOW_8MD256)
   selectTrialSlowClock();
 #endif
-  // The timezone is a fixed product constant; apply it before anything formats a
-  // local time so a clock carried across sleep is shown in local time, not UTC.
-  setenv("TZ", kTimezone, 1);
+  // Apply the timezone (the phone's last one, else Pacific) before anything
+  // formats a local time so a clock carried across sleep is shown in local time.
+  char saved[kTzCap] = "";
+  if (core::store::getString("clock", kStoreTzKey, saved, sizeof(saved)) && validPosixTz(saved))
+    snprintf(s_tz, sizeof(s_tz), "%s", saved);
+  setenv("TZ", s_tz, 1);
   tzset();
   s_tz_configured = true;
   s_sntp_started = false;
@@ -169,12 +205,27 @@ void init() {
 
 bool isSynced() { return ::time(nullptr) > kSyncedEpochThreshold; }
 
+bool setFromPhone(int64_t epochMs) {
+  const int64_t seconds = epochMs / 1000;
+  // Plausible window: after the firmware's validity floor, before 2100.
+  if (seconds <= (int64_t)kValidEpochThreshold || seconds > 4102444800LL) return false;
+  if ((Source)s_source.load() != Source::Unset || isSynced()) return false;
+  struct timeval tv{(time_t)seconds, (suseconds_t)((epochMs % 1000) * 1000)};
+  settimeofday(&tv, nullptr);
+  // SNTP may have synced between the check and the set; it wins.
+  uint8_t expected = (uint8_t)Source::Unset;
+  if (!s_source.compare_exchange_strong(expected, (uint8_t)Source::Phone)) return false;
+  Serial.printf("[time] phone time.set epoch=%lld (SNTP still preferred)\n", (long long)seconds);
+  return true;
+}
+
 Source source() { return (Source)s_source.load(); }
 
 const char* sourceName(Source value) {
   switch (value) {
     case Source::Retained: return "retained";
     case Source::Network:  return "network";
+    case Source::Phone:    return "phone";
     default:               return "unset";
   }
 }
@@ -236,7 +287,7 @@ void service(uint32_t millis_now) {
   // polling boundary. Only one caller may start it; SNTP owns its own retries.
   if (!hal::wifi::connected() || s_sntp_started.exchange(true)) return;
   sntp_set_time_sync_notification_cb(onSntpSync);
-  configTzTime(kTimezone, "pool.ntp.org", "time.nist.gov");
+  configTzTime(s_tz, "pool.ntp.org", "time.nist.gov");
 }
 
 void prepareForDeepSleep() {
@@ -258,7 +309,28 @@ void prepareForDeepSleep() {
                 (long)::time(nullptr), (long)(sealed ? s_retained.sleepPpm : 0));
 }
 
+int64_t sleepCorrectedWallUs(int64_t rawWallUs) {
+  // Same arithmetic init() applies on wake, without mutating the record.
+  if (!retainedClockSealed(s_retained) || s_retained.sleepEnterUs <= 0) return rawWallUs;
+  const int64_t slept = rawWallUs - s_retained.sleepEnterUs;
+  return rawWallUs - sleepCorrectionUs(slept, s_retained.sleepPpm);
+}
+
 bool timezoneConfigured() { return s_tz_configured; }
+
+bool setTimezoneFromPhone(const char* posixTz) {
+  if (!validPosixTz(posixTz)) return false;
+  if (!strcmp(posixTz, s_tz)) return true;
+  snprintf(s_tz, sizeof(s_tz), "%s", posixTz);
+  setenv("TZ", s_tz, 1);
+  tzset();
+  s_tz_configured = true;
+  const bool stored = core::store::putString("clock", kStoreTzKey, s_tz);
+  Serial.printf("[time] timezone from phone: %s%s\n", s_tz, stored ? "" : " (not saved)");
+  return true;
+}
+
+const char* timezonePosix() { return s_tz; }
 
 uint32_t localDayKey() {
   if (!s_tz_configured || !isSynced()) return 0;
@@ -306,6 +378,14 @@ bool setSleepDriftPpmForTest(int32_t ppm) {
   return core::store::putU32(kStoreNs, kStorePpmKey, (uint32_t)ppm) && sealed;
 }
 bool devSntpHold() { return s_devSntpHold == kDevSntpHoldMagic; }
+void devForceUnset() {
+  if (s_sntp_started.exchange(false)) esp_sntp_stop();
+  struct timeval tv{0, 0};
+  settimeofday(&tv, nullptr);
+  s_retained.magic = 0;
+  s_source.store((uint8_t)Source::Unset);
+  Serial.println("[time] dev: clock forced unset (SNTP stopped)");
+}
 #endif
 
 }  // namespace time

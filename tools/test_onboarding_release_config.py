@@ -35,12 +35,14 @@ int main(){
 def main():
  with tempfile.TemporaryDirectory() as folder:
   temp=Path(folder);src=temp/'check.cpp';src.write_text(SOURCE)
-  for role,flags in [('custom',[]),('staging',['-DORIGAMI_STAGING_BUILD=1']),('production',['-DORIGAMI_PRODUCTION_BUILD=1'])]:
+  for role,flags in [('custom',[]),('staging',['-DORIGAMI_STAGING_BUILD=1']),('private-staging',['-DORIGAMI_ALLOW_STAGING_SERVER=1']),('production',['-DORIGAMI_PRODUCTION_BUILD=1'])]:
    binary=temp/(role+'.exe')
    subprocess.run(CXX+['-std=c++11','-I'+str(ROOT/'include'),'-I'+str(ROOT/'lib/qrcodegen/src'),*flags,'-x','c++',str(src),str(ROOT/'lib/qrcodegen/src/qrcodegen.c'),'-o',str(binary)],check=True)
    subprocess.run([str(binary)],check=True)
   bad=subprocess.run(CXX+['-std=c++11','-I'+str(ROOT/'include'),'-I'+str(ROOT/'lib/qrcodegen/src'),'-DORIGAMI_STAGING_BUILD=1','-DORIGAMI_PRODUCTION_BUILD=1','-fsyntax-only',str(src)],capture_output=True,text=True)
   assert bad.returncode and 'cannot target both' in bad.stderr
+  bad2=subprocess.run(CXX+['-std=c++11','-I'+str(ROOT/'include'),'-I'+str(ROOT/'lib/qrcodegen/src'),'-DORIGAMI_ALLOW_STAGING_SERVER=1','-DORIGAMI_PRODUCTION_BUILD=1','-fsyntax-only',str(src)],capture_output=True,text=True)
+  assert bad2.returncode and 'Production-locked firmware cannot allow staging server selection' in bad2.stderr
  print('PASS channel-specific API/setup URL, real QR capacity/quiet zone, empty credentials and conflicting-channel rejection')
 
 if __name__=='__main__':main()

@@ -214,6 +214,24 @@ bool chargerChgActiveLow() {
   return low;
 }
 
+bool readChargerPins(bool* pgActiveLow, bool* chgActiveLow) {
+  if (pgActiveLow) *pgActiveLow = false;
+  if (chgActiveLow) *chgActiveLow = false;
+  if (!s_initialized) return false;
+  const bool pgParked  = (s_parkedInputs & (1u << IOX_CHARGER_PG)) != 0u;
+  const bool chgParked = (s_parkedInputs & (1u << IOX_CHARGER_CHG)) != 0u;
+  if (pgParked && chgParked) return true;
+  if (!hal::bus::lockI2c(pdMS_TO_TICKS(50))) return false;
+  uint8_t port2 = 0xFF;
+  uint8_t txErr = 0, rxCount = 0;
+  const bool ok = s_tca.readPort(2, &port2, &txErr, &rxCount);
+  hal::bus::unlockI2c();
+  if (!ok) return false;
+  if (pgActiveLow)  *pgActiveLow  = !pgParked  && (((port2 >> (IOX_CHARGER_PG  & 7)) & 1u) == 0u);
+  if (chgActiveLow) *chgActiveLow = !chgParked && (((port2 >> (IOX_CHARGER_CHG & 7)) & 1u) == 0u);
+  return true;
+}
+
 uint8_t readMcpPortB() {
   hal::bus::lockI2c();
   uint8_t v = s_tca.readPort(2);  // rev4: charger/SD-detect/display live on port 2
@@ -390,7 +408,7 @@ bool sdEnableReadback() {
 }
 
 bool writeVibration(bool on) {
-  if (!s_initialized || !hal::bus::lockI2c(pdMS_TO_TICKS(10))) return false;
+  if (!s_initialized || !hal::bus::lockI2c(pdMS_TO_TICKS(on ? 10 : 25))) return false;
   const bool ok = s_tca.digitalWrite(IOX_VIBRATION_MOTOR, on ? HIGH : LOW);
   hal::bus::unlockI2c();
   return ok;
@@ -504,30 +522,42 @@ bool readPowerSwitchLevel(bool& down) {
   return true;
 }
 
-bool readButtonsSnapshot(bool* outA, bool* outB, bool* outC) {
-  *outA = false;
-  *outB = false;
+bool readButtonsAndPowerSnapshot(bool* outA, bool* outB, bool* outC, bool* outPwrSw) {
+  if (outA) *outA = false;
+  if (outB) *outB = false;
   if (outC) *outC = false;
+  if (outPwrSw) *outPwrSw = false;
   if (!s_initialized) return false;
   if (!hal::bus::lockI2c(pdMS_TO_TICKS(25))) return false;
-  // Buttons A/B/C all live on port 1 — one register read captures both edges
-  // atomically and twice for debounce.
-  const uint8_t p1a = s_tca.readPort(1);
-  const uint8_t p1b = s_tca.readPort(1);
+  // Buttons A/B/C and SW1 power switch all live on Port 1 — two port reads
+  // capture all four atomically with debounce and explicit I2C error status.
+  uint8_t p1a = 0xFF, p1b = 0xFF;
+  uint8_t txErr1 = 0, rx1 = 0, txErr2 = 0, rx2 = 0;
+  const bool ok1 = s_tca.readPort(1, &p1a, &txErr1, &rx1);
+  const bool ok2 = ok1 && s_tca.readPort(1, &p1b, &txErr2, &rx2);
   hal::bus::unlockI2c();
-  const uint8_t aBit = (uint8_t)(IOX_BUTTON_A & 7);
-  const uint8_t bBit = (uint8_t)(IOX_BUTTON_B & 7);
-  const uint8_t cBit = (uint8_t)(IOX_BUTTON_C & 7);
-  const bool a1 = ((p1a >> aBit) & 1u) == 0u;
-  const bool b1 = ((p1a >> bBit) & 1u) == 0u;
-  const bool c1 = ((p1a >> cBit) & 1u) == 0u;
-  const bool a2 = ((p1b >> aBit) & 1u) == 0u;
-  const bool b2 = ((p1b >> bBit) & 1u) == 0u;
-  const bool c2 = ((p1b >> cBit) & 1u) == 0u;
-  *outA = a1 && a2;
-  *outB = b1 && b2;
+  if (!ok2) return false;
+  const uint8_t aBit   = (uint8_t)(IOX_BUTTON_A & 7);
+  const uint8_t bBit   = (uint8_t)(IOX_BUTTON_B & 7);
+  const uint8_t cBit   = (uint8_t)(IOX_BUTTON_C & 7);
+  const uint8_t pwrBit = (uint8_t)(IOX_PWRSW & 7);
+  const bool a1   = ((p1a >> aBit) & 1u) == 0u;
+  const bool b1   = ((p1a >> bBit) & 1u) == 0u;
+  const bool c1   = ((p1a >> cBit) & 1u) == 0u;
+  const bool pwr1 = ((p1a >> pwrBit) & 1u) == 0u;
+  const bool a2   = ((p1b >> aBit) & 1u) == 0u;
+  const bool b2   = ((p1b >> bBit) & 1u) == 0u;
+  const bool c2   = ((p1b >> cBit) & 1u) == 0u;
+  const bool pwr2 = ((p1b >> pwrBit) & 1u) == 0u;
+  if (outA) *outA = a1 && a2;
+  if (outB) *outB = b1 && b2;
   if (outC) *outC = c1 && c2;
+  if (outPwrSw) *outPwrSw = pwr1 && pwr2;
   return true;
+}
+
+bool readButtonsSnapshot(bool* outA, bool* outB, bool* outC) {
+  return readButtonsAndPowerSnapshot(outA, outB, outC, nullptr);
 }
 
 bool takeChordAB() {

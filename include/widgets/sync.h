@@ -57,14 +57,6 @@ void requestPoll();
  * reach a checkpoint before timeoutMs.
  */
 bool suspendPolling(uint32_t timeoutMs = 5000);
-// Upload admission only: retire an idle paused poller so its internal stack is
-// returned to the heap. resumePolling requests a deferred service-task restart.
-bool reclaimPollingStack(uint32_t timeoutMs);
-// Read-only, any task: internal heap bytes reclaimPollingStack() could return now
-// (the poller's heap stack while it runs, else 0). An estimate for admission:
-// a poller borrowing the static network slot during phone setup returns none.
-size_t reclaimablePollingStackBytes();
-void restartPollingIfRequested();
 /** Nonblocking foreground handover; query acknowledgement before starting TLS. */
 void requestPollingPause();
 bool pollingPaused();
@@ -81,6 +73,12 @@ void resumePolling();
  * using atomic publication and read-clear. Multiple completions coalesce.
  */
 bool takeSyncNotification();
+
+// Driven exclusively by the permanent Core-0 `net_task` actor via composition
+// hooks (`services::net_actor::setWidgetSyncHooks`) wired at boot.
+bool hasForegroundWork();
+bool hasWorkDue(uint32_t nowMs);
+bool step(uint32_t nowMs);
 
 }  // namespace sync
 }  // namespace widgets

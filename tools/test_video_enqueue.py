@@ -17,7 +17,7 @@ code=r'''
 #include <new>
 #include <string>
 #include <vector>
-constexpr int MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2,UPLOAD_QUEUE_MAX_ITEMS=20;
+constexpr int MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2,UPLOAD_QUEUE_MAX_ITEMS=20,UPLOAD_QUEUE_CAPACITY=24;
 bool mounted=true,eraseOk=true,saveOk=true,manifestOk=true,noMemory=false,haveState=false;
 int allocations=0,erases=0,saves=0,manifests=0,notifies=0;size_t fileBytes=123;
 std::vector<std::string> events;
@@ -28,8 +28,7 @@ void heap_caps_free(void* p){if(p){--allocations;free(p);}}
 uint32_t millis(){return 100;}
 struct MutexGuard {bool taken=true;MutexGuard(int){}};
 struct {void println(const char*){}template<class...T>void printf(const char*,T...){}}Serial;
-struct {bool exists(const char*){return mounted;}}SD;
-namespace hal {namespace sd {bool fileInfo(const char*,size_t& bytes,uint32_t& modified){bytes=fileBytes;modified=1;return mounted;}}}
+namespace hal {namespace sd {bool exists(const char*){return mounted;}bool fileInfo(const char*,size_t& bytes,uint32_t& modified){bytes=fileBytes;modified=1;return mounted;}}}
 namespace core {namespace secrets {BackendConfig backendConfig(){return backend;}}}
 namespace services {namespace media_upload_index {bool remember(const char*,const char*,const char*,bool,uint32_t){return true;}}}
 bool receipt=false,hold=false,foreign=false,declined=false,unowned=false;int claims=0,captures=0;
@@ -38,7 +37,9 @@ enum class Ownership{Unavailable,SentHere,Unowned,Mine,Declined,Foreign};
 bool tracked(const char* p){return !strncmp(p,"/photos/",8)||!strncmp(p,"/videos/",8)||!strncmp(p,"/recordings/",12);}
 Ownership classify(const char*,bool upgrade){assert(!upgrade);return receipt?Ownership::SentHere:foreign?Ownership::Foreign:declined?Ownership::Declined:unowned?Ownership::Unowned:Ownership::Mine;}
 bool claim(const char*){++claims;return true;}bool recordOwnerAtCapture(const char*){++captures;return true;}
-bool suppressed(const char*){return hold;}bool clearSuppression(const char*){hold=false;return true;}}}
+struct Status{Ownership owner;bool suppressed,failed;};bool failedHere=false;int cleared=0;
+Status inspect(const char* p,bool u){return {classify(p,u),hold,failedHere};}bool clearFailure(const char*){++cleared;return true;}
+bool clearSuppression(const char*){hold=false;return true;}}}
 namespace services {namespace video_upload {
 bool binding(const core::secrets::BackendConfig& b,char (&out)[65]){if(!b.apiKey[0])return false;memset(out,!strcmp(b.apiKey,"account")?'b':'c',64);out[64]=0;return true;}
 Load load(const char*,Resume& out){if(!haveState)return Load::Missing;out=persisted;return Load::Ready;}
@@ -47,7 +48,8 @@ Save save(const char*,const Resume& r){++saves;events.push_back("state");if(!sav
 }}
 enum QueueItemStatus:uint8_t{QSTATUS_PENDING,QSTATUS_UPLOADING,QSTATUS_COMPLETED,QSTATUS_FAILED};
 '''+block(header,'struct QueueItem {')+';\n'+block(source,'static void clearRetryState(')+'\nclass UploadQueue {public:\n'+block(header,'    enum class VideoEnqueue')+r''';
- QueueItem items[20]{};QueueItem* m_items=items;int m_count=0,m_mutex=0;bool m_initialized=true;
+ QueueItem items[UPLOAD_QUEUE_CAPACITY]{};QueueItem* m_items=items;int m_count=0,m_mutex=0;bool m_initialized=true;uint8_t m_sessionRetries[UPLOAD_QUEUE_CAPACITY]{};
+ int videoSlotsUsedUnlocked()const;
  char m_inFlightId[24]{},m_mutationPath[96]{},m_lastStatus[64]{};
  VideoEnqueue enqueueVideo(const char*);
  bool enqueue(const char*,const char*,const char*,bool=true,uint32_t=0,bool=false);
@@ -56,7 +58,7 @@ enum QueueItemStatus:uint8_t{QSTATUS_PENDING,QSTATUS_UPLOADING,QSTATUS_COMPLETED
  bool saveManifestUnlocked(){++manifests;events.push_back("manifest");assert(m_count>0);return manifestOk;}
  void notifyWorker(){++notifies;events.push_back("notify");}
 };
-'''+block(source,'bool withinUploadPath(')+'\n'+block(source,'bool UploadQueue::mutationBlocksUnlocked(')+'\n'+block(source,'UploadQueue::VideoEnqueue UploadQueue::enqueueVideo(')+'\n'+block(source,'static bool receiptBacked(')+'\n'+block(source,'bool UploadQueue::enqueue(')+r'''
+'''+block(source,'bool withinUploadPath(')+'\n'+block(source,'int UploadQueue::videoSlotsUsedUnlocked(')+'\n'+block(source,'bool UploadQueue::mutationBlocksUnlocked(')+'\n'+block(source,'UploadQueue::VideoEnqueue UploadQueue::enqueueVideo(')+'\n'+block(source,'static bool receiptBacked(')+'\n'+block(source,'bool UploadQueue::enqueue(')+r'''
 void reset(){assert(!allocations);mounted=eraseOk=saveOk=manifestOk=true;noMemory=haveState=false;allocations=erases=saves=manifests=notifies=0;fileBytes=123;backend={};strcpy(backend.apiKey,"account");strcpy(backend.url,"https://fixture.invalid");persisted={};events.clear();}
 int main(){
  reset();{UploadQueue q;const char* image="/photos/IMG_123.jpg";
@@ -66,6 +68,8 @@ int main(){
  hold=false;foreign=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);
  foreign=false;declined=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);
  declined=false;assert(claims==0&&captures==0); // automatic admission never claims
+ // Media whose upload failed waits for its retry schedule or a manual send.
+ services::gallery_receipt::failedHere=true;assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==0);services::gallery_receipt::failedHere=false;
  hold=false;assert(q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==1);
  assert(!q.enqueue("image",image,"image/jpeg",false,0,true)&&q.m_count==1);
  q.m_count=20;hold=true;assert(q.enqueue("image","/photos/IMG_456.jpg","image/jpeg",false)&&!hold);
@@ -85,7 +89,13 @@ int main(){
  reset();{UploadQueue q;strcpy(q.m_inFlightId,"VID_test.avi");assert(q.enqueueVideo(path)==E::Busy&&events.empty());
  assert(!q.enqueue("image",path,"image/jpeg",false)&&events.empty());}
  reset();{UploadQueue q;strcpy(q.m_mutationPath,"/VIDEOS");assert(q.enqueueVideo(path)==E::Busy&&events.empty());assert(!q.enqueue("image",path,"image/jpeg",false));}
- reset();{UploadQueue q;q.m_count=20;assert(q.enqueueVideo(path)==E::Queued&&events.empty());}
+ // A full queue, or videos already holding all 20 video slots, sends the clip to the durable overflow.
+ reset();{UploadQueue q;q.m_count=UPLOAD_QUEUE_CAPACITY;assert(q.enqueueVideo(path)==E::Queued&&events.empty()&&services::gallery_receipt::cleared==1);}
+ reset();{UploadQueue q;q.m_count=UPLOAD_QUEUE_MAX_ITEMS;for(int i=0;i<q.m_count;++i)strcpy(q.items[i].type,"video");
+  assert(q.enqueueVideo(path)==E::Queued&&events.empty()&&q.m_count==UPLOAD_QUEUE_MAX_ITEMS);}
+ // Twenty photos leave a video slot: the clip takes a live slot (photos keep the reserved ones).
+ reset();{UploadQueue q;q.m_count=UPLOAD_QUEUE_MAX_ITEMS;for(int i=0;i<q.m_count;++i)strcpy(q.items[i].type,"image");
+  assert(q.enqueueVideo(path)==E::Queued&&q.m_count==UPLOAD_QUEUE_MAX_ITEMS+1&&manifests==1);}
  for(const char* bad:{"/other/VID_test.avi","/videos/../bad.avi","/videos/.hidden.avi","/videos/overly_long_recording_name.avi","/videos/VID_test.wav"}){
  reset();UploadQueue q;assert(q.enqueueVideo(bad)==E::Invalid&&events.empty());}
  reset();{UploadQueue q;assert(!q.enqueue("video",path,"video/x-msvideo",true)&&events.empty());assert(q.enqueue("video",path,"video/x-msvideo",false)&&q.m_count==1);}

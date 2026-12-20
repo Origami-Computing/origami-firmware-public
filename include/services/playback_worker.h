@@ -44,12 +44,12 @@ public:
     // Worker-only, after all resource accesses/logging; no object access follows.
     // The task may still execute vTaskDelete(nullptr), which uses no owner state.
     void finish() {
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
         delayFinishForTest();
 #endif
         state_.store(State::Idle, std::memory_order_release);
     }
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
     // One-shot diagnostic: delay acknowledgment, never actual driver work.
     // UI task arms at most 5 seconds; zero cancels an unused request.
     static bool armFinishDelayForTest(uint32_t ms);
@@ -82,7 +82,7 @@ public:
     static bool hasPendingCleanup();
 
 private:
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
     static void delayFinishForTest();
 #endif
     bool acquireControl();

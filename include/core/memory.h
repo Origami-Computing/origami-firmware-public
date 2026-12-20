@@ -14,6 +14,8 @@ struct Snapshot {
     size_t psramLargest;
     size_t dramFree;
     size_t dramLargest;
+    size_t dmaFree;
+    size_t dmaLargest;
 };
 
 /** Read PSRAM/internal free bytes and largest blocks without logging. */

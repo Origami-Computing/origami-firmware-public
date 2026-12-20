@@ -10,9 +10,14 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
-#include <WiFi.h>
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
+#include <esp_heap_caps.h>
+#include <new>
 #include "services/tls_trust.h"
+#include "services/watchdog_client.h"
+#include "services/net_poll.h"
+#include "core/watchdog.h"
 #include <ctype.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -103,35 +108,49 @@ void pollAutomationsFromBackend() {
   String     url = String(config.url) + String(AUTOMATION_POLL_PATH);
   const bool https = url.startsWith("https://");
 
-  // Retain the bounded handshake while enabling shared certificate verification.
-  // A deliberately configured HTTP endpoint keeps its separate plain client.
-  WiFiClientSecure secClient;
-  WiFiClient       plainClient;
-  if (https) {
-    services::tls::useRootBundle(secClient);
-    secClient.setHandshakeTimeout(8); // seconds
-  }
-  WiFiClient& wc = https ? static_cast<WiFiClient&>(secClient)
-                         : static_cast<WiFiClient&>(plainClient);
+  // Keep TLS/HTTP objects off net_task's 10 KiB internal stack.
+  struct PollIo {
+    // A+B can arrive after the TLS handshake, while GET waits for headers or
+    // a response body. Yield like telemetry and discard any partial snapshot.
+    WatchdogClient<WiFiClientSecure> secClient{5000u, 20000u, net_poll::stopRequested};
+    WatchdogClient<WiFiClient>       plainClient{5000u, 20000u, net_poll::stopRequested};
+    HTTPClient                       http;
+  };
+  void* ioMem = heap_caps_malloc(sizeof(PollIo), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!ioMem) ioMem = malloc(sizeof(PollIo));
+  if (!ioMem) return;
+  struct IoGuard {
+    PollIo* p;
+    ~IoGuard() { p->~PollIo(); heap_caps_free(p); }
+  } ioGuard{new (ioMem) PollIo()};
+  PollIo& io = *ioGuard.p;
 
-  HTTPClient http;
-  services::bounded_http::configure(http);
-  http.setConnectTimeout(5000);
-  http.setTimeout(5000);
-  if (!http.begin(wc, url)) return;
-  http.addHeader("X-Api-Key", config.apiKey);
-  http.setFollowRedirects(core::release_policy::productionOnly
+  if (https) {
+    io.secClient.useRootBundle();
+    io.secClient.setHandshakeTimeout(8); // seconds
+  }
+  WiFiClient& wc = https ? static_cast<WiFiClient&>(io.secClient)
+                         : static_cast<WiFiClient&>(io.plainClient);
+
+  services::bounded_http::configure(io.http);
+  io.http.setConnectTimeout(5000);
+  io.http.setTimeout(5000);
+  if (!io.http.begin(wc, url)) return;
+  io.http.addHeader("X-Api-Key", config.apiKey);
+  io.http.setFollowRedirects(core::release_policy::productionOnly
       ? HTTPC_DISABLE_FOLLOW_REDIRECTS : HTTPC_STRICT_FOLLOW_REDIRECTS);
-  const int code = http.GET();
+  core::watchdog::feed();
+  const int code = io.http.GET();
+  core::watchdog::feed();
   if (code != 200) {
-    http.end();
+    io.http.end();
     return;
   }
   String payload;
-  const bool bodyOk = services::bounded_http::read(http, 16u * 1024u, payload);
-  http.end();
+  const bool bodyOk = services::bounded_http::read(io.http, 16u * 1024u, payload);
+  io.http.end();
 
-  if (bodyOk) queueRecipeSnapshotJson(payload.c_str());
+  if (bodyOk && !net_poll::stopRequested()) queueRecipeSnapshotJson(payload.c_str());
 
 }
 
@@ -144,9 +163,16 @@ void beginRecipeTransport() {
 bool queueRecipeSnapshotJson(const char* json) {
   JsonDocument doc;
   if(deserializeJson(doc,json)) return false;
-  services::recipe_alerts::Snapshot snapshot;
-  if(!services::recipe_alerts::parseSnapshot(doc.as<JsonVariantConst>(),snapshot) || !s_inbox) return false;
-  return xQueueOverwrite(s_inbox,&snapshot)==pdTRUE;
+  // Keep Snapshot (~2.5 KiB) in PSRAM off net_task's 10 KiB internal stack.
+  void* mem = heap_caps_malloc(sizeof(services::recipe_alerts::Snapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!mem) mem = malloc(sizeof(services::recipe_alerts::Snapshot));
+  if (!mem) return false;
+  struct SnapGuard {
+    services::recipe_alerts::Snapshot* p;
+    ~SnapGuard() { p->~Snapshot(); heap_caps_free(p); }
+  } guard{new (mem) services::recipe_alerts::Snapshot()};
+  if(!services::recipe_alerts::parseSnapshot(doc.as<JsonVariantConst>(),*guard.p) || !s_inbox) return false;
+  return xQueueOverwrite(s_inbox,guard.p)==pdTRUE;
 }
 
 void pollTransportNow() {

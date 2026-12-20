@@ -35,7 +35,8 @@ inline const char* shapeName(Shape s) {
   static const char* names[]={"open","squeeze","bowl","arc","spiral"};return names[(unsigned)s];
 }
 inline float backOut(float p,float strength) {
-  if(p>=1)return 1;float q=eye_rig::clamp(p,0,1)-1,c=1.70158f*strength;
+  if(p>=1)return 1;
+  float q=eye_rig::clamp(p,0,1)-1,c=1.70158f*strength;
   return 1+(c+1)*q*q*q+c*q*q;
 }
 inline Frame blink(uint32_t ms,uint32_t hold=0) {

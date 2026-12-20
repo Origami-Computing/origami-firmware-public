@@ -1,10 +1,16 @@
 #pragma once
 
 namespace services { namespace net_poll { namespace lifecycle {
-// Internal worker/control handshake. RTOS deletion follows quiescence; neither
-// quiescence nor a null handle promises that idle has reclaimed the stack.
-void run(void*);
-void awaitPublication();
-bool claimRetirement();
-void publishQuiescence();
+// Internal step guard for single-actor net_task execution.
+bool enabled();
+class StepScope {
+public:
+    StepScope();
+    ~StepScope();
+    explicit operator bool() const { return entered_; }
+    StepScope(const StepScope&) = delete;
+    StepScope& operator=(const StepScope&) = delete;
+private:
+    bool entered_ = false;
+};
 } } }

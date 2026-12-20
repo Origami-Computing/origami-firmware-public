@@ -30,6 +30,9 @@ void init();
 /** Spawn wifi_mgr and svc_task after the critical UI task is allocated. */
 bool startBackgroundTasks();
 
+/** True once boot setup() has finished starting background services. */
+bool setupComplete();
+
 /** Notify that the user has interacted so the idle timer resets.
  *  Safe from UI or transport tasks; a later store replaces the timestamp. */
 void notifyUserActivity();
@@ -55,6 +58,15 @@ bool doBatterySleep();
 void testUpdatePrompt();
 /** Bounded USB regression escape hatch; does not alter saved sleep settings. */
 void armSleepTestWake(uint32_t delayMs);
+// Dev only: false = sleep never takes the dark upload-drain path (queued items
+// stay queued and untouched), so a test reaches the radio-off sleep.
+void setSleepUploadDrainForTest(bool enabled);
+// Dev only: false = sleep does not reserve the BT controller block, so wake
+// exercises the BLE recovery fallback.
+void setSleepBleReserveForTest(bool enabled);
+// Dev only: N (<= 40) sleep/wake cycles, mixing idle and after-hotspot sleeps;
+// stats survive a reset in RTC memory and repeat as a [soak] line.
+void startSleepSoak(uint32_t cycles);
 /** Real USB accessory/deep-sleep probe with a temporary RTC timer wake after
  * `wakeSeconds` (1..3600; out of range -> 8). No persisted wake/sleep settings
  * change; production SW1 retains GPIO wake. */

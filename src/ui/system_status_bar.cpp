@@ -6,7 +6,6 @@
 #include "config/ui_theme.h"
 #include "services/automation.h"
 #include "core/board_time.h"
-#include "hal/hal_ble.h"
 #include "hal/hal_power.h"
 #include "hal/hal_wifi.h"
 #include "ui/text_field.h"
@@ -21,13 +20,14 @@
 #include "ui/battery_indicator.h"
 #include "ui/instrument_text.h"
 #include "ui/proportional_text.h"
+#include "ui/rounded_fill.h"
 #include "services/battery_alerts.h"
 #include "services/device_fs.h"
 #include "services/uploads.h"
 #include "services/photo_upload_backlog.h"
+#include "services/phone_link.h"
 
 #include <TB_TFT_eSPI.h>
-#include <WiFi.h>
 #include <string.h>
 #include <esp_heap_caps.h>
 
@@ -86,7 +86,7 @@ void battery::printPreviewStatus() {
 /** Instant RSSI tier from driver (disconnected → 0). */
 static int8_t wifiTierRawFromEnv() {
   if (!hal::wifi::connected()) return 0;
-  int8_t rssi = WiFi.RSSI();
+  int8_t rssi = hal::wifi::rssi();
   if (rssi > 0) return 4;
   if (rssi == 0) return 3;
   if (rssi >= -55) return 4;
@@ -106,19 +106,43 @@ static int8_t wifiTierForPaint(bool connected, uint32_t now, int8_t connectedTie
   return connected ? connectedTier : connecting ? wifiConnectingTier(now - started) : 0;
 }
 
-static void drawBleGlyph(TFT_eSPI& tft, int x, int y, bool connected, uint16_t connInk,
-                         uint16_t discInk, uint16_t bg, bool transparent = false) {
-  tft.setTextFont(1);
-  tft.setTextSize(1);
-  tft.setTextDatum(TL_DATUM);
-  if (transparent) tft.setTextColor(connected ? connInk : discInk);
-  else tft.setTextColor(connected ? connInk : discInk, bg);
-  tft.drawString("B", x, y + 5);
-}
-
 // Per-item upload progress: a 31 x 3 px meter under the cloud and badge.
 // kSyncProgressNone hides it; otherwise the value is filled pixels (0..31).
 static constexpr uint8_t kSyncProgressNone = 0xFF, kSyncProgressWidth = 31;
+
+// The battery's charging bolt, 7 x 9. Shared by the battery painter and the
+// "videos wait for a charger" cloud so both show the same mark.
+static const uint8_t kBoltBitmap[9] = {0x0C,0x1C,0x18,0x30,0x7E,0x0C,0x18,0x10,0x20};
+static void drawBolt(TFT_eSPI& tft, int x, int y, uint16_t ink) {
+  for (int row = 0; row < 9; ++row)
+    for (int col = 0; col < 7; ++col)
+      if (kBoltBitmap[row] & (1 << (6 - col))) tft.drawPixel(x + col, y + row, ink);
+}
+
+// Held videos, 10 x 5 from its top-left: 6 x 5 body, 1 px gap, a 1 x 3 neck
+// and a 2 x 5 lens.
+static void drawCamcorder(TFT_eSPI& tft, int x, int y, uint16_t ink) {
+  tft.fillRect(x, y, 6, 5, ink);
+  tft.fillRect(x + 7, y + 1, 1, 3, ink);
+  tft.fillRect(x + 8, y, 2, 5, ink);
+}
+
+// Left-strip geometry from the real safe area: [Wi-Fi][4 px][rune][4 px][cloud].
+// The Wi-Fi slot is fitted past the case corner (x=24 on the rev-4 opening).
+// Without a phone the cloud keeps its familiar cx=64; with the rune it starts
+// 4 px after the rune (cloud ink spans cx-10..cx+11).
+struct RadioLayout { int wifiX, wifiY, runeX, syncCx, syncCy; };
+static RadioLayout radioLayout(int barH, bool rune) {
+  const auto safe = ui::safe_area::contentBoundary();
+  const int centredTop = (safe.y + barH - kWifiIconSize) / 2;
+  const auto wifi = ui::safe_area::fitBox({kScreenInsetX, centredTop > safe.y ? centredTop : safe.y,
+                                           kWifiIconSize, kWifiIconSize}, ui::safe_area::Region::Screen);
+  RadioLayout layout{wifi.x, wifi.y, wifi.x + kWifiIconSize + 4, 64, (safe.y + barH) / 2};
+  const int afterRune = layout.runeX + kBluetoothIconWidth + 4 + 10;
+  if (rune && afterRune > layout.syncCx) layout.syncCx = afterRune;
+  return layout;
+}
+
 static void drawSyncProgress(TFT_eSPI& tft, int cx, int cy, uint8_t filled, bool blocked) {
   if (filled == kSyncProgressNone) return;
   constexpr uint16_t kTrack = 0xEF5D, kFill = 0x1B5F, kFillBlocked = 0x94B2;
@@ -129,37 +153,60 @@ static void drawSyncProgress(TFT_eSPI& tft, int cx, int cy, uint8_t filled, bool
 // Counts of 1000 or more read "1k+"; a four-character "999+" would run into
 // the clock's opaque cell box, which starts at x=109 for every time format.
 static constexpr uint16_t kSyncCountCap = 1000;
+// Everything the sync glyph draws ends by this x; the clock field starts at
+// kSyncFieldRight (108), one pixel before the clock cell.
+static constexpr int kSyncInkRight = 106;
 
 // Count capsule: 15 px tall, its left cap where the one-digit circle sits.
-// Wider labels grow it rightward ("999" ends at x=106, "1k+" at x=99). Glyph
-// bounds of the 12 px digits equal their ink, so the label is centred on its
-// ink with 5 px either side rather than on its advance box.
-static void drawSyncCountCapsule(TFT_eSPI& tft, int left, int cy, uint16_t count, uint16_t color) {
+// Wider labels grow it rightward ("999" ends at x=106, "1k+" at x=99 with the
+// cloud at cx=64). Glyph bounds of the 12 px digits equal their ink, so the
+// label is centred on its ink with 5 px either side rather than on its advance
+// box. When the cloud sits after the Bluetooth rune the capsule must still end
+// by kSyncInkRight: it first slides left (never past minLeft, which keeps the
+// arrow clear), then counts over 99 read "99+" with tighter side padding.
+static int drawSyncCountCapsule(TFT_eSPI& tft, int left, int minLeft, int cy, uint16_t count, uint16_t color) {
+  constexpr int kPx = 12, kRadius = 7, kPad = 5, kHeight = 2 * kRadius + 1;
   char label[6];
+  int inkLeft = 0, inkWidth = 0;
+  auto measure = [&](const char* text) {
+    unsigned advance = 0;
+    int inkRight = 0;
+    for (const char* p = text; *p; ++p) {
+      const auto& g = ui::proportional::glyph(*p, kPx);
+      const int x = int((advance + 32) / 64) + g.x;
+      if (p == text) inkLeft = x;
+      inkRight = x + g.w;
+      advance += g.advance;
+    }
+    inkWidth = inkRight - inkLeft;
+  };
+  auto widthFor = [&](int pad) { return inkWidth + 2 * pad > kHeight ? inkWidth + 2 * pad : kHeight; };
   if (count >= kSyncCountCap) strcpy(label, "1k+");
   else snprintf(label, sizeof(label), "%u", static_cast<unsigned>(count));
-  constexpr int kPx = 12, kRadius = 7, kPad = 5, kHeight = 2 * kRadius + 1;
-  unsigned advance = 0;
-  int inkLeft = 0, inkRight = 0;
-  for (const char* p = label; *p; ++p) {
-    const auto& g = ui::proportional::glyph(*p, kPx);
-    const int x = int((advance + 32) / 64) + g.x;
-    if (p == label) inkLeft = x;
-    inkRight = x + g.w;
-    advance += g.advance;
+  measure(label);
+  int width = widthFor(kPad);
+  const int room = kSyncInkRight - minLeft + 1;
+  if (left + width - 1 > kSyncInkRight) {
+    if (width > room && count > 99) { strcpy(label, "99+"); measure(label); }
+    int pad = kPad;
+    while (widthFor(pad) > room && pad > 1) --pad;
+    width = widthFor(pad);
+    left = kSyncInkRight - width + 1 < minLeft ? minLeft : kSyncInkRight - width + 1;
   }
-  const int inkWidth = inkRight - inkLeft;
-  const int width = inkWidth + 2 * kPad > kHeight ? inkWidth + 2 * kPad : kHeight;
   tft.fillCircle(left + kRadius, cy, kRadius, color);
   tft.fillCircle(left + width - 1 - kRadius, cy, kRadius, color);
   tft.fillRect(left + kRadius, cy - kRadius, width - 2 * kRadius, kHeight, color);
   const int inkHeight = ui::proportional::height(label, kPx);
   ui::proportional::text(tft, label, left + (width - inkWidth) / 2 - inkLeft,
                          cy - kRadius + (kHeight - inkHeight) / 2, kPx, 0xFFFF, color);
+  return left + width - 1;
 }
 
-// Sync directions: 0 hidden, 1 upload, 2 download, 3 blocked, 4 no account.
-static constexpr uint8_t kSyncBlocked = 3, kSyncNoAccount = 4;
+// Sync directions: 0 hidden, 1 upload, 2 download, 3 blocked, 4 no account,
+// 5 videos wait for Wi-Fi, 6 videos wait for a charger. Grey (5, 6) means held
+// by policy; red (3) alone means nothing can advance.
+static constexpr uint8_t kSyncBlocked = 3, kSyncNoAccount = 4, kSyncHeldWifi = 5, kSyncHeldCharger = 6;
+static constexpr uint16_t kSyncHeldCloud = 0x8410, kSyncHeldCapsule = 0x7BEF;
 
 // No-account badge (design G4): grey person, 2 px red strike in a white channel.
 static void drawNoAccountBadge(TFT_eSPI& tft, int bx, int by) {
@@ -179,11 +226,16 @@ static void drawNoAccountBadge(TFT_eSPI& tft, int bx, int by) {
 
 // A cloud with one directional arrow and a blue count capsule. The cloud stays
 // still; sequential dots travel toward the transfer arrowhead. Signed out, a grey
-// closed cloud carries the no-account badge instead, with no count.
+// closed cloud carries the no-account badge instead, with no count. Held videos
+// (only) show a grey closed cloud holding a camcorder (waiting for Wi-Fi) or the
+// battery bolt (waiting for a charger) and a grey capsule with the held count.
+// heldMark: items are moving while videos are held; a grey camcorder follows
+// the blue capsule when it still ends by kSyncInkRight (one-digit counts).
 static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
                           uint8_t direction, uint16_t count, uint16_t ink,
-                          uint8_t progress = kSyncProgressNone) {
+                          uint8_t progress = kSyncProgressNone, bool heldMark = false) {
   const bool noAccount = direction == kSyncNoAccount;
+  const bool held = direction == kSyncHeldWifi || direction == kSyncHeldCharger;
   if (!count && !noAccount) return;
   auto boldLine = [&](int x0,int y0,int x1,int y1,uint16_t color) {
     for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx)
@@ -191,7 +243,7 @@ static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
   };
   const bool blocked = direction == kSyncBlocked;
   const uint16_t badgeColor = blocked ? 0xF800 : 0x1B5F;
-  if (noAccount) ink = 0x8410;
+  if (noAccount || held) ink = kSyncHeldCloud;
   // Wi-Fi-width cloud with an open base for the transfer arrow.
   boldLine(cx-3,cy+3,cx-8,cy+3,ink);
   boldLine(cx-8,cy+3,cx-10,cy+1,ink);
@@ -205,12 +257,19 @@ static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
   boldLine(cx+5,cy-6,cx+7,cy-5,ink);
   boldLine(cx+7,cy-5,cx+10,cy-2,ink);
   boldLine(cx+10,cy-2,cx+10,cy+0,ink);
-  if (blocked || noAccount) {
+  if (blocked || noAccount || held) {
     boldLine(cx-3,cy+3,cx+10,cy+3,ink);
     boldLine(cx+10,cy+0,cx+10,cy+3,ink);
   }
   if (noAccount) {
     drawNoAccountBadge(tft, cx + 13, cy + 5);
+    return;
+  }
+  if (held) {
+    // Centred on the cloud interior's centroid (cx + 0.5, cy - 1.7).
+    if (direction == kSyncHeldCharger) drawBolt(tft, cx - 3, cy - 7, kSyncHeldCloud);
+    else drawCamcorder(tft, cx - 4, cy - 4, kSyncHeldCloud);
+    drawSyncCountCapsule(tft, cx + 6, cx + 5, cy + 5, count, kSyncHeldCapsule);
     return;
   }
   // Dots, then shaft, then arrowhead; hold the completed arrow.
@@ -232,7 +291,10 @@ static void drawSyncGlyph(TFT_eSPI& tft, int cx, int cy, uint8_t frame,
     }
   }
   drawSyncProgress(tft, cx, cy, progress, blocked);
-  drawSyncCountCapsule(tft, cx + 6, cy + 5, count, badgeColor);
+  const int right = drawSyncCountCapsule(tft, cx + 6, cx + 5, cy + 5, count, badgeColor);
+  const int markLeft = right + 5;  // 4 px gap
+  if (heldMark && !blocked && markLeft + 9 <= kSyncInkRight)
+    drawCamcorder(tft, markLeft, cy + 3, kSyncHeldCloud);
 }
 
 
@@ -253,6 +315,10 @@ void SystemStatusBar::setBackgroundColor(uint16_t color) {
 
 static ui::TextField s_clockField;
 enum BarPart : uint8_t { WifiPart = 1, BatteryPart = 2, ClockPart = 4, AllParts = 7 };
+// Retained field boundaries: radio + sync [0, 108), clock [108, 186), battery
+// [186, 280). The sync glyph ends by x=106 and the clock cell starts at 109 for
+// every HH:MM, so a clock-only repaint never erases a capsule or held mark.
+static constexpr int kSyncFieldRight = 108, kBatteryFieldLeft = 186;
 
 static void paintClockCentered(TFT_eSPI& tft, int w, int barH, const char* clockBuf, uint16_t fgInk,
                                uint16_t barBg) {
@@ -267,18 +333,23 @@ static void paintClockCentered(TFT_eSPI& tft, int w, int barH, const char* clock
 // readable over any background). Shared by paint() and paintContentOverlay().
 static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t percent, bool estimated, bool ext, bool charging,
                           const char* clockBuf, int8_t wifiTierPaint, bool wifiConn,
-                          bool bleConn, bool redAlertBar, uint16_t syncCount,
-                          uint8_t syncDirection, uint8_t syncFrame, uint8_t syncProgress,
+                          uint8_t phone, bool hotspot, bool redAlertBar, uint16_t syncCount,
+                          uint8_t syncDirection, uint8_t syncFrame, uint8_t syncProgress, bool syncHeldMark,
                           uint16_t barBg, bool transparentClock = false, uint8_t parts = AllParts) {
   const uint16_t ink=statusBarInk(barBg);
   const auto safe = safe_area::contentBoundary();
-  const int wifiTop=max(safe.y,(safe.y+barH-kWifiIconSize)/2);
-  const auto wifi = safe_area::fitBox({kScreenInsetX,wifiTop,kWifiIconSize,kWifiIconSize},safe_area::Region::Screen);
   if (parts & WifiPart) {
-    drawWifiIcon(tft,wifi.x,wifi.y,wifiTierPaint,wifiConn || wifiTierPaint > 0,ink,barBg,transparentClock);
-    // Bluetooth is supplementary and appears only when connected.
-    if(bleConn) drawBleGlyph(tft,wifi.x+33,(safe.y+barH-20)/2,true,ink,ink,barBg,transparentClock);
-    drawSyncGlyph(tft, 64, (safe.y+barH)/2, syncFrame, syncDirection, syncCount, ink, syncProgress);
+    using Presence = services::phone_link::Presence;
+    const bool rune = phone != uint8_t(Presence::None);
+    const RadioLayout layout = radioLayout(barH, rune);
+    // Kami's own access point replaces the Wi-Fi arcs in the same slot.
+    if (hotspot) drawHotspotIcon(tft,layout.wifiX,layout.wifiY,ink,barBg,transparentClock);
+    else drawWifiIcon(tft,layout.wifiX,layout.wifiY,wifiTierPaint,wifiConn || wifiTierPaint > 0,ink,barBg,transparentClock);
+    // Bluetooth rune 4 px after the Wi-Fi slot: full ink while the phone link is
+    // up, muted while a paired phone is not linked, absent with no phone.
+    if (rune)
+      drawBluetoothIcon(tft,layout.runeX,layout.wifiY,phone == uint8_t(Presence::Linked),ink,barBg,transparentClock);
+    drawSyncGlyph(tft, layout.syncCx, layout.syncCy, syncFrame, syncDirection, syncCount, ink, syncProgress, syncHeldMark);
   }
   if (parts & BatteryPart) {
     const int bw=assets::battery_icon::kWidth,bh=assets::battery_icon::kHeight;
@@ -297,11 +368,7 @@ static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t 
     // Reserve/clear the bolt area even when unplugged, including overlay paints.
     tft.fillRect(bx-12,by+7,9,11,barBg);
     const uint16_t boltInk=ui::battery::blend(ink,barBg,ui::battery::boltAlpha(ext,batteryAnimationTime()));
-    if (ext) {
-      static const uint8_t bolt[] = {0x0C,0x1C,0x18,0x30,0x7E,0x0C,0x18,0x10,0x20};
-      for (int y=0;y<9;++y) for (int x=0;x<7;++x)
-        if (bolt[y] & (1 << (6-x))) tft.drawPixel(bx-12+x,by+8+y,boltInk);
-    }
+    if (ext) drawBolt(tft,bx-12,by+8,boltInk);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     s_boltAlpha=ui::battery::boltAlpha(ext,batteryAnimationTime()); s_shownCharging=charging;
     s_batteryShownPercent=percent; s_batteryShownExternal=ext;
@@ -338,7 +405,7 @@ static void drawBarGlyphs(TFT_eSPI& tft, int w, int barH, uint8_t segs, uint8_t 
   tft.setTextSize(1);
 }
 
-struct SyncIndicatorState { uint16_t count = 0; uint8_t direction = 0, frame = 0, progress = kSyncProgressNone; };
+struct SyncIndicatorState { uint16_t count = 0; uint8_t direction = 0, frame = 0, progress = kSyncProgressNone; bool heldMark = false; };
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 namespace {
@@ -384,10 +451,14 @@ static uint8_t syncProgressPixels(const UploadQueue* queue) {
 
 // The whole appearance rule, from one observation of its inputs. Pure, so the
 // live path and the bench rule fixture paint through identical decisions.
-static SyncIndicatorState syncStateFrom(bool accountLinked, bool wifiConnected,
+// `routing` is what services::uploads publishes: the route items can take now
+// and whether videos are held by policy (no Wi-Fi/hotspot, or low on battery).
+static SyncIndicatorState syncStateFrom(bool accountLinked, services::uploads::Routing routing,
                                         const services::device_fs::SyncStatus& fileSync,
                                         const UploadQueue::Counts& uploads, uint32_t photoPending,
                                         uint8_t progress, uint32_t now) {
+  using services::uploads::Route;
+  using services::uploads::VideoHold;
   SyncIndicatorState state;
   // Signed out there is nothing to sync to: no count, arrow or meter, whatever is
   // on the card or still queued (paused) from before sign-out.
@@ -398,23 +469,46 @@ static SyncIndicatorState syncStateFrom(bool accountLinked, bool wifiConnected,
   const uint32_t total = fileSync.remaining + uploads.total - uploads.photos + photoPending;
   state.count = total > kSyncCountCap ? kSyncCountCap : static_cast<uint16_t>(total);
   if (!state.count) return state;
+  // Held videos wait by policy. They are grey, never red: alone they show the
+  // held cloud; beside moving items they add a grey mark to the blue capsule.
+  const uint32_t heldVideos = routing.videoHold == VideoHold::None ? 0u
+      : static_cast<uint32_t>(uploads.videos) < total ? static_cast<uint32_t>(uploads.videos) : total;
+  if (heldVideos == total) {
+    state.direction = routing.videoHold == VideoHold::Charger ? kSyncHeldCharger : kSyncHeldWifi;
+    return state;
+  }
   state.progress = progress;
-  // Red means the sync cannot advance, not that something once went wrong.
-  // A failed or retrying item stays queued while later items upload, so the
-  // badge stays blue until every remaining item is offline, failed or retrying.
-  const bool fileSyncCanAdvance = fileSync.ok && fileSync.remaining;
+  // Red means the sync cannot advance on any route, not that something once
+  // went wrong. A failed or retrying item stays queued while later items upload,
+  // so the badge stays blue until every remaining item is offline, failed or
+  // retrying. Web-file sync and videos need Wi-Fi (published separately from the
+  // route: a relaying phone is preferred even on Wi-Fi). On the phone route the
+  // phone claims any due photo or voice note, including ones that failed on
+  // Wi-Fi before, so their old errors do not block it.
+  const bool wifi = routing.wifi || routing.route == Route::Wifi;
+  const bool phone = routing.route == Route::Phone;
+  const bool route = wifi || phone || routing.route == Route::Hotspot;
+  const bool fileSyncCanAdvance = wifi && fileSync.ok && fileSync.remaining;
   // An upload in flight is progress, even a retry of an item that failed before
   // (it stays counted as stalled until it succeeds).
-  const bool queueCanAdvance = uploads.active > 0 || uploads.pending > uploads.stalled;
+  const int movablePending = uploads.pending - static_cast<int>(heldVideos);
+  const int phonePending = uploads.pending - uploads.videos;
+  const bool queueCanAdvance = uploads.active > 0 || (phone && phonePending > 0) ||
+                               ((wifi || routing.route == Route::Hotspot) && movablePending > uploads.stalled);
   // Backlog photos not yet admitted can only enter while a queue slot is free.
   const bool backlogCanAdvance = photoPending > static_cast<uint32_t>(uploads.photos) &&
-                                 uploads.total < UPLOAD_QUEUE_MAX_ITEMS;
-  if (!wifiConnected || !(fileSyncCanAdvance || queueCanAdvance || backlogCanAdvance)) {
+                                 uploads.total < UPLOAD_QUEUE_CAPACITY;
+  if (!route || !(fileSyncCanAdvance || queueCanAdvance || backlogCanAdvance)) {
     state.direction = kSyncBlocked; // Closed cloud, red badge, no arrow.
     return state;
   }
+  if (heldVideos) {
+    const uint32_t moving = total - heldVideos;
+    state.count = moving > kSyncCountCap ? kSyncCountCap : static_cast<uint16_t>(moving);
+    state.heldMark = true;
+  }
   state.frame = 15; // Queued work holds the complete arrow.
-  const auto fileDirection = fileSync.ok && fileSync.remaining ? fileSync.direction : services::device_fs::SyncStatus::Direction::None;
+  const auto fileDirection = fileSyncCanAdvance ? fileSync.direction : services::device_fs::SyncStatus::Direction::None;
   state.direction = fileDirection == services::device_fs::SyncStatus::Direction::Upload ? 1
       : fileDirection == services::device_fs::SyncStatus::Direction::Download ? 2
       : uploads.active || uploads.pending || photoPending ? 1 : 0;
@@ -426,12 +520,20 @@ static SyncIndicatorState syncStateFrom(bool accountLinked, bool wifiConnected,
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 namespace {
 // Bench rule fixture: substitutes the observed inputs, never the decision.
-struct SyncRuleFixture { bool on = false, linked = true, wifi = true; UploadQueue::Counts counts{}; uint8_t progress = kSyncProgressNone; uint32_t started = 0; } s_syncRule;
+struct SyncRuleFixture { bool on = false, linked = true; services::uploads::Routing routing{}; UploadQueue::Counts counts{}; uint8_t progress = kSyncProgressNone; uint32_t started = 0; } s_syncRule;
 }
 void SystemStatusBar::setSyncRuleFixture(bool on, bool linked, bool wifi, int pending, int active,
-                                         int stalled, int failed, uint8_t progress) {
+                                         int stalled, int failed, uint8_t progress,
+                                         int videos, bool phone, bool charger) {
+  using services::uploads::Route;
+  using services::uploads::VideoHold;
   s_syncRule = SyncRuleFixture{};
-  s_syncRule.on = on; s_syncRule.linked = linked; s_syncRule.wifi = wifi;
+  s_syncRule.on = on; s_syncRule.linked = linked;
+  // Same derivation as services::uploads::serviceUi, from the fixture's facts.
+  s_syncRule.routing.route = phone ? Route::Phone : wifi ? Route::Wifi : Route::None;
+  s_syncRule.routing.wifi = wifi;
+  s_syncRule.routing.videoHold = !wifi ? VideoHold::Wifi : charger ? VideoHold::Charger : VideoHold::None;
+  s_syncRule.counts.videos = videos;
   s_syncRule.progress = progress; s_syncRule.started = millis();
   s_syncRule.counts.pending = pending; s_syncRule.counts.active = active;
   s_syncRule.counts.stalled = stalled; s_syncRule.counts.failed = failed;
@@ -439,7 +541,7 @@ void SystemStatusBar::setSyncRuleFixture(bool on, bool linked, bool wifi, int pe
 }
 #endif
 
-static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
+static SyncIndicatorState syncIndicatorState(services::uploads::Routing routing, uint32_t now) {
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
   if (s_syncFixture.count && uint32_t(now - s_syncFixture.started) >= 120000u) s_syncFixture.count = 0;
   if (s_syncFixture.count) {
@@ -455,7 +557,7 @@ static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
   if (s_syncRule.on) {
     services::device_fs::SyncStatus idle{};
     idle.ok = true;
-    return syncStateFrom(s_syncRule.linked, s_syncRule.wifi, idle, s_syncRule.counts, 0,
+    return syncStateFrom(s_syncRule.linked, s_syncRule.routing, idle, s_syncRule.counts, 0,
                          s_syncRule.progress, now);
   }
 #endif
@@ -463,7 +565,7 @@ static SyncIndicatorState syncIndicatorState(bool wifiConnected, uint32_t now) {
   services::device_fs::getSyncStatus(fileSync);
   const auto* uploadQueue = services::uploads::readyQueue();
   const auto uploads = uploadQueue ? uploadQueue->counts() : UploadQueue::Counts{};
-  return syncStateFrom(services::uploads::accountLinked(), wifiConnected, fileSync, uploads,
+  return syncStateFrom(services::uploads::accountLinked(), routing, fileSync, uploads,
                        services::photo_upload_backlog::pending(uploads),
                        syncProgressPixels(uploadQueue), now);
 }
@@ -483,8 +585,10 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   char clockBuf[8];
   core::time::formatClockHHMM(clockBuf, sizeof(clockBuf));
   const bool wifiConn = hal::wifi::connected();
-  const bool bleConn  = hal::ble::clientConnected();
-  const auto sync = syncIndicatorState(wifiConn, millis());
+  const uint8_t phone = uint8_t(services::phone_link::presence());
+  const auto routing = services::uploads::routing();
+  const bool hotspot = routing.route == services::uploads::Route::Hotspot;
+  const auto sync = syncIndicatorState(routing, millis());
   const bool redAlertBar = services::automation::activeAlertUsesRedStatusBar();
 
   const int8_t measuredTier = wifiTierRawFromEnv();
@@ -516,9 +620,10 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
                     background_color_ != last_background_color_;
   const bool clockChanged = strcmp(clockBuf, last_clock_) != 0;
   const bool wifiChanged = wifiConn != sLastWifiConn ||
-                          wifiTierPaint != last_wifi_tier_ || bleConn != last_ble_conn_ ||
+                          wifiTierPaint != last_wifi_tier_ || phone != last_phone_ || hotspot != last_hotspot_ ||
                           sync.count != last_sync_count_ || sync.direction != last_sync_direction_ ||
-                          sync.frame != last_sync_frame_ || sync.progress != last_sync_progress_;
+                          sync.frame != last_sync_frame_ || sync.progress != last_sync_progress_ ||
+                          sync.heldMark != last_sync_held_mark_;
   const bool batteryChanged = hal::power::charging(p) != shown_charging_ ||
       last_bolt_alpha_ != boltAlpha || batteryDim != last_battery_dim_ ||
       segs != last_bat_segs_ || p.battery_percent != last_bat_percent_ ||
@@ -534,28 +639,28 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   const uint16_t barBg = background_color_;
   // Three disjoint retained fields. Clear/repaint only the field whose visible
   // state changed; navigation invalidates all fields when their backing changes.
-  // The existing glyph geometry fits within these thirds (including BLE/bolt).
+  // Radio and sync glyphs end by x=106; the clock cell starts at 109.
   if (full) {
     tft.fillRect(0, 0, w, barH, barBg);
     hal::display::markDirty(0, barH);
   } else {
     if (parts & WifiPart) {
-      tft.fillRect(0, 0, w/3, barH, barBg);
-      hal::display::markDirtyRect(0, 0, w/3, barH);
+      tft.fillRect(0, 0, kSyncFieldRight, barH, barBg);
+      hal::display::markDirtyRect(0, 0, kSyncFieldRight, barH);
     }
     if (parts & ClockPart) {
-      tft.fillRect(w/3, 0, 2*w/3-w/3, barH, barBg);
-      hal::display::markDirtyRect(w/3, 0, 2*w/3-w/3, barH);
+      tft.fillRect(kSyncFieldRight, 0, kBatteryFieldLeft-kSyncFieldRight, barH, barBg);
+      hal::display::markDirtyRect(kSyncFieldRight, 0, kBatteryFieldLeft-kSyncFieldRight, barH);
     }
     if (parts & BatteryPart) {
-      tft.fillRect(2*w/3, 0, w-2*w/3, barH, barBg);
-      hal::display::markDirtyRect(2*w/3, 0, w-2*w/3, barH);
+      tft.fillRect(kBatteryFieldLeft, 0, w-kBatteryFieldLeft, barH, barBg);
+      hal::display::markDirtyRect(kBatteryFieldLeft, 0, w-kBatteryFieldLeft, barH);
     }
   }
   drawBarGlyphs(tft, w, barH, segs, p.battery_percent, p.battery_estimated,
                 ext, hal::power::charging(p), clockBuf, wifiTierPaint,
-                wifiConn, bleConn, redAlertBar, sync.count, sync.direction, sync.frame,
-                sync.progress, barBg, false, parts);
+                wifiConn, phone, hotspot, redAlertBar, sync.count, sync.direction, sync.frame,
+                sync.progress, sync.heldMark, barBg, false, parts);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
   ++paint_stats_.paints;
   if (full) ++paint_stats_.full;
@@ -572,7 +677,9 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   last_bat_estimated_  = p.battery_estimated;
   last_ext_power_      = ext;
   sLastWifiConn        = wifiConn;
-  last_ble_conn_       = bleConn;
+  last_phone_          = phone;
+  last_hotspot_        = hotspot;
+  last_sync_held_mark_ = sync.heldMark;
   last_sync_count_ = sync.count;
   last_sync_direction_ = sync.direction;
   last_sync_frame_ = sync.frame;
@@ -591,12 +698,14 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   shown_charging_ = hal::power::charging(p);
   shown_wifi_tier_ = wifiTierPaint;
   shown_wifi_conn_ = wifiConn;
-  shown_ble_conn_  = bleConn;
+  shown_phone_     = phone;
+  shown_hotspot_   = hotspot;
   shown_red_alert_ = redAlertBar;
   shown_sync_count_ = sync.count;
   shown_sync_direction_ = sync.direction;
   shown_sync_frame_ = sync.frame;
   shown_sync_progress_ = sync.progress;
+  shown_sync_held_mark_ = sync.heldMark;
   strncpy(shown_clock_, clockBuf, sizeof(shown_clock_));
   shown_clock_[sizeof(shown_clock_) - 1] = '\0';
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -605,12 +714,38 @@ bool SystemStatusBar::paint(TFT_eSPI& tft) {
   return true;
 }
 
-void SystemStatusBar::paintDirect() {
+// One retained off-panel strip, shared by the direct and faded paths.
+static TFT_eSprite* retainedStrip() {
   static TFT_eSprite strip(&hal::display::directTft());
   if (!strip.created()) {
     strip.setColorDepth(16);
-    if (!strip.createSprite(280,kSystemStatusBarH)) return;
+    if (!strip.createSprite(280,kSystemStatusBarH)) return nullptr;
   }
+  return &strip;
+}
+
+void SystemStatusBar::paintFaded(TFT_eSPI& tft, uint8_t opacity) {
+  TFT_eSprite* strip = retainedStrip();
+  if (!strip) return;  // The complete bar still arrives with the settled frame.
+  paint(*strip);
+  // Both buffers hold byte-swapped RGB565 rows of 280 pixels. Blend them in
+  // place: per-pixel read/draw calls cost about one animation frame.
+  TFT_eSprite& canvas = hal::display::canvas();
+  if (&tft != static_cast<TFT_eSPI*>(&canvas)) return;
+  auto* under = static_cast<uint16_t*>(canvas.getPointer());
+  const auto* bar = static_cast<const uint16_t*>(strip->getPointer());
+  if (!under || !bar) return;
+  const auto swap = [](uint16_t v) { return uint16_t(v >> 8 | v << 8); };
+  for (int i = 0; i < 280 * kSystemStatusBarH; ++i) {
+    if (bar[i] != under[i]) under[i] = swap(ui::rounded_fill::blend(swap(bar[i]), swap(under[i]), opacity));
+  }
+  hal::display::markDirty(0, kSystemStatusBarH);
+}
+
+void SystemStatusBar::paintDirect() {
+  TFT_eSprite* retained = retainedStrip();
+  if (!retained) return;
+  TFT_eSprite& strip = *retained;
   if (!paint(strip)) return;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
   captureStrip(strip);
@@ -622,9 +757,11 @@ void SystemStatusBar::paintDirect() {
   const int w=strip.width();
   if (painted_parts_ == AllParts) strip.pushSprite(0,0);
   else {
-    if (painted_parts_ & WifiPart) strip.pushSprite(0,0,0,0,w/3,kSystemStatusBarH);
-    if (painted_parts_ & ClockPart) strip.pushSprite(w/3,0,w/3,0,2*w/3-w/3,kSystemStatusBarH);
-    if (painted_parts_ & BatteryPart) strip.pushSprite(2*w/3,0,2*w/3,0,w-2*w/3,kSystemStatusBarH);
+    if (painted_parts_ & WifiPart) strip.pushSprite(0,0,0,0,kSyncFieldRight,kSystemStatusBarH);
+    if (painted_parts_ & ClockPart)
+      strip.pushSprite(kSyncFieldRight,0,kSyncFieldRight,0,kBatteryFieldLeft-kSyncFieldRight,kSystemStatusBarH);
+    if (painted_parts_ & BatteryPart)
+      strip.pushSprite(kBatteryFieldLeft,0,kBatteryFieldLeft,0,w-kBatteryFieldLeft,kSystemStatusBarH);
   }
   hal::display::endDirectDraw();
 }
@@ -634,7 +771,8 @@ void SystemStatusBar::paintContentOverlay(TFT_eSPI& tft) {
   const int barH = kSystemStatusBarH;
   const uint16_t barBg = background_color_;
   drawBarGlyphs(tft, w, barH, shown_segs_, shown_percent_, shown_estimated_, shown_ext_, shown_charging_, shown_clock_, shown_wifi_tier_,
-                shown_wifi_conn_, shown_ble_conn_, shown_red_alert_, shown_sync_count_, shown_sync_direction_, shown_sync_frame_, shown_sync_progress_, barBg,
+                shown_wifi_conn_, shown_phone_, shown_hotspot_, shown_red_alert_, shown_sync_count_, shown_sync_direction_,
+                shown_sync_frame_, shown_sync_progress_, shown_sync_held_mark_, barBg,
                 /*transparentClock=*/true);
 }
 
@@ -645,14 +783,17 @@ void SystemStatusBar::paintGlyphOverlay(TFT_eSPI& tft, uint16_t bg) {
   char clockBuf[8];
   core::time::formatClockHHMM(clockBuf, sizeof(clockBuf));
   const bool wifiConn = hal::wifi::connected();
-  const bool bleConn = hal::ble::clientConnected();
+  const uint8_t phone = uint8_t(services::phone_link::presence());
+  const auto routing = services::uploads::routing();
+  const bool hotspot = routing.route == services::uploads::Route::Hotspot;
   const bool redAlertBar = services::automation::activeAlertUsesRedStatusBar();
-  const auto sync = syncIndicatorState(wifiConn, millis());
+  const auto sync = syncIndicatorState(routing, millis());
   const int8_t wifiTierPaint = wifiTierForPaint(wifiConn, millis(), wifiTierRawFromEnv());
   const uint16_t barBg = bg;
 
   drawBarGlyphs(tft, tft.width(), kSystemStatusBarH, segs, p.battery_percent, p.battery_estimated, ext, hal::power::charging(p), clockBuf, wifiTierPaint,
-                wifiConn, bleConn, redAlertBar, sync.count, sync.direction, sync.frame, sync.progress, barBg, /*transparentClock=*/true);
+                wifiConn, phone, hotspot, redAlertBar, sync.count, sync.direction, sync.frame, sync.progress, sync.heldMark,
+                barBg, /*transparentClock=*/true);
   hal::display::markDirty(0, kSystemStatusBarH);
 
   shown_segs_ = segs;
@@ -662,12 +803,14 @@ void SystemStatusBar::paintGlyphOverlay(TFT_eSPI& tft, uint16_t bg) {
   shown_charging_ = hal::power::charging(p);
   shown_wifi_tier_ = wifiTierPaint;
   shown_wifi_conn_ = wifiConn;
-  shown_ble_conn_ = bleConn;
+  shown_phone_ = phone;
+  shown_hotspot_ = hotspot;
   shown_red_alert_ = redAlertBar;
   shown_sync_count_ = sync.count;
   shown_sync_direction_ = sync.direction;
   shown_sync_frame_ = sync.frame;
   shown_sync_progress_ = sync.progress;
+  shown_sync_held_mark_ = sync.heldMark;
   strncpy(shown_clock_, clockBuf, sizeof(shown_clock_));
   shown_clock_[sizeof(shown_clock_) - 1] = '\0';
 #ifdef ORIGAMI_DEV_SERIAL_INPUT

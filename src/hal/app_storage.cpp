@@ -6,6 +6,7 @@
 #include <esp_partition.h>
 #include <esp_flash.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -19,7 +20,30 @@
 
 namespace hal { namespace app_storage {
 namespace {
-bool flashMounted = false;
+enum class FlashState : uint8_t { Untried = 0, Mounted, Failed };
+FlashState flashState = FlashState::Untried;
+StaticSemaphore_t flashMutexBuf{};
+SemaphoreHandle_t flashMutex = nullptr;
+portMUX_TYPE flashMutexInitMux = portMUX_INITIALIZER_UNLOCKED;
+
+void lockFlashMount() {
+    if (!flashMutex) {
+        portENTER_CRITICAL(&flashMutexInitMux);
+        if (!flashMutex) {
+            flashMutex = xSemaphoreCreateMutexStatic(&flashMutexBuf);
+        }
+        portEXIT_CRITICAL(&flashMutexInitMux);
+    }
+    if (flashMutex) {
+        xSemaphoreTake(flashMutex, portMAX_DELAY);
+    }
+}
+
+void unlockFlashMount() {
+    if (flashMutex) {
+        xSemaphoreGive(flashMutex);
+    }
+}
 // No lock remains held between filesystem operations/chunks.
 struct Bus {
     Medium medium; bool ok;
@@ -47,10 +71,14 @@ Result mount(Medium m) {
         if(!hal::sd::mounted())return Result::Unavailable;
         return hal::sd::ensureDir("/custom_apps")?Result::Ok:Result::Io;
     }
-    if(flashMounted)return Result::Ok;
-    if(!partition())return Result::Unavailable;
-    flashMounted=LittleFS.begin(false,"/customapps",8,"customapps");
-    return flashMounted?Result::Ok:Result::Corrupt;
+    lockFlashMount();
+    if(flashState==FlashState::Mounted){unlockFlashMount();return Result::Ok;}
+    if(flashState==FlashState::Failed){unlockFlashMount();return Result::Corrupt;}
+    if(!partition()){unlockFlashMount();return Result::Unavailable;}
+    const bool ok=LittleFS.begin(false,"/customapps",8,"customapps");
+    flashState=ok?FlashState::Mounted:FlashState::Failed;
+    unlockFlashMount();
+    return ok?Result::Ok:Result::Corrupt;
 }
 Result initializeBlankFlash(Cancel cancel) {
     if(mount(Medium::Flash)==Result::Ok)return Result::Ok;
@@ -62,8 +90,11 @@ Result initializeBlankFlash(Cancel cancel) {
         for(uint8_t b:block)if(b!=0xff)return Result::Corrupt;
         if((at%4096)==0)vTaskDelay(1);
     }
+    lockFlashMount();
     // begin(false) selected the verified label even after mount failure.
-    if(!LittleFS.format())return Result::Io;
+    if(!LittleFS.format()){unlockFlashMount();return Result::Io;}
+    flashState=FlashState::Untried;
+    unlockFlashMount();
     return mount(Medium::Flash);
 }
 Result read(Medium m,const char* path,uint8_t* out,size_t cap,size_t& size) {
@@ -81,6 +112,23 @@ Result read(Medium m,const char* path,uint8_t* out,size_t cap,size_t& size) {
     }
     {Bus guard(m);if(!guard.ok || ::close(fd)!=0)result=Result::Io;}
     if(result!=Result::Ok)size=0;
+    return result;
+}
+Result readPrefix(Medium m,const char* path,uint8_t* out,size_t cap,size_t& outRead,size_t& outTotal) {
+    outRead=0;outTotal=0;char full[240];if(!pathFor(m,path,full)||(!out&&cap))return Result::Io;
+    int fd;
+    {Bus guard(m);if(!guard.ok)return Result::Io;fd=::open(full,O_RDONLY);if(fd<0)return errorResult();}
+    Result result=Result::Ok;
+    struct stat st{};
+    {Bus guard(m);if(!guard.ok || fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<0)result=Result::Io;}
+    if(result==Result::Ok) {
+        outTotal=size_t(st.st_size);
+        const size_t wanted=std::min(cap,outTotal);
+        while(outRead<wanted){Bus guard(m);const ssize_t n=guard.ok?::read(fd,out+outRead,std::min(size_t(4096),wanted-outRead)):-1;
+            if(n<=0){result=Result::Io;break;}outRead+=size_t(n);}
+    }
+    {Bus guard(m);if(!guard.ok || ::close(fd)!=0)result=Result::Io;}
+    if(result!=Result::Ok){outRead=0;outTotal=0;}
     return result;
 }
 Result write(Medium m,const char* path,const uint8_t* bytes,size_t count,Cancel cancel) {

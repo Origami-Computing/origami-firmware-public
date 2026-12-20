@@ -5,6 +5,9 @@
 #include "services/media_delete.h"
 #include "services/background_network.h"
 #include "hal/hal_wifi.h"
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+#include "services/photo_storage.h"
+#endif
 #include <string.h>
 namespace services { namespace photos {
 Library::BrowseResult Library::beginBrowsing(bool deferred) {
@@ -21,6 +24,9 @@ Library::BrowseResult Library::beginBrowsing(bool deferred) {
     }
     hal::wifi::stop();
     browseAgentPause_.release();
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+    (void)services::photos::flushPending(3000u);
+#endif
     browseReady_=true;
     return BrowseResult::Ready;
 }
@@ -55,6 +61,9 @@ int Library::beginSync() {
         reservation_.release();
         return -1;
     }
+#if defined(ESP_PLATFORM) || defined(ARDUINO)
+    (void)services::photos::flushPending(3000u);
+#endif
     auto& queue=uploads::queue();
     photo_upload_backlog::changed();
     queue.setUploadPaused(false);

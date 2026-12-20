@@ -24,7 +24,7 @@ struct esp_partition_t{uint32_t size=0x600000;};inline esp_partition_t partition
 inline const esp_partition_t*esp_ota_get_running_partition(){return &partition;}
 constexpr int ESP_OK=0;inline int esp_partition_read(const esp_partition_t*,uint32_t,void*p,size_t n){memset(p,0,n);return 0;}
 struct mbedtls_sha256_context{};inline uint8_t imageByte=0xaa;
-inline void mbedtls_sha256_init(mbedtls_sha256_context*){}inline int mbedtls_sha256_starts_ret(mbedtls_sha256_context*,int){return 0;}inline int mbedtls_sha256_update_ret(mbedtls_sha256_context*,const unsigned char*,size_t){return 0;}inline int mbedtls_sha256_finish_ret(mbedtls_sha256_context*,uint8_t*out){memset(out,imageByte,32);return 0;}inline void mbedtls_sha256_free(mbedtls_sha256_context*){}
+inline void mbedtls_sha256_init(mbedtls_sha256_context*){}inline int mbedtls_sha256_starts(mbedtls_sha256_context*,int){return 0;}inline int mbedtls_sha256_update(mbedtls_sha256_context*,const unsigned char*,size_t){return 0;}inline int mbedtls_sha256_finish(mbedtls_sha256_context*,uint8_t*out){memset(out,imageByte,32);return 0;}inline void mbedtls_sha256_free(mbedtls_sha256_context*){}
 inline std::map<std::string,size_t> files;
 inline std::map<std::string,std::vector<std::string>> dirs;
 inline int busDepth=0,peerRuns=0,heldOps=0,maxHeldOps=0;
@@ -32,7 +32,8 @@ inline void sdOperation(){assert(busDepth==1);++heldOps;}
 inline void vTaskDelay(int){assert(busDepth==0);++peerRuns;}
 class File{std::string path;size_t next=0;public:File(const std::string&p=""):path(p){}size_t size(){sdOperation();return files[path];}operator bool()const{return files.count(path)!=0||dirs.count(path)!=0;}bool isDirectory(){sdOperation();return dirs.count(path)!=0;}File openNextFile(){sdOperation();auto&children=dirs[path];return next<children.size()?File(children[next++]):File();}const char*name(){sdOperation();return path.c_str();}void close(){sdOperation();}bool available(){return false;}int read(uint8_t*,size_t){return 0;}};
 struct Sd{File open(const String&p){sdOperation();return File(p);}};inline Sd SD;
-namespace hal{namespace sd{inline bool mounted(){return true;}}namespace bus{inline void lockSpi(){assert(busDepth==0);++busDepth;heldOps=0;}inline void unlockSpi(){assert(busDepth==1);if(heldOps>maxHeldOps)maxHeldOps=heldOps;--busDepth;}}}
+namespace hal{namespace sd{inline bool mounted(){return true;} inline File openLocked(const char*p,const char* =nullptr){sdOperation();return File(p);}}namespace bus{inline void lockSpi(){assert(busDepth==0);++busDepth;heldOps=0;}inline void unlockSpi(){assert(busDepth==1);if(heldOps>maxHeldOps)maxHeldOps=heldOps;--busDepth;}}}
+namespace core{namespace store{inline bool getBlob(const char*ns,const char*k,void*out,size_t len){Preferences p;if(!p.begin(ns,true))return false;bool ok=p.getBytesLength(k)==len&&p.getBytes(k,out,len)==len;p.end();return ok;}inline bool putBlob(const char*ns,const char*k,const void*data,size_t len){Preferences p;if(!p.begin(ns,false))return false;bool ok=p.putBytes(k,data,len)==len;p.end();return ok;}inline bool clearNamespace(const char*ns){Preferences p;if(!p.begin(ns,false))return false;bool ok=p.clear();p.end();return ok;}inline bool namespaceExists(const char*ns){Preferences p;if(!p.begin(ns,true))return false;p.end();return true;}inline bool getBoolRo(const char*ns,const char*k,bool d=false){Preferences p;if(!p.begin(ns,true))return d;bool v=p.getBool(k,d);p.end();return v;}inline uint32_t getU32Ro(const char*ns,const char*k,uint32_t d=0){Preferences p;if(!p.begin(ns,true))return d;uint32_t v=p.getUInt(k,d);p.end();return v;}}}
 namespace core{namespace secrets{struct Backend{char apiKey[96]={};};inline Backend backend;inline Backend backendConfig(){return backend;}inline bool hasDeviceToken(){return token;}inline int wifiNetworkCount(){return wifi;}}namespace watchdog{inline void feed(){}}}
 namespace services{namespace ota_access{enum class Role{Unknown,Production,Developer};inline Role role(){return Role::Production;}}namespace ota_client{enum class ReleaseChannel{Public,Private,Staging};inline ReleaseChannel channel=ReleaseChannel::Private;inline ReleaseChannel releaseChannel(){return channel;}inline bool hasAuthToken(){return ota;}inline bool isOfficialBuild(){return official;}}namespace onboarding_progress{struct Progress{unsigned page=0;bool completed=false;bool offered=false;};inline Progress progress;inline Progress load(){return progress;}}namespace audio{namespace media_volume{constexpr uint16_t kSpeakerMaxGainBasisPoints=2000;}}}
 #define OTA_FIRMWARE_VERSION "v0.1.213"
@@ -100,7 +101,7 @@ def main():
         for name in ('Arduino.h', 'Preferences.h', 'SD.h', 'esp_ota_ops.h', 'esp_app_format.h',
                      'mbedtls/sha256.h', 'services/ota_access.h', 'services/ota_client.h',
                      'services/onboarding_progress.h', 'services/media_volume.h', 'core/secrets.h',
-                     'core/menu_config.h', 'core/watchdog.h', 'hal/hal_sd.h', 'hal/hal_bus.h'):
+                     'core/store.h', 'core/menu_config.h', 'core/watchdog.h', 'hal/hal_sd.h', 'hal/hal_bus.h'):
             path = d / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text('#include "fake.h"\n')
         (d / 'main.cpp').write_text(MAIN)
         for candidate in (0,1):

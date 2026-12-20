@@ -36,10 +36,10 @@ int main(){
   reads=0;for(auto& v:values)v=value;s.load();
   unsigned minutes=value<1?1:value>99?99:value;
   assert(reads==4&&s.focusMinutes==minutes&&s.breakMinutes==minutes);
-  assert(s.sound==value%4&&s.vibration==(value<core::alert_vibration::kCount?value:0));
+  assert(s.sound==(value<services::pomodoro::Settings::kSoundCount?value:0)&&s.vibration==(value<core::alert_vibration::kCount?value:0));
  }
- reads=0;values[0]=42;values[1]=7;values[2]=2;values[3]=1;s.load();
- assert(s.focusMinutes==42&&s.breakMinutes==7&&s.sound==2&&s.vibration==1);
+ reads=0;values[0]=42;values[1]=7;values[2]=services::pomodoro::Settings::kSoundOff;values[3]=core::alert_vibration::kOff;s.load();
+ assert(s.focusMinutes==42&&s.breakMinutes==7&&s.sound==4&&s.vibration==core::alert_vibration::kOff);
  for(failures=0;failures<16;++failures){
   writes=0;for(auto& v:values)v=0;
   // Save preserves caller bytes: normalization belongs to load, not writes.

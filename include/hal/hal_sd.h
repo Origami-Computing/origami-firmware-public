@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <FS.h>
 #include <SPI.h>
 #include <stddef.h>
 
@@ -107,6 +108,30 @@ size_t readFile(const char* path, char* buf, size_t maxLen);
 
 // Remove file; returns true on success
 bool removeFile(const char* path);
+
+// Create directory; returns true on success.
+bool mkdir(const char* path);
+
+// Remove an empty directory; returns true on success.
+bool removeDir(const char* path);
+
+// Rename file or directory; returns true on success.
+bool renameFile(const char* from, const char* to);
+
+// Card metadata (SPI-locked; return 0 when unmounted).
+uint8_t cardType();
+uint64_t cardSize();
+uint64_t totalBytes();
+uint64_t usedBytes();
+
+// Caller-locked thin primitives. Caller MUST already hold hal::bus::lockSpi()
+// across these calls and across any operations on a returned fs::File handle.
+fs::File openLocked(const char* path, const char* mode = FILE_READ);
+bool existsLocked(const char* path);
+bool mkdirLocked(const char* path);
+bool removeLocked(const char* path);
+bool rmdirLocked(const char* path);
+bool renameLocked(const char* from, const char* to);
 
 // Create directory if it doesn't exist (one level; call per segment for
 // nested paths). Returns true if the directory exists afterwards.

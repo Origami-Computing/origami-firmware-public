@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <HTTPClient.h>
+#include "core/watchdog.h"
 
 namespace services { namespace bounded_http {
 // Use HTTP/1.0 to request a finite body. Unknown/chunked bodies fail closed;
@@ -22,8 +23,15 @@ inline bool read(HTTPClient& http, size_t limit, String& out) {
     auto* stream = http.getStreamPtr();
     if (!stream) return false;
     const uint32_t started = millis();
+    uint32_t lastFeed = started;
+    core::watchdog::feed();
     while (out.length() < static_cast<size_t>(length)) {
-        if (static_cast<uint32_t>(millis() - started) >= 10000u) { out = ""; return false; }
+        const uint32_t now = millis();
+        if (static_cast<uint32_t>(now - lastFeed) >= 250u) {
+            lastFeed = now;
+            core::watchdog::feed();
+        }
+        if (static_cast<uint32_t>(now - started) >= 10000u) { out = ""; return false; }
         const int available = stream->available();
         if (available <= 0) {
             if (!http.connected()) { out = ""; return false; }
@@ -37,6 +45,7 @@ inline bool read(HTTPClient& http, size_t limit, String& out) {
         const int got = stream->read(reinterpret_cast<uint8_t*>(buffer), count);
         if (got <= 0 || !out.concat(buffer, static_cast<unsigned int>(got))) { out = ""; return false; }
     }
+    core::watchdog::feed();
     return true;
 }
 }}

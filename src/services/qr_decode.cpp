@@ -1,11 +1,10 @@
 #include "services/qr_decode.h"
 
 #include <Arduino.h>
-#include <JPEGDecoder.h>
-#include <JPEGDEC.h>
-#include <new>
+#include <esp_jpeg_dec.h>
+#include <limits.h>
 #include "hal/hal_input.h"
-#include <SD.h>
+#include "hal/hal_sd.h"
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -50,7 +49,9 @@ constexpr size_t kMaxGrayBytes    = 640u * 480u;
 constexpr int      kQuircMaxW     = 320;
 constexpr int      kQuircMaxH     = 240;
 
-static JPEGDEC* s_scannerDecoder = nullptr;
+static jpeg_dec_handle_t s_scannerDecoder = nullptr;
+static uint16_t* s_jpegStrip = nullptr;
+static size_t s_jpegStripBytes = 0;
 static uint8_t* s_gray    = nullptr;
 static size_t   s_grayLen = 0;
 static int      s_grayW   = 0;
@@ -85,8 +86,8 @@ static std::atomic<bool> s_stopRequested{false};
 static std::atomic<uint32_t> s_processed{0}, s_decoded{0}, s_minStack{0};
 static uint32_t s_submitted = 0;
 static uint32_t s_lastDecodeLogMs = 0;
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
 static unsigned s_failStartStage = 0;
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
 static std::atomic<uint32_t> s_stopDelayMs{0};
 #endif
 
@@ -392,7 +393,7 @@ static void workerTask(void*) {
     // Give IDLE0 a slice between jobs even if the next one is already queued.
     vTaskDelay(1);
   }
-#ifdef ORIGAMI_DEV_SERIAL_INPUT
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   // Bounded bench fault; yield normally so this tests delayed acknowledgment,
   // not a wedged CPU or disabled watchdog.
   const auto delayMs = s_stopDelayMs.exchange(0);
@@ -416,8 +417,12 @@ bool ensureWorker() {
   ApiGuard guard;
   if (!guard.held || s_stopRequested) return false;
   if (s_worker) return true;
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   const unsigned fault = s_failStartStage;
   s_failStartStage = 0;
+#else
+  const unsigned fault = 0;
+#endif
   s_submitted = 0;
   s_processed = s_decoded = s_minStack = 0;
   const char* failure = nullptr;
@@ -507,6 +512,7 @@ bool testWorkerDecodeForDevelopment() {
   return shutdownWorker() && passed;
 }
 
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
 bool delayNextWorkerStopForDevelopment(uint32_t milliseconds) {
   ApiGuard guard;
   if (!guard.held || s_worker || s_stopRequested || milliseconds > 10000) return false;
@@ -519,6 +525,7 @@ bool failNextWorkerStartForDevelopment(unsigned stage) {
   s_failStartStage = stage;
   return true;
 }
+#endif
 
 bool testStoppedSubmissionForDevelopment() {
   {
@@ -550,7 +557,7 @@ bool scanBusy() {
 bool shutdownWorker(uint32_t timeoutMs) {
   ApiGuard guard;
   if (!guard.held) return false;
-  if (!s_worker && !s_jobQ && !s_resultQ && !s_quirc && !s_gray && !s_code && !s_scannerDecoder) return true;
+  if (!s_worker && !s_jobQ && !s_resultQ && !s_quirc && !s_gray && !s_code && !s_scannerDecoder && !s_jpegStrip) return true;
   s_stopRequested = true;
   const uint32_t startedMs = millis();
   while (s_worker && (uint32_t)(millis() - startedMs) < timeoutMs) {
@@ -583,9 +590,13 @@ bool shutdownWorker(uint32_t timeoutMs) {
     s_gray = nullptr;
   }
   if (s_scannerDecoder) {
-    s_scannerDecoder->~JPEGDEC();
-    heap_caps_free(s_scannerDecoder);
+    jpeg_dec_close(s_scannerDecoder);
     s_scannerDecoder = nullptr;
+  }
+  if (s_jpegStrip) {
+    heap_caps_free(s_jpegStrip);
+    s_jpegStrip = nullptr;
+    s_jpegStripBytes = 0;
   }
   s_grayLen = 0;
   s_grayW = 0;
@@ -597,101 +608,134 @@ bool shutdownWorker(uint32_t timeoutMs) {
   return true;
 }
 
-bool decodeJpegFrame(const uint8_t* jpeg, size_t len, PreviewBlitFn blit, void* ctx) {
-  ApiGuard guard;
-  if (!guard.held || s_stopRequested) return false;
-  if (!jpeg || len == 0) return false;
-  if (!JpegDec.decodeArray(const_cast<uint8_t*>(jpeg), len)) return false;
+static bool ensureJpegStrip(size_t need) {
+  if (s_jpegStrip && s_jpegStripBytes >= need) return true;
+  heap_caps_free(s_jpegStrip);
+  s_jpegStrip = static_cast<uint16_t*>(
+      heap_caps_aligned_calloc(16, 1, need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  s_jpegStripBytes = s_jpegStrip ? need : 0;
+  return s_jpegStrip != nullptr;
+}
 
-  const int w = JpegDec.width;
-  const int h = JpegDec.height;
-  if (w <= 0 || h <= 0 || w > 640 || h > 480) return false;
-
-  const size_t need = (size_t)w * (size_t)h;
-  if (!ensureGrayBuffer(need)) return false;
-  memset(s_gray, 0, need);
-  s_grayW = w;
-  s_grayH = h;
-
-  const uint16_t mcuW = JpegDec.MCUWidth;
-  const uint16_t mcuH = JpegDec.MCUHeight;
-  while (JpegDec.readSwappedBytes()) {
-    uint16_t* pImg = (uint16_t*)JpegDec.pImage;
-    const int   dx  = (int)(JpegDec.MCUx * mcuW);
-    const int   dy  = (int)(JpegDec.MCUy * mcuH);
-    if (blit) blit(pImg, (int)mcuW, (int)mcuH, dx, dy, ctx);
-
-    for (uint16_t py = 0; py < mcuH; py++) {
-      for (uint16_t px = 0; px < mcuW; px++) {
-        const int x = dx + (int)px;
-        const int y = dy + (int)py;
-        if (x < 0 || y < 0 || x >= w || y >= h) continue;
-        // pImg comes from JpegDec.readSwappedBytes() — bytes are in big-endian
-        // order so the TFT push works directly. We must un-swap before luma
-        // extraction, otherwise R/G/B bits land in the wrong slots and quirc
-        // sees garbage (see lumaFromRgb565 doc comment).
-        const uint16_t swapped = pImg[py * mcuW + px];
-        const uint16_t native  = (uint16_t)((swapped >> 8) | (swapped << 8));
-        s_gray[(size_t)y * (size_t)w + (size_t)x] = lumaFromRgb565(native);
-      }
-    }
+static bool ensureBlockDecoder() {
+  if (s_scannerDecoder) return true;
+  jpeg_dec_config_t cfg{};
+  cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
+  cfg.rotate = JPEG_ROTATE_0D;
+  cfg.block_enable = true;
+  if (jpeg_dec_open(&cfg, &s_scannerDecoder) != JPEG_ERR_OK) {
+    s_scannerDecoder = nullptr;
+    return false;
   }
   return true;
 }
 
-// JPEGDEC is also used by the camera app. Keep native pixels for QR modules;
-// only luminance conversion is cropped, never downsample the QR input.
-struct ScannerDecode {
-  PreviewBlitFn blit; void* ctx;
-  int x, y, w, h; bool gray;
-  uint32_t serviced;
-};
-static int scannerJpegBlock(JPEGDRAW* block) {
-  auto& c = *static_cast<ScannerDecode*>(block->pUser);
-  const int width = block->iWidthUsed;
-  if (c.gray) {
-    const int x0 = max(c.x, block->x), x1 = min(c.x+c.w, block->x+width);
-    const int y0 = max(c.y, block->y), y1 = min(c.y+c.h, block->y+block->iHeight);
-    for (int y=y0; y<y1; ++y) {
-      auto* src = block->pPixels+(y-block->y)*block->iWidth;
-      auto* dst = s_gray+(y-c.y)*c.w;
-      for (int x=x0; x<x1; ++x) {
-        uint16_t v=src[x-block->x];
-        dst[x-c.x]=lumaFromRgb565(uint16_t((v>>8)|(v<<8)));
+bool decodeJpegFrame(const uint8_t* jpeg, size_t len, PreviewBlitFn blit, void* ctx) {
+  ApiGuard guard;
+  if (!guard.held || s_stopRequested) return false;
+  if (!jpeg || len == 0 || len > INT32_MAX) return false;
+  if (!ensureBlockDecoder()) return false;
+
+  jpeg_dec_io_t io{};
+  jpeg_dec_header_info_t hdr{};
+  io.inbuf = const_cast<uint8_t*>(jpeg);
+  io.inbuf_len = static_cast<int>(len);
+  int bytes = 0, blocks = 0;
+  if (jpeg_dec_parse_header(s_scannerDecoder, &io, &hdr) != JPEG_ERR_OK) return false;
+  const int w = hdr.width;
+  const int h = hdr.height;
+  if (w <= 0 || h <= 0 || w > 640 || h > 480) return false;
+  if (jpeg_dec_get_outbuf_len(s_scannerDecoder, &bytes) != JPEG_ERR_OK ||
+      bytes <= 0 || bytes % (w * 2) != 0 ||
+      jpeg_dec_get_process_count(s_scannerDecoder, &blocks) != JPEG_ERR_OK || blocks <= 0) {
+    return false;
+  }
+
+  const size_t need = (size_t)w * (size_t)h;
+  if (!ensureGrayBuffer(need) || !ensureJpegStrip(size_t(bytes))) return false;
+  memset(s_gray, 0, need);
+  s_grayW = w;
+  s_grayH = h;
+
+  io.outbuf = reinterpret_cast<uint8_t*>(s_jpegStrip);
+  const int stripRows = bytes / (w * 2);
+  int dy = 0;
+  for (int b = 0; b < blocks; ++b) {
+    if (jpeg_dec_process(s_scannerDecoder, &io) != JPEG_ERR_OK || io.out_size != bytes) {
+      return false;
+    }
+    if (blit) blit(s_jpegStrip, w, stripRows, 0, dy, ctx);
+    for (int py = 0; py < stripRows && dy + py < h; ++py) {
+      const uint16_t* srcRow = s_jpegStrip + (size_t)py * (size_t)w;
+      uint8_t* dstRow = s_gray + (size_t)(dy + py) * (size_t)w;
+      for (int px = 0; px < w; ++px) {
+        const uint16_t swapped = srcRow[px];
+        const uint16_t native = (uint16_t)((swapped >> 8) | (swapped << 8));
+        dstRow[px] = lumaFromRgb565(native);
       }
     }
+    dy += stripRows;
   }
-  if (c.blit) {
-    if (width==block->iWidth) c.blit(block->pPixels,width,block->iHeight,block->x,block->y,c.ctx);
-    else for(int y=0;y<block->iHeight;++y)
-      c.blit(block->pPixels+y*block->iWidth,width,1,block->x,block->y+y,c.ctx);
-  }
-  const uint32_t now=millis();
-  if(now-c.serviced>=8){hal::input::service(now);c.serviced=now;}
-  return 1;
+  return true;
 }
-bool decodeScannerJpeg(const uint8_t* jpeg,size_t len,PreviewBlitFn blit,void* ctx,bool buildGray) {
+
+bool decodeScannerJpeg(const uint8_t* jpeg, size_t len, PreviewBlitFn blit, void* ctx, bool buildGray) {
   ApiGuard guard;
-  if(!guard.held || s_stopRequested || !jpeg || !len) return false;
-  s_grayW=s_grayH=0; // A failed or preview-only decode cannot submit stale pixels.
-  if(!s_scannerDecoder){
-    void* memory=heap_caps_malloc(sizeof(JPEGDEC),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
-    if(!memory) memory=heap_caps_malloc(sizeof(JPEGDEC),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    if(!memory) return false;
-    s_scannerDecoder=new(memory) JPEGDEC;
+  if (!guard.held || s_stopRequested || !jpeg || !len || len > INT32_MAX) return false;
+  s_grayW = s_grayH = 0;  // A failed or preview-only decode cannot submit stale pixels.
+  if (!ensureBlockDecoder()) return false;
+
+  jpeg_dec_io_t io{};
+  jpeg_dec_header_info_t hdr{};
+  io.inbuf = const_cast<uint8_t*>(jpeg);
+  io.inbuf_len = static_cast<int>(len);
+  int bytes = 0, blocks = 0;
+  if (jpeg_dec_parse_header(s_scannerDecoder, &io, &hdr) != JPEG_ERR_OK) return false;
+  const int fw = hdr.width, fh = hdr.height;
+  if (fw < 320 || fh < 240 || fw > 640 || fh > 480) return false;
+  if (jpeg_dec_get_outbuf_len(s_scannerDecoder, &bytes) != JPEG_ERR_OK ||
+      bytes <= 0 || bytes % (fw * 2) != 0 ||
+      jpeg_dec_get_process_count(s_scannerDecoder, &blocks) != JPEG_ERR_OK || blocks <= 0) {
+    return false;
   }
-  auto& decoder=*s_scannerDecoder;
-  if(!decoder.openRAM(const_cast<uint8_t*>(jpeg),len,scannerJpegBlock)) return false;
-  const int fw=decoder.getWidth(),fh=decoder.getHeight();
-  if(fw<320 || fh<240 || fw>640 || fh>480){decoder.close();return false;}
-  if(buildGray && !ensureGrayBuffer(320u*240u)){decoder.close();return false;}
-  ScannerDecode context{blit,ctx,(fw-320)/2,(fh-240)/2,320,240,buildGray,millis()};
-  decoder.setUserPointer(&context);
-  decoder.setPixelType(RGB565_BIG_ENDIAN);
-  const bool ok=decoder.decode(0,0,0)!=0;
-  decoder.close();
-  if(ok && buildGray){s_grayW=320;s_grayH=240;}
-  return ok;
+  if (buildGray && !ensureGrayBuffer(320u * 240u)) return false;
+  if (!ensureJpegStrip(size_t(bytes))) return false;
+
+  io.outbuf = reinterpret_cast<uint8_t*>(s_jpegStrip);
+  const int stripRows = bytes / (fw * 2);
+  const int cx = (fw - 320) / 2;
+  const int cy = (fh - 240) / 2;
+  uint32_t serviced = millis();
+  int dy = 0;
+  for (int b = 0; b < blocks; ++b) {
+    if (jpeg_dec_process(s_scannerDecoder, &io) != JPEG_ERR_OK || io.out_size != bytes) {
+      return false;
+    }
+    if (buildGray) {
+      const int y0 = cy > dy ? cy : dy;
+      const int y1 = (cy + 240) < (dy + stripRows) ? (cy + 240) : (dy + stripRows);
+      for (int y = y0; y < y1; ++y) {
+        const uint16_t* src = s_jpegStrip + (size_t)(y - dy) * (size_t)fw + cx;
+        uint8_t* dst = s_gray + (size_t)(y - cy) * 320u;
+        for (int x = 0; x < 320; ++x) {
+          const uint16_t v = src[x];
+          dst[x] = lumaFromRgb565(uint16_t((v >> 8) | (v << 8)));
+        }
+      }
+    }
+    if (blit) blit(s_jpegStrip, fw, stripRows, 0, dy, ctx);
+    const uint32_t now = millis();
+    if (now - serviced >= 8) {
+      hal::input::service(now);
+      serviced = now;
+    }
+    dy += stripRows;
+  }
+  if (buildGray) {
+    s_grayW = 320;
+    s_grayH = 240;
+  }
+  return true;
 }
 
 static bool downscaleGray(const uint8_t* src, int sw, int sh, int dw, int dh, uint8_t** out) {
@@ -813,19 +857,16 @@ bool dumpLastGrayPgm(const char* path) {
   ApiGuard guard;
   if (!guard.held) return false;
   if (!s_gray || s_grayW <= 0 || s_grayH <= 0 || !path) return false;
-  File f = SD.open(path, FILE_WRITE);
-  if (!f) return false;
   char header[32];
   const int hlen = snprintf(header, sizeof(header), "P5\n%d %d\n255\n",
                             s_grayW, s_grayH);
-  if (hlen <= 0 || (size_t)f.write((const uint8_t*)header, hlen) != (size_t)hlen) {
-    f.close();
-    return false;
-  }
+  if (hlen <= 0) return false;
   const size_t bytes = (size_t)s_grayW * (size_t)s_grayH;
-  const size_t wrote = f.write(s_gray, bytes);
-  f.close();
-  return wrote == bytes;
+  const hal::sd::FilePart parts[2] = {
+    {reinterpret_cast<const uint8_t*>(header), (size_t)hlen},
+    {s_gray, bytes},
+  };
+  return hal::sd::writeFileParts(path, parts, 2);
 }
 
 bool pollPayload(char* payload, size_t payloadCap) {

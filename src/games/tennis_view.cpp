@@ -10,6 +10,9 @@
 #include "assets/tennis_art.h"
 #include "ui/tennis_raster.h"
 #include "games/tennis_help.h"
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+#include "kapp_kres_art.h"
+#endif
 
 namespace games {
 namespace tennis_view {
@@ -20,7 +23,90 @@ namespace R = ui::tennis::raster;
 namespace D = games::dirty;
 namespace H = games::tennis_help;
 
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
 namespace {
+kapp_kres::ArtCache* g_kres = nullptr;
+doodle_art::Sprite g_playerSprites[7] = {};
+doodle_art::Sprite g_aiSprites[7] = {};
+doodle_art::Font g_font13 = {};
+doodle_art::Font g_font16 = {};
+}  // namespace
+
+void setKresCache(kapp_kres::ArtCache* cache) {
+  g_kres = cache;
+  for (int i = 0; i < 7; ++i) {
+    g_playerSprites[i] = {nullptr, nullptr, 105, 84};
+    g_aiSprites[i] = {nullptr, nullptr, 41, 33};
+  }
+  g_font13 = {nullptr, doodle_art::glyphs13};
+  g_font16 = {nullptr, doodle_art::glyphs16};
+}
+#elif defined(KAMI_KAPP_MODULE)
+void setKresCache(kapp_kres::ArtCache*) {}
+#endif
+
+namespace {
+
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+const doodle_art::Sprite* getPlayerFrames() {
+  static const char* const kPxIds[7] = {
+      "tennis/player0_px", "tennis/player1_px", "tennis/player2_px", "tennis/player3_px",
+      "tennis/player4_px", "tennis/player5_px", "tennis/player6_px",
+  };
+  static const char* const kAIds[7] = {
+      "tennis/player0_a", "tennis/player1_a", "tennis/player2_a", "tennis/player3_a",
+      "tennis/player4_a", "tennis/player5_a", "tennis/player6_a",
+  };
+  if (g_kres) {
+    for (int i = 0; i < 7; ++i) {
+      if (!g_playerSprites[i].pixels) {
+        const size_t n = 105u * 84u;
+        g_playerSprites[i] = {g_kres->loadU16(kPxIds[i], n), g_kres->loadU8(kAIds[i], n), 105, 84};
+      }
+    }
+  }
+  return g_playerSprites;
+}
+const doodle_art::Sprite* getAiFrames() {
+  static const char* const kPxIds[7] = {
+      "tennis/ai0_px", "tennis/ai1_px", "tennis/ai2_px", "tennis/ai3_px",
+      "tennis/ai4_px", "tennis/ai5_px", "tennis/ai6_px",
+  };
+  static const char* const kAIds[7] = {
+      "tennis/ai0_a", "tennis/ai1_a", "tennis/ai2_a", "tennis/ai3_a",
+      "tennis/ai4_a", "tennis/ai5_a", "tennis/ai6_a",
+  };
+  if (g_kres) {
+    for (int i = 0; i < 7; ++i) {
+      if (!g_aiSprites[i].pixels) {
+        const size_t n = 41u * 33u;
+        g_aiSprites[i] = {g_kres->loadU16(kPxIds[i], n), g_kres->loadU8(kAIds[i], n), 41, 33};
+      }
+    }
+  }
+  return g_aiSprites;
+}
+const uint16_t* getBg() {
+  if (!g_kres) return nullptr;
+  return g_kres->loadU16("tennis/kBackground", 280u * 240u);
+}
+const doodle_art::Font& getFont13() {
+  if (!g_font13.glyphs) g_font13.glyphs = doodle_art::glyphs13;
+  if (!g_font13.alpha && g_kres) g_font13.alpha = g_kres->loadU8("doodle/alpha13", sizeof(doodle_art::alpha13));
+  return g_font13;
+}
+const doodle_art::Font& getFont16() {
+  if (!g_font16.glyphs) g_font16.glyphs = doodle_art::glyphs16;
+  if (!g_font16.alpha && g_kres) g_font16.alpha = g_kres->loadU8("doodle/alpha16", sizeof(doodle_art::alpha16));
+  return g_font16;
+}
+#else
+inline const doodle_art::Sprite* getPlayerFrames() { return A::kPlayer; }
+inline const doodle_art::Sprite* getAiFrames() { return A::kAi; }
+inline const uint16_t* getBg() { return A::kBackground; }
+inline const doodle_art::Font& getFont13() { return doodle_art::font13; }
+inline const doodle_art::Font& getFont16() { return doodle_art::font16; }
+#endif
 
 constexpr int kW = 280, kH = 240, kTop = 38;
 static_assert(sizeof(tennis_art::kBackground) == kW * kH * sizeof(uint16_t),
@@ -174,10 +260,10 @@ struct Frame {
 
 void build(Frame& f, const T::Game& g, const Scene& s) {
   const T::State& st = g.state();
-  f.ai = figure(A::kAi, A::kAiAnchorX, A::kAiAnchorY, st.ai.x, 1.04f,
+  f.ai = figure(getAiFrames(), A::kAiAnchorX, A::kAiAnchorY, st.ai.x, 1.04f,
                 racketFrame(st.ball.x > st.ai.x ? T::Side::Forehand : T::Side::Backhand, s.nowMs, s.aiSwingAt,
                             s.aiSwingSide));
-  f.player = figure(A::kPlayer, A::kPlayerAnchorX, A::kPlayerAnchorY, st.player.x, -0.04f,
+  f.player = figure(getPlayerFrames(), A::kPlayerAnchorX, A::kPlayerAnchorY, st.player.x, -0.04f,
                     racketFrame(st.phase == T::Phase::Rally ? g.sideNeeded() : T::Side::Forehand, s.nowMs, s.swingAt,
                                 s.swingSide));
   f.ball = ball(st);
@@ -186,9 +272,9 @@ void build(Frame& f, const T::Game& g, const Scene& s) {
   snprintf(f.hud.youGames, sizeof(f.hud.youGames), "%u", st.playerGames);
   snprintf(f.hud.aiGames, sizeof(f.hud.aiGames), "%u", st.aiGames);
   f.hud.msg = s.message && *s.message ? s.message : nullptr;
-  f.hud.msgW = f.hud.msg ? R::textWidth(f.hud.msg, doodle_art::font16) + 20 : 0;
+  f.hud.msgW = f.hud.msg ? R::textWidth(f.hud.msg, getFont16()) + 20 : 0;
   f.hud.hint = s.hint && *s.hint ? s.hint : nullptr;
-  f.hud.hintW = f.hud.hint ? R::textWidth(f.hud.hint, H::footerFont()) + 14 : 0;
+  f.hud.hintW = f.hud.hint ? R::textWidth(f.hud.hint, getFont13()) + 14 : 0;
   f.hud.help = s.helpOpen;
   f.hud.page = s.helpPage < H::kPageCount ? s.helpPage : H::kPageCount - 1;
 
@@ -217,12 +303,12 @@ void build(Frame& f, const T::Game& g, const Scene& s) {
   }
   {
     Rect b{6, 42, 110, 80};
-    b = uniteOrFirst(b, textBox("YOU", 22, 58, doodle_art::font13, 0));
-    b = uniteOrFirst(b, textBox("CPU", 22, 73, doodle_art::font13, 0));
-    b = uniteOrFirst(b, textBox(f.hud.youGames, 62, 58, doodle_art::font13, 1));
-    b = uniteOrFirst(b, textBox(f.hud.aiGames, 62, 73, doodle_art::font13, 1));
-    b = uniteOrFirst(b, textBox(f.hud.you, 102, 58, doodle_art::font13, 2));
-    b = uniteOrFirst(b, textBox(f.hud.ai, 102, 73, doodle_art::font13, 2));
+    b = uniteOrFirst(b, textBox("YOU", 22, 58, getFont13(), 0));
+    b = uniteOrFirst(b, textBox("CPU", 22, 73, getFont13(), 0));
+    b = uniteOrFirst(b, textBox(f.hud.youGames, 62, 58, getFont13(), 1));
+    b = uniteOrFirst(b, textBox(f.hud.aiGames, 62, 73, getFont13(), 1));
+    b = uniteOrFirst(b, textBox(f.hud.you, 102, 58, getFont13(), 2));
+    b = uniteOrFirst(b, textBox(f.hud.ai, 102, 73, getFont13(), 2));
     f.box[kScore] = clipToScreen(b);
     f.sig[kScore] = D::Hash(kScore).s(f.hud.you).s(f.hud.ai).s(f.hud.youGames).s(f.hud.aiGames).v;
   }
@@ -230,7 +316,7 @@ void build(Frame& f, const T::Game& g, const Scene& s) {
     Rect b{0, 0, 0, 0};
     if (f.hud.msg) {
       b = Rect{(int16_t)(kW / 2 - f.hud.msgW / 2 + 30), 88, (int16_t)(kW / 2 - f.hud.msgW / 2 + 30 + f.hud.msgW), 112};
-      b = uniteOrFirst(b, textBox(f.hud.msg, kW / 2 + 30, 105, doodle_art::font16, 1));
+      b = uniteOrFirst(b, textBox(f.hud.msg, kW / 2 + 30, 105, getFont16(), 1));
     }
     f.box[kMessage] = clipToScreen(b);
     f.sig[kMessage] = D::Hash(kMessage).s(f.hud.msg).v;
@@ -239,7 +325,7 @@ void build(Frame& f, const T::Game& g, const Scene& s) {
     Rect b{0, 0, 0, 0};
     if (f.hud.hint) {
       b = Rect{(int16_t)(kHintRight - f.hud.hintW), kHintY, kHintRight, kHintY + 19};
-      b = uniteOrFirst(b, textBox(f.hud.hint, kHintRight - f.hud.hintW / 2, kHintY + 14, H::footerFont(), 1));
+      b = uniteOrFirst(b, textBox(f.hud.hint, kHintRight - f.hud.hintW / 2, kHintY + 14, getFont13(), 1));
     }
     f.box[kHint] = clipToScreen(b);
     f.sig[kHint] = D::Hash(kHint).s(f.hud.hint).v;
@@ -272,19 +358,19 @@ void paintHelp(const R::Canvas& c, const Frame& f) {
   const H::Page& pg = H::kPages[f.hud.page];
   R::panel(c, H::kCardX, H::kCardY, H::kCardW, H::kCardH, rgb(200, 220, 255), 110, 10);            // rim
   R::panel(c, H::kCardX + 2, H::kCardY + 2, H::kCardW - 4, H::kCardH - 4, rgb(16, 26, 44), 225, 8);
-  R::text(c, H::kTitle, H::kTextX, H::kCardY + 25, H::titleFont(), rgb(255, 222, 110));
+  R::text(c, H::kTitle, H::kTextX, H::kCardY + 25, getFont16(), rgb(255, 222, 110));
   char num[8];
   snprintf(num, sizeof(num), "%d/%d", f.hud.page + 1, H::kPageCount);
-  R::text(c, num, H::kTextX + H::kTextW, H::kCardY + 24, H::footerFont(), rgb(170, 185, 210), 2);
+  R::text(c, num, H::kTextX + H::kTextW, H::kCardY + 24, getFont13(), rgb(170, 185, 210), 2);
   R::fillRect(c, H::kTextX, H::kCardY + 33, H::kTextW, 1, rgb(90, 110, 150));
-  R::text(c, pg.heading, H::kTextX, H::kCardY + 53, H::headingFont(), rgb(130, 200, 255));
+  R::text(c, pg.heading, H::kTextX, H::kCardY + 53, getFont16(), rgb(130, 200, 255));
   for (int k = 0; k < H::kLines && pg.lines[k]; ++k)
-    R::text(c, pg.lines[k], H::kTextX, H::kCardY + 72 + 16 * k, H::bodyFont(), 0xFFFF);
+    R::text(c, pg.lines[k], H::kTextX, H::kCardY + 72 + 16 * k, getFont13(), 0xFFFF);
   const float dotsX = H::kCardX + H::kCardW / 2.0f - (H::kPageCount - 1) * 6.0f;
   for (int i = 0; i < H::kPageCount; ++i)
     paint(c, Ellipse{dotsX + 12.0f * i, (float)(H::kCardY + 166), 2.6f, 2.6f,
                      i == f.hud.page ? rgb(255, 222, 110) : rgb(90, 110, 150), 255});
-  R::text(c, H::kFooter, H::kCardX + H::kCardW / 2, H::kCardY + 185, H::footerFont(), rgb(170, 185, 210), 1);
+  R::text(c, H::kFooter, H::kCardX + H::kCardW / 2, H::kCardY + 185, getFont13(), rgb(170, 185, 210), 1);
 }
 
 void paintHud(const R::Canvas& c, const Frame& f) {
@@ -293,20 +379,20 @@ void paintHud(const R::Canvas& c, const Frame& f) {
     R::panel(c, 6, 42, 104, 38, kPanel, 190);
     R::fillRect(c, 12, 49, 5, 9, rgb(232, 74, 60));
     R::fillRect(c, 12, 64, 5, 9, rgb(58, 123, 213));
-    R::text(c, "YOU", 22, 58, doodle_art::font13, 0xFFFF);
-    R::text(c, "CPU", 22, 73, doodle_art::font13, 0xFFFF);
-    R::text(c, f.hud.youGames, 62, 58, doodle_art::font13, rgb(255, 214, 90), 1);
-    R::text(c, f.hud.aiGames, 62, 73, doodle_art::font13, rgb(255, 214, 90), 1);
-    R::text(c, f.hud.you, 102, 58, doodle_art::font13, 0xFFFF, 2);
-    R::text(c, f.hud.ai, 102, 73, doodle_art::font13, 0xFFFF, 2);
+    R::text(c, "YOU", 22, 58, getFont13(), 0xFFFF);
+    R::text(c, "CPU", 22, 73, getFont13(), 0xFFFF);
+    R::text(c, f.hud.youGames, 62, 58, getFont13(), rgb(255, 214, 90), 1);
+    R::text(c, f.hud.aiGames, 62, 73, getFont13(), rgb(255, 214, 90), 1);
+    R::text(c, f.hud.you, 102, 58, getFont13(), 0xFFFF, 2);
+    R::text(c, f.hud.ai, 102, 73, getFont13(), 0xFFFF, 2);
   }
   if (f.hud.msg && D::overlap(f.box[kMessage], clip)) {
     R::panel(c, kW / 2 - f.hud.msgW / 2 + 30, 88, f.hud.msgW, 24, kPanel, 200);
-    R::text(c, f.hud.msg, kW / 2 + 30, 105, doodle_art::font16, 0xFFFF, 1);
+    R::text(c, f.hud.msg, kW / 2 + 30, 105, getFont16(), 0xFFFF, 1);
   }
   if (f.hud.hint && D::overlap(f.box[kHint], clip)) {
     R::panel(c, kHintRight - f.hud.hintW, kHintY, f.hud.hintW, 19, kPanel, 170);
-    R::text(c, f.hud.hint, kHintRight - f.hud.hintW / 2, kHintY + 14, H::footerFont(), rgb(255, 230, 150), 1);
+    R::text(c, f.hud.hint, kHintRight - f.hud.hintW / 2, kHintY + 14, getFont13(), rgb(255, 230, 150), 1);
   }
   if (f.hud.help && D::overlap(f.box[kHelp], clip)) paintHelp(c, f);
 }
@@ -337,11 +423,15 @@ void draw(uint16_t* canvas, const T::Game& g, const Scene& s, Retained* ret, Tim
     n = D::mergeRects(rects, n, Retained::kMaxRects);
   }
   const uint32_t t1 = tm ? tm->clockUs() : 0;
+  const uint16_t* bg = getBg();
   uint32_t px = 0;
   for (int k = 0; k < n; ++k) {                                  // the background back where things changed
     const Rect& r = rects[k];
     const size_t bytes = (size_t)(r.x1 - r.x0) * 2;
-    for (int y = r.y0; y < r.y1; ++y) memcpy(canvas + y * kW + r.x0, A::kBackground + y * kW + r.x0, bytes);
+    for (int y = r.y0; y < r.y1; ++y) {
+      if (bg) memcpy(canvas + y * kW + r.x0, bg + y * kW + r.x0, bytes);
+      else memset(canvas + y * kW + r.x0, 0, bytes);
+    }
     px += (uint32_t)D::area(r);
   }
   const uint32_t t2 = tm ? tm->clockUs() : 0;

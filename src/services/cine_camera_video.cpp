@@ -40,10 +40,10 @@ bool Session::beginClip(camera::VideoRecording &recorder, bool hd, bool micropho
   if (warm) {
     // Let the resolution transition settle before the ISP transaction, as
     // in the cold path. Observe live frames instead of a power-on delay.
-    // Auto can finish early only after three <=3% exposure*gain transitions.
-    // Unstable light retains a bounded 1.1s wait, as in open().
+    // Auto can finish early after two <=3% exposure*gain transitions, with
+    // a tightened 450 ms upper bound for snappy recording start.
     const uint64_t switchedAt = esp_timer_get_time();
-    const uint64_t deadline = switchedAt + 1100000;
+    const uint64_t deadline = switchedAt + 450000;
     uint64_t lastFrame = 0, previousExposure = 0;
     unsigned stable = 0;
     bool fresh = false;
@@ -64,7 +64,7 @@ bool Session::beginClip(camera::VideoRecording &recorder, bool hd, bool micropho
           ? exposure - previousExposure : previousExposure - exposure;
       stable = previousExposure && difference * 100 <= previousExposure * 3 ? stable + 1 : 0;
       previousExposure = exposure;
-      if (stable >= 3) break;
+      if (stable >= 2) break;
     } while (uint64_t(esp_timer_get_time()) < deadline);
     Serial.printf("[video-settle] fresh=%u stable=%u elapsed_ms=%lu\n", fresh, stable,
                   (unsigned long)(millis() - configured));
@@ -100,5 +100,13 @@ bool Session::previewClip(camera::VideoRecording &recorder) {
   const bool rendered = renderIspPreview(frame, nullptr, nullptr);
   recorder.releasePreview();
   return rendered;
+}
+bool Session::restoreStillFromClip(const hal::camera::CineIspRequest &settings) {
+  if (!status_.open || !preview_ || !camera_.running()) return false;
+  releaseIspPreview();
+  camera_.returnFrame();
+  autoFrameVts_ = 0;
+  if (!camera_.setStillPreviewSize(false)) return false;
+  return restoreSettings(settings);
 }
 } }

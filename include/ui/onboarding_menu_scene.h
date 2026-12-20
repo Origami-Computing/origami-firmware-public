@@ -10,8 +10,8 @@ template<class C> void render(C& c,ui::scene::Scene& scene){
 #ifndef ESP32
  scene.render(c);
 #else
- unsigned order[ui::scene::Scene::kMaxNodes];for(unsigned i=0;i<scene.count();++i)order[i]=i;
- for(unsigned i=1;i<scene.count();++i){unsigned value=order[i],j=i;while(j&&scene.nodes()[order[j-1]].z>scene.nodes()[value].z){order[j]=order[j-1];--j;}order[j]=value;}
+ uint8_t order[ui::scene::Scene::kMaxNodes];for(unsigned i=0;i<scene.count();++i)order[i]=uint8_t(i);
+ for(unsigned i=1;i<scene.count();++i){uint8_t value=order[i];unsigned j=i;while(j&&scene.nodes()[order[j-1]].z>scene.nodes()[value].z){order[j]=order[j-1];--j;}order[j]=value;}
  for(unsigned i=0;i<scene.count();++i){const auto& n=scene.nodes()[order[i]];auto r=n.rect;if(!n.visible)continue;
   if(n.kind==ui::scene::NodeKind::Rect){
    for(int y=0;y<r.h;++y)for(int x=0;x<r.w;++x){

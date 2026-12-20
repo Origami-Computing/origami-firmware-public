@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'src/services.cpp').read_text()
-a = source.index('static void svcTask(void*) {')
+a = source.index('static void serviceHousekeepingStep(uint32_t now) {')
 b = source.index('{', a) + 1
 depth = 1
 while depth:
@@ -38,6 +38,7 @@ uint32_t s_uploadTickMs=0;
 enum Stage {Eyes,Recording,Thinking,Reply,Error};
 namespace motion {void beforeStage(Stage,Stage){}}
 struct Frame {
+ uint8_t reaction=0;
  uint32_t now; Stage prevStageForIdle=Eyes; Stage stage=Eyes; int depth=1;
  bool wifi=true,hold=false,remote=false,admit=true,delegated=false;
  bool handsFree=false,handsFreeReady=false;
@@ -49,7 +50,6 @@ int feeds=0,quotes=0,clears=0,ensures=0,ticks=0,releases=0,networkTicks=0;
 std::vector<std::string> events;
 struct Stop{};
 void publishFrame();
-void vTaskDelay(int ms){assert(ms==20);if(next==frames.size())throw Stop{};current=frames[next++];publishFrame();}
 uint32_t millis(){return current.now;}
 struct SerialMock {void println(const char*){events.push_back("held");}} Serial;
 
@@ -119,7 +119,8 @@ int main(int argc,char** argv){
  assert(argc==2);std::string name=argv[1];
  if(name=="transitions"){
   for(Stage before:{Eyes,Recording,Thinking,Reply,Error})for(Stage after:{Eyes,Recording,Thinking,Reply,Error}){
-   current.stage=before;publishFrame();int old=screenSwitches;goTo(after);
+   current.stage=before;current.reaction=3;publishFrame();int old=screenSwitches;goTo(after);
+   assert(current.reaction==((after==Eyes||after==Error)?0:3));
    assert(current.stage==after&&screenSwitches==old+(before!=after));
   }return 0;
  }
@@ -181,7 +182,12 @@ int main(int argc,char** argv){
   if(name!="pending")expectedOta=false;
   if(name=="pending")expectedClears=1;
  }
- try{svcTask(nullptr);}catch(const Stop&){}
+ for (const auto& f : frames) {
+  current = f;
+  publishFrame();
+  ++feeds;
+  serviceHousekeepingStep(current.now);
+ }
  assert(feeds==int(frames.size())&&releases==feeds);
  assert(quotes==expectedQuotes&&clears==expectedClears);
  assert(ticks==expectedTicks&&ensures==ticks&&networkTicks==ticks);

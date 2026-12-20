@@ -66,7 +66,12 @@ void serviceFeedback(uint32_t now) {
 }
 void tick(uint32_t now) {
   if(!s_active) return;
-  if(now-s_lastAnimation>=80u){s_lastAnimation=now;redraw();}
+  // During Mode::Complete the completion bounce finishes at 560 ms; once settled,
+  // avoid redundant 80 ms full-screen SPI/VSync flushes that starve alert audio DMA
+  // (refresh once per second for the top-bar clock instead).
+  const uint32_t animPeriodMs =
+      (s_mode == Mode::Complete && (uint32_t)(now - s_animationAt) >= 640u) ? 1000u : 80u;
+  if(now-s_lastAnimation>=animPeriodMs){s_lastAnimation=now;redraw();}
   if(s_editing && now-s_blinkMs>=450u) { s_blinkMs=now; s_blink=!s_blink; redraw(); }
   if(s_mode!=Mode::Running && !(s_mode==Mode::Settings&&s_returnMode==Mode::Running)) return;
   // Input can start/resume after the UI loop sampled now. Do not treat that
@@ -94,7 +99,7 @@ void onInput(hal::input::InputEvent ev) {
       if(!s_editing)s_field=(Field)(((int)s_field+ev.delta%FieldCount+FieldCount)%FieldCount);
       else if(s_field==Focus)s_settings.focusMinutes=constrain((int)s_settings.focusMinutes+ev.delta,1,99);
       else if(s_field==Break)s_settings.breakMinutes=constrain((int)s_settings.breakMinutes+ev.delta,1,99);
-      else if(s_field==Sound){s_settings.sound=(s_settings.sound+ev.delta%4+4)%4;services::alerts::IntervalFeedback::previewSound(s_settings.sound);}
+      else if(s_field==Sound){s_settings.sound=(s_settings.sound+ev.delta%services::pomodoro::Settings::kSoundCount+services::pomodoro::Settings::kSoundCount)%services::pomodoro::Settings::kSoundCount;services::alerts::IntervalFeedback::previewSound(s_settings.sound);}
       else if(s_field==Vibration){s_settings.vibration=(s_settings.vibration+ev.delta%core::alert_vibration::kCount+core::alert_vibration::kCount)%core::alert_vibration::kCount;services::vibration::preview(s_settings.vibration);}
       redraw();
     }else if(ev.type==ET::ButtonC_Tap){s_editing=!s_editing;s_blink=true;s_blinkMs=millis();if(!s_editing){s_settings.save();services::vibration::stopPreview();}redraw();}

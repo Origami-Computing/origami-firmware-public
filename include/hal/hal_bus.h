@@ -29,5 +29,17 @@ void unlockSpi();
 bool lockI2c(TickType_t timeout = portMAX_DELAY);
 void unlockI2c();
 
+// Accessory I2C (Wire1) camera SCCB pause coordination.
+// sys_hw_task registers its synchronous pause/resume handler at startup so
+// camera init/deinit can quiesce background IMU polling before touching Wire1.
+struct Wire1PauseHandler {
+  void (*pause)();
+  void (*resume)();
+};
+void setWire1PauseHandler(const Wire1PauseHandler* handler);
+void pauseWire1ForCamera();
+void resumeWire1AfterCamera();
+bool isWire1PausedForCamera();
+
 }  // namespace bus
 }  // namespace hal

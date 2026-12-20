@@ -110,7 +110,8 @@ jobs:
               if not release['isDraft'] or release['targetCommitish'] != sha:
                   raise SystemExit('Refusing to overwrite a published release or another source revision')
           else:
-              subprocess.run(['gh','release','create',version,'--target',sha,'--draft','--title','kamiOS 1.0 ('+version+')','--notes-file','release-output/RELEASE-NOTES.md'],check=True)
+              series = '.'.join(version.lstrip('v').split('.')[:2])
+              subprocess.run(['gh','release','create',version,'--target',sha,'--draft','--title','kamiOS '+series+' ('+version+')','--notes-file','release-output/RELEASE-NOTES.md'],check=True)
           PY
           gh release edit "$VERSION" --notes-file release-output/RELEASE-NOTES.md
           gh release upload "$VERSION" dist/firmware.bin "release-output/kamiOS-$VERSION.zip" --clobber

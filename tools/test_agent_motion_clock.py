@@ -30,6 +30,16 @@ int main(){
  assert(overshot);
  auto end=ui::agent_motion::replyHome(ui::agent_motion::kReplyHomeDurationMs);
  assert(end.avatar==0 && end.offsetX==0 && end.offsetY==0 && end.bubble==0);
+ // The status bar never leads the content it arrives with, and always lands.
+ for(unsigned t=0;t<=600;++t){
+  auto menu=ui::agent_motion::menuHome(t);
+  assert(menu.bar<=menu.eyes && (menu.menu==0 || menu.bar==0));
+  auto chat=ui::agent_motion::centeredHome(t);
+  assert(chat.bar<=1-chat.menu+1e-6f);
+  if(ui::agent_motion::replyHome(t).body>.5f)assert(ui::agent_motion::replyHome(t).bar<.2f);
+ }
+ assert(ui::agent_motion::menuHome(600).bar==1 && ui::agent_motion::centeredHome(220).bar==1);
+ assert(ui::agent_motion::replyHome(ui::agent_motion::kReplyHomeDurationMs).bar==1);
  started=0xfffffff0u;
  assert(ageAt(0x20u)==48); // millis() wrap remains valid
  for(unsigned age:{0u,1u,100u,180u,500u,1000u,2000u}){

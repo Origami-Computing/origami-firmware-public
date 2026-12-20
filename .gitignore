@@ -15,3 +15,5 @@ __pycache__/
 /.firmware-tool.json
 /.ota-provisioning.json
 /.origami/
+/managed_components/
+/sdkconfig.esp32-s3-*

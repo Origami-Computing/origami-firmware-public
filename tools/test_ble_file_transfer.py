@@ -10,12 +10,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'src/hal/hal_ble.cpp').read_text()
 transfer = (ROOT / 'src/services/ble_files.cpp').read_text()
+def extract_fn(src, sig):
+    s = src.index(sig + ' {')
+    e = src.index('{', s) + 1
+    d = 1
+    while d:
+        d += (src[e] == '{') - (src[e] == '}')
+        e += 1
+    return src[s:e] + '\n'
 state = source[source.index('NimBLEServer* s_server'):source.index('// ---- BLE callbacks')]
 state += transfer[transfer.index('enum class FileState'):transfer.index('bool start()')]
-callbacks = source[source.index('class FileWriteCB'):source.index('// ---- main-loop processing')]
+callbacks = source[source.index('class FileWriteCB'):source.index('// NimBLE characteristics borrow')]
 processing = transfer[transfer.index('bool start()'):transfer.index('}  // namespace')]
-processing += source[source.index('void releaseSessionResources()'):source.index('}  // namespace\n\nvoid configure')]
-shutdown = source[source.index('void deinit()'):source.index('bool started()')]
+processing += extract_fn(source, 'void releaseSessionResources()')
+shutdown = extract_fn(source, 'void suspend()') + extract_fn(source, 'void deinit()')
 prelude = r'''
 #include "hal/hal_ble.h"
 using hal::ble::FileWrite; using hal::ble::FileReceiver;
@@ -63,12 +71,20 @@ struct File {
 struct SdFake {
  File open(const char* path,const char* mode){assert(spiLocked&&!strcmp(mode,"w"));events.emplace_back("open");if(!failOpen)storage[path].clear();return {!failOpen,path};}
 } SD;
+namespace hal {namespace sd {
+ inline File openLocked(const char* path,const char* mode){return SD.open(path,mode);}
+}}
 struct Logger {
  void println(const char*){}
  template<class... T> void printf(const char*,T...){}
 } Serial;
-struct NimBLEServer{};
-struct NimBLEDevice {static void deinit(bool release){assert(release);events.emplace_back("stop BLE");}};
+struct NimBLEService{};
+struct NimBLEServer{std::vector<uint16_t> getPeerDevices()const{return {};}void disconnect(uint16_t)const{}uint8_t getConnectedCount()const{return 0;}};
+struct NimBLEAdvertising{void stop(){events.emplace_back("stop BLE");}};
+struct NimBLEDevice {static NimBLEAdvertising* getAdvertising(){static NimBLEAdvertising a;return &a;}static void deinit(bool release){assert(release);events.emplace_back("full stop BLE");}};
+using TickType_t=int;struct LifecycleGuard{bool held=true;explicit LifecycleGuard(TickType_t){}};
+inline void vTaskDelay(int){}
+inline void closeLink(){}
 struct NimBLEConnInfo{};
 struct NimBLEAttValue{std::vector<uint8_t> bytes;size_t length(){return bytes.size();}const uint8_t* data(){return bytes.data();}};
 struct NimBLECharacteristic{NimBLEAttValue value;NimBLEAttValue getValue(){return value;}};
@@ -98,7 +114,7 @@ void tick(uint32_t now){clockMs=now;processFileTransfer(now);assert(!spiLocked&&
 void reset(){
  s_fileReceiver=&receiver;
  if(s_started)deinit();
- s_started=true;s_notifMtx=new Mutex;s_fileMtx=new Mutex;s_chunkQ=new Queue;
+ s_stackReady=true;s_started=true;s_notifMtx=new Mutex;s_fileMtx=new Mutex;s_chunkQ=new Queue;
  failOpen=false;shortWrite=false;clockMs=100;storage.clear();events.clear();
 }
 int main(){

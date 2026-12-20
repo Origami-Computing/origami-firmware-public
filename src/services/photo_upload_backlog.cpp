@@ -51,9 +51,15 @@ struct DiscoveryTiming {
 };
 #endif
 bool close() {hal::sd::closeDirectory(directory);scanning=directory.handle!=nullptr;return !scanning;}
+// Finished recordings only: an in-progress capture is still "<name>.avi.part".
+bool isVideo(const char* name) {
+    const size_t n=strlen(name);
+    return n>4 && !strcasecmp(name+n-4,".avi");
+}
+}
 // Not inlined: its 1 KiB EXIF prefix must not stay in the scan frame while a
 // video enqueue descends through the upload index into FatFS (6 KiB svc stack).
-__attribute__((noinline)) uint32_t captureTime(const char* path) {
+__attribute__((noinline)) uint32_t capturedAt(const char* path) {
     // Our bounded EXIF block is at the start of the original JPEG. Preserve its
     // UTC capture time across overflow/reboot; never substitute the upload time.
     char prefix[1025];
@@ -62,12 +68,6 @@ __attribute__((noinline)) uint32_t captureTime(const char* path) {
     if(!core::exif::readCaptureTime(reinterpret_cast<const uint8_t*>(prefix),bytes,time) || !time.hasOffset)return 0;
     const int64_t utc=core::exif::toUnix(time);
     return utc>0 && utc<=UINT32_MAX ? uint32_t(utc) : 0;
-}
-// Finished recordings only: an in-progress capture is still "<name>.avi.part".
-bool isVideo(const char* name) {
-    const size_t n=strlen(name);
-    return n>4 && !strcasecmp(name+n-4,".avi");
-}
 }
 void changed(){
     portENTER_CRITICAL(&observationMux);
@@ -170,7 +170,7 @@ void tick(UploadQueue& queue) {
                 portEXIT_CRITICAL(&observationMux);
                 Serial.printf("[photo-backlog] pending=%lu foreign=%lu declined=%lu scheduled=%d capacity=%u\n",
                               (unsigned long)scanCount,(unsigned long)scanForeign,(unsigned long)scanDeclined,
-                              queue.counts().photos,UPLOAD_QUEUE_MAX_ITEMS);
+                              queue.counts().photos,UPLOAD_QUEUE_CAPACITY);
                 // An applied answer changed receipts: count again from the new state.
                 if(passAnswer!=NoAnswer){passAnswer=NoAnswer;changed();}
             } else if(passAnswer!=NoAnswer) {
@@ -183,9 +183,11 @@ void tick(UploadQueue& queue) {
         discoveryEntries.fetch_add(1);
 #endif
         snprintf(path,sizeof(path),"%s/%s",kFolders[folder],name);
-        if(services::gallery_receipt::suppressed(path))continue;
         using Ownership=services::gallery_receipt::Ownership;
-        auto owner=services::gallery_receipt::classify(path,true);
+        const auto status=services::gallery_receipt::inspect(path,true);
+        // Failed media waits in Settings > Upload Queue; failed_media retries it.
+        if(status.suppressed || status.failed)continue;
+        auto owner=status.owner;
         // Apply a requested adoption answer to this account's undecided files.
         if(passAnswer!=NoAnswer && (owner==Ownership::Foreign || (passIncludeDeclined && owner==Ownership::Declined))) {
             if(passAnswer==AnswerYes && services::gallery_receipt::claim(path))owner=Ownership::Mine;
@@ -199,9 +201,9 @@ void tick(UploadQueue& queue) {
         ++scanCount;
         // Full windows do not drop work: the original and absent delivery are
         // the durable backlog. Existing retry history is never overwritten.
-        if(queue.size()<UPLOAD_QUEUE_MAX_ITEMS && !queue.containsFile(path) &&
+        if(queue.hasSlotFor(folder!=0) && !queue.containsFile(path) &&
            strlen(path)<sizeof(QueueItem::filePath) && strlen(name)<sizeof(QueueItem::id)) {
-            if(folder==0)queue.enqueue("image",path,"image/jpeg",false,captureTime(path),true);
+            if(folder==0)queue.enqueue("image",path,"image/jpeg",false,capturedAt(path),true);
             else queue.enqueue("video",path,"video/x-msvideo",false,0,true);
         }
     }

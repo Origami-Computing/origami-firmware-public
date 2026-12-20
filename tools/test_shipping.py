@@ -58,10 +58,11 @@ struct RadioPause {enum class Result{Acquired,Busy};Result acquire(){return radi
 }}
 ''')
     for name,func in [('services/automation','prepareForBatterySleep'),('services/vibration','stopAll'),
-                      ('hal/hal_ble','deinit'),('hal/hal_wifi','powerDown'),('hal/hal_camera','deinit'),
+                      ('hal/hal_wifi','powerDown'),('hal/hal_camera','deinit'),
                       ('hal/hal_audio','deinitMic'),('hal/hal_sd','end'),('core/watchdog','unsubscribe')]:
         namespace=name.replace('/hal_','/').split('/')
         write(name+'.h','#pragma once\nextern int cleanup;\nnamespace '+namespace[0]+'{namespace '+namespace[1]+'{inline void '+func+'(){++cleanup;}}}\n')
+    write('hal/hal_ble.h','#pragma once\nextern int cleanup;\nnamespace hal{namespace ble{inline void shutdownForSleep(bool){++cleanup;}}}\n')
     write('test.cpp',r'''
 #include "Arduino.h"
 #include "services/shipping.h"

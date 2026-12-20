@@ -28,7 +28,11 @@ with tempfile.TemporaryDirectory() as directory:
 #include <new>
 #include <cstdio>
 class TFT_eSprite {};
-namespace motion { bool owns=false; bool ownsStatusBackground(){return owns;} }
+namespace scene { struct Screen {}; }
+const scene::Screen kScreenEyes{};
+const scene::Screen kScreenOther{};
+namespace apps { namespace media_adoption { int homeSheets=0; void drawOverHome(TFT_eSprite&){++homeSheets;} } }
+namespace motion { bool owns=false; bool ownsStatusBackground(){return owns;} uint8_t opacity=255; uint8_t statusBarOpacity(){return opacity;} }
 App app{};
 struct NavHandler {
     App* foreground=&app;
@@ -52,6 +56,7 @@ int main(){
         assert(!p->contentUsesStatusArea && !p->hideAppOverlays);
         assert(p->statusBar==AppPresentation::StatusBar::Default);
         assert(p->drawOverlay==nullptr);
+        assert(p->statusBarOpacity==255);
         p->~AppPresentation();
     }
     const auto bootPolicy = boot::presentationPolicy();
@@ -59,21 +64,29 @@ int main(){
     assert(bootPolicy.statusBar==AppPresentation::StatusBar::Default);
     assert(!bootPolicy.hideAppOverlays && !bootPolicy.drawOverlay);
     TFT_eSprite surface;
+    app.currentScreen=&kScreenEyes;
     for(int iteration=0;iteration<100;++iteration){
         motion::owns=true;
         auto animated=presentationPolicy();
         assert(animated.statusBar==AppPresentation::StatusBar::GlyphOverlay);
         assert(!animated.contentUsesStatusArea && !animated.hideAppOverlays);
-        recording=true;animated.drawOverlay(surface);assert(overlays==iteration+1);
+        const int sheetsBefore=apps::media_adoption::homeSheets;
+        recording=true;animated.drawOverlay(surface);assert(overlays==iteration+1 && apps::media_adoption::homeSheets==sheetsBefore+1);
         NavHandler::instance().foreground=nullptr;
-        animated.drawOverlay(surface);assert(overlays==iteration+1);
+        animated.drawOverlay(surface);assert(overlays==iteration+1 && apps::media_adoption::homeSheets==sheetsBefore+1);
         NavHandler::instance().foreground=&app;
         motion::owns=false;
+        motion::opacity=40;assert(presentationPolicy().statusBarOpacity==40);motion::opacity=255;
         auto home=presentationPolicy();
+        assert(home.statusBarOpacity==255);
         assert(home.statusBar==AppPresentation::StatusBar::Default);
         assert(!home.contentUsesStatusArea && !home.hideAppOverlays);
-        recording=false;home.drawOverlay(surface);assert(overlays==iteration+1);
+        recording=false;home.drawOverlay(surface);assert(overlays==iteration+1 && apps::media_adoption::homeSheets==sheetsBefore+2);
     }
+    app.currentScreen=&kScreenOther;
+    const int sheetsOther=apps::media_adoption::homeSheets;
+    presentationPolicy().drawOverlay(surface);
+    assert(apps::media_adoption::homeSheets==sheetsOther);
     // The conversation uses the whole panel; Home and errors keep the status bar.
     for(Stage stage:{Stage::Recording,Stage::Thinking,Stage::Reply}){
         stageState.stage=stage;auto p=presentationPolicy();

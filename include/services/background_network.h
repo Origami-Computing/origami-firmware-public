@@ -5,66 +5,51 @@
 
 namespace services { namespace background_network {
 
-// Single HTTP batch across periodic polling, uploads and Settings OTA notices.
+// Single HTTP batch across periodic polling, uploads and Settings OTA notices
+// running cooperatively on the permanent static .bss `net_task` actor.
 // Nonblocking admission:
-// busy or low-internal-memory callers defer instead of competing with foreground
-// TLS/DMA. Generic admission requires 24 KiB free / 12 KiB contiguous. Exclusive
-// retained-stack UploadQ also permits 32 KiB free / 4 KiB contiguous after handoff.
-// Release before idle/pause acknowledgment. Notice admission precedes worker
-// allocation, with ownership transferred via its atomic state. Not an Agent lock.
+// - Retires the former 24K/12K DRAM and 32K/4K upload pre-launch stack gates
+//   (no dynamic worker stacks are spawned for periodic HTTP/upload/widget work).
+// - Enforces only the empirically backed ESP32-S3 hardware AES/Wi-Fi TX DMA
+//   safety floor (`hasTlsDmaFloor()`: >= 6 KiB DMA free, >= 2 KiB contiguous DMA).
+// Release before idle/pause acknowledgment. Not an Agent lock.
 class PeriodicWork {
 public:
     PeriodicWork() = default;
     ~PeriodicWork() { release(); }
     PeriodicWork(const PeriodicWork&) = delete;
     PeriodicWork& operator=(const PeriodicWork&) = delete;
-    // `network` false: local storage work (no HTTP/TLS). It keeps exclusivity
-    // and audio priority but skips the network memory reserve, which phone
-    // setup's BLE + Wi-Fi coexistence can never meet.
+    // `network` false: local storage work (no HTTP/TLS). Keeps exclusivity and
+    // audio priority while skipping the hardware TLS DMA floor.
     bool tryEnter(bool installWorker=false, bool network=true);
-    // Network work by a task whose stack is already allocated (net_poll). TLS
-    // uses PSRAM, so it needs total internal headroom more than one large
-    // block: see retainedStackReserve(). Yields use the same rule.
-    bool tryEnterRetainedStack();
-    static bool retainedStackReserve();
-    static bool shouldYieldRetainedStack();
     // Another worker failed to enter and is waiting. Deferrable local work
     // (upload discovery) skips its turn instead of re-entering ahead of it.
     static bool waiterPending();
     static void prioritizeInstall(bool wanted);
-    // At a completed HTTP boundary, yield to a waiting peer or memory pressure.
+    // At a completed HTTP boundary, yield to a waiting peer or DMA pressure.
     // Caller must delay before retrying; never call with live HTTP/SD resources.
     bool yieldIfNeeded();
     static bool shouldYield();
     // True once if a peer failed admission since the last call (it is waiting).
     static bool takeContention();
-    // Memory-only boundary for a reusable HTTP batch: yielding to contention
-    // before each file would repeatedly abandon the same manifest's prefix.
-    static bool hasMemoryReserve();
+    // Genuine hardware safety floor for ESP32-S3 AES/Wi-Fi TX DMA scratch
+    // (>= 6 KiB DMA free, >= 2 KiB contiguous DMA block).
+    static bool hasTlsDmaFloor();
     void release();
 private:
     friend UploadQueue::NetworkAdmission acquireUploadNetwork(uint32_t timeoutMs);
-    enum class Reserve : uint8_t { Generic, RetainedStack, Upload };
-    bool tryEnterImpl(bool installWorker, bool network, Reserve reserve);
-    bool hasReserve() const;
     bool entered_ = false;
-    Reserve reserve_ = Reserve::Generic;
+    bool network_ = true;
 };
 
 // Diagnostic snapshot of what PeriodicWork admission checks.
 struct AdmissionState { bool owned, paused, audio, install, reserve; unsigned peripheralHolders; };
 AdmissionState admissionState();
 
-// UploadQueue callbacks: admission runs on svc_task; release runs on uploadq.
-// Own Agent/poller/widget handoff and defer poller restart until uploadq exits.
-// Reclaim idle worker resources before checking TLS memory headroom; low-memory
-// onboarding registration retains its bounded priority window.
-// Under pressure, retire paused widget_poll to reclaim its internal stack;
-// restart it from the service tick after UploadQ releases network ownership.
-// Returns LowMemory without stopping or pausing anything when the upload
-// reserve is unreachable even after that reclaim (a read-only estimate), and
-// LowMemory after rolling back if the handoff still falls short. Busy covers
-// owners, pauses and priority windows. Blocks up to timeoutMs per handoff step.
+// UploadQueue callbacks on single-actor `net_task`.
+// Enforces audio/install/pause priority, the empirical hardware TLS DMA floor,
+// and an inline Agent TransportPause disconnect before handing off TLS.
+// Returns LowMemory if hardware DMA headroom is below the AES/TX floor.
 UploadQueue::NetworkAdmission acquireUploadNetwork(uint32_t timeoutMs);
 void releaseUploadNetwork();
 // svc_task, immediately after uploads::tick(), under the same ServiceWork guard.

@@ -91,8 +91,8 @@
  * Aaron's aaron_dev KiCad source (7c077b9), so firmware must not drive it. */
 #define IO_EXPANDER_RESET_PIN -1
 
-// Boot Pin
-#define BOOT_PIN 0 //CORRECT
+// Boot Pin (GPIO 0; Arduino 3.x esp32-hal.h defines `static const uint8_t BOOT_PIN = 0`)
+#define KAMI_BOOT_PIN 0
 
 // ==================== Battery sense (VBAT ADC) ====================
 //

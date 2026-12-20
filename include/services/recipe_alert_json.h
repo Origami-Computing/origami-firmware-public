@@ -47,13 +47,22 @@ inline bool parseSnapshot(JsonVariantConst root, Snapshot& snapshot) {
      !root["items"].is<JsonArrayConst>()) return false;
   auto items=root["items"].as<JsonArrayConst>();
   if(items.size()>kCapacity) return false;
-  Snapshot parsed;
+  // Two-pass validation preserves atomic all-or-nothing updates to `snapshot`
+  // without materializing a ~2.5 KiB local Snapshot on net_task's stack.
+  char seenIds[kCapacity][sizeof(Entry::id)]{};
+  unsigned count=0;
   for(JsonVariantConst item:items) {
-    Entry& entry=parsed.items[parsed.count];
+    Entry entry{};
     if(!parseEntry(item.as<JsonObjectConst>(),entry)) return false;
-    for(unsigned i=0;i<parsed.count;++i) if(!strcmp(parsed.items[i].id,entry.id)) return false;
-    ++parsed.count;
+    for(unsigned i=0;i<count;++i) if(!strcmp(seenIds[i],entry.id)) return false;
+    memcpy(seenIds[count],entry.id,sizeof(entry.id));
+    ++count;
   }
-  snapshot=parsed; return true;
+  snapshot.count=0;
+  for(JsonVariantConst item:items) {
+    (void)parseEntry(item.as<JsonObjectConst>(),snapshot.items[snapshot.count]);
+    ++snapshot.count;
+  }
+  return true;
 }
 } }

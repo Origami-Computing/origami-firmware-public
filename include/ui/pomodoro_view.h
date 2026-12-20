@@ -23,8 +23,8 @@ inline void build(ui::scene::Scene& scene,int mode,int field,bool editing,bool b
    settings.selected=field;settings.editing=editing;settings.blink=blink;
    snprintf(settings.rows[0],48,"Focus  %02d min",a);
    snprintf(settings.rows[1],48,"Break  %02d min",b);
-   snprintf(settings.rows[2],48,"Sound  %s",sfx::alarms::preset(sound%4).name);
-   snprintf(settings.rows[3],48,"Buzz  %s",core::alert_vibration::name(buzz));
+   snprintf(settings.rows[2],48,"Sound  %s",sound==4?"None":sfx::alarms::preset(sound%4).name);
+   snprintf(settings.rows[3],48,"Buzz  %s",buzz==core::alert_vibration::kOff?"None":core::alert_vibration::name(buzz));
    ui::ListView list;list.totalItems=4;list.selected=field;
    list.buildScene(scene,0,kSystemStatusBarH,280,240-kSystemStatusBarH,
     [](int i,void* context)->ui::ListItem {

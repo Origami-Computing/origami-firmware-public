@@ -43,6 +43,8 @@ static bool s_started=false,fileProcessed=false;
 void processFileTransfer(uint32_t){fileProcessed=true;}
 const hal::ble::FileReceiver fileReceiver{nullptr,nullptr,nullptr,processFileTransfer};
 const hal::ble::FileReceiver* s_fileReceiver=&fileReceiver;
+void serviceAdvertising(uint32_t){}
+void serviceIntervalRetry(uint32_t){}
 static unsigned calls=0;static bool accepted=true;static time_t clockSeconds=1700000000,scheduledTime;
 static services::automation::Type scheduledType;static std::string scheduledMessage;
 namespace services {namespace automation {

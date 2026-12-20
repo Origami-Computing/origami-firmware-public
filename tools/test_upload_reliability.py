@@ -14,7 +14,6 @@ checks = [
     ('test_account_info.py', []),
     ('test_account_sign_out.py', []),
     ('test_sync_backlog_counts.py', []),
-    # Sync glyph pixel parity uses the private design-library renderers.
     ('test_gallery_upload_completion.py', []),
     ('test_gallery_receipt.py', []),
     ('test_photo_upload_backlog.py', []),
@@ -43,7 +42,6 @@ checks = [
     ('test_microphone_capture.py', []),
     ('test_peripheral_reservation.py', []),
     ('test_firmware_update_session.py', []),
-    # The private hardware-in-the-loop runner is not published.
     ('check_architecture_dependencies.py', []),
 ]
 if args.thread_sanitizer:

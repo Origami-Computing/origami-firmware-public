@@ -5,10 +5,30 @@
 #include <string.h>
 
 #include "assets/golf_art.h"
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+#include <stdio.h>
+#include "kapp_kres_art.h"
+#endif
 
 namespace ui {
 namespace golf {
 using namespace core::golf;
+
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+namespace {
+kapp_kres::ArtCache* g_renderKres = nullptr;
+const uint8_t* g_details[golf_art::kDetailCount] = {};
+golf_art::Sprite g_trees[35] = {};
+}  // namespace
+
+void setRenderKresCache(kapp_kres::ArtCache* cache) {
+  g_renderKres = cache;
+  for (int i = 0; i < golf_art::kDetailCount; ++i) g_details[i] = nullptr;
+  for (int i = 0; i < 35; ++i) g_trees[i] = {};
+}
+#elif defined(KAMI_KAPP_MODULE)
+void setRenderKresCache(kapp_kres::ArtCache*) {}
+#endif
 
 namespace {
 
@@ -57,8 +77,64 @@ inline Rgb lerp(const Rgb& a, const Rgb& b, float t) { return {a.r + (b.r - a.r)
 inline Rgb mul(const Rgb& a, float k) { return {a.r * k, a.g * k, a.b * k}; }
 inline float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
+#if defined(KAMI_KAPP_MODULE) && !defined(KAMI_KAPP_EMBED_ART)
+inline const uint8_t* getDetail(uint8_t idx) {
+  static const char* const kDetailIds[kDetailCount] = {
+      "golf/detail_fine",  "golf/detail_rough",   "golf/detail_fescue", "golf/detail_sand",
+      "golf/detail_water", "golf/detail_pebbles", "golf/detail_rock",   "golf/detail_woods",
+  };
+  if (idx >= kDetailCount || !g_renderKres) return nullptr;
+  if (!g_details[idx]) {
+    g_details[idx] = g_renderKres->loadU8(kDetailIds[idx], (size_t)kDetailSize * kDetailSize * 2u);
+  }
+  return g_details[idx];
+}
+
+inline const golf_art::Sprite& getTree(int idx) {
+  struct TreeDim { uint8_t w, h; int8_t ax, ay; };
+  static constexpr TreeDim kDims[35] = {
+      {10, 12, 5, 10}, {15, 17, 7, 15}, {20, 22, 10, 20}, {26, 29, 12, 27}, {36, 41, 18, 39},
+      {10, 13, 5, 11}, {14, 21, 7, 19}, {18, 26, 9, 24},  {24, 38, 11, 36}, {34, 54, 16, 52},
+      {10, 13, 5, 11}, {14, 18, 7, 16}, {18, 23, 9, 21},  {23, 31, 11, 29}, {32, 43, 15, 41},
+      {11, 9, 5, 7},   {16, 12, 8, 10}, {20, 14, 10, 12}, {28, 18, 14, 16}, {39, 25, 19, 23},
+      {11, 14, 5, 12}, {17, 19, 8, 17}, {22, 25, 11, 23}, {29, 32, 14, 30}, {41, 47, 19, 45},
+      {13, 17, 6, 15}, {20, 24, 10, 22},{26, 32, 13, 30}, {36, 43, 18, 41}, {52, 62, 26, 60},
+      {11, 9, 5, 7},   {16, 11, 8, 9},  {20, 13, 10, 11}, {28, 17, 14, 15}, {38, 22, 19, 20},
+  };
+  static const char* const kTypes[7] = {"oak", "pine", "birch", "gorse", "palm", "cactus", "rock"};
+  if (idx < 0 || idx >= 35) idx = 0;
+  if (!g_trees[idx].px) {
+    const TreeDim& d = kDims[idx];
+    g_trees[idx].w = d.w;
+    g_trees[idx].h = d.h;
+    g_trees[idx].ax = d.ax;
+    g_trees[idx].ay = d.ay;
+    if (g_renderKres) {
+      const int type = idx / kTreeSizes;
+      const int sz = kTreeSizePx[idx % kTreeSizes];
+      char pxId[32];
+      char aId[32];
+      snprintf(pxId, sizeof(pxId), "golf/tree_%s_%d_px", kTypes[type], sz);
+      snprintf(aId, sizeof(aId), "golf/tree_%s_%d_a", kTypes[type], sz);
+      const size_t n = (size_t)d.w * (size_t)d.h;
+      g_trees[idx].px = g_renderKres->loadU16(pxId, n);
+      g_trees[idx].a = g_renderKres->loadU8(aId, n);
+    }
+  }
+  return g_trees[idx];
+}
+#else
+inline const uint8_t* getDetail(uint8_t idx) { return kDetail[idx]; }
+inline const golf_art::Sprite& getTree(int idx) { return kTrees[idx]; }
+#endif
+
 inline Rgb texel(const Paint& p, int px, int py, float* lumOut = nullptr) {
-  const uint8_t* t = kDetail[p.detail] + ((((py & (kDetailSize - 1)) * kDetailSize) + (px & (kDetailSize - 1))) << 1);
+  const uint8_t* base = getDetail(p.detail);
+  if (!base) {
+    if (lumOut) *lumOut = 1.0f;
+    return {(float)p.a[0], (float)p.a[1], (float)p.a[2]};
+  }
+  const uint8_t* t = base + ((((py & (kDetailSize - 1)) * kDetailSize) + (px & (kDetailSize - 1))) << 1);
   const float L = t[0] * (1.0f / 128.0f), m = t[1] * (1.0f / 255.0f);
   if (lumOut) *lumOut = L;
   return {(p.a[0] + (p.b[0] - p.a[0]) * m) * L, (p.a[1] + (p.b[1] - p.a[1]) * m) * L, (p.a[2] + (p.b[2] - p.a[2]) * m) * L};
@@ -394,6 +470,7 @@ struct Blitter {
     d = pack(mul(unpack(d), k));
   }
   void sprite(const golf_art::Sprite& sp, int x, int y, bool flip) {
+    if (!sp.px || !sp.a) return;
     for (int j = 0; j < sp.h; ++j) {
       const int yy = y + j;
       if (yy < 0 || yy >= h) continue;
@@ -515,7 +592,7 @@ void HoleRenderer::renderObjects() {
       const float err = fabsf(logf(kTreeSizePx[k] / want));
       if (err < bestErr) { bestErr = err; best = k; }
     }
-    const golf_art::Sprite& sp = kTrees[(int)t.type * kTreeSizes + best];
+    const golf_art::Sprite& sp = getTree((int)t.type * kTreeSizes + best);
     b.sprite(sp, (int)lroundf(bx) - sp.ax, (int)lroundf(by) - sp.ay, (t.variant & 1) != 0);
   }
 }

@@ -21,6 +21,9 @@ bool isAtHomescreen();
 bool isOnReplyScreen();
 /** True on the static red-X error frame (WiFi / mic / transport failures). */
 bool isShowingError();
+/** Onboarding Talk mode: shows the "Press A to continue" footer and exits immediately on A. */
+void setOnboardingTalkMode(bool enabled);
+bool isOnboardingTalkMode();
 
 /** Scroll agent reply down by one wrapped line (legacy tap hook). */
 void scrollConversationDown();

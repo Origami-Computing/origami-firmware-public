@@ -14,7 +14,8 @@ bool previewActive=false;
 Pattern previewValue;
 uint32_t previewStart=0,previewDuration=0;
 Owner owner=Owner::None;
-bool pulseActive=false;
+bool pulseActive=false,pendingOff=false;
+bool drivenKnown=false,lastDrivenOn=false;
 uint32_t pulseStart=0,pulseDuration=0;
 bool navEnabled=true,dizzyRequested=false;
 bool hapticsLoaded=false,hapticsOn=true;
@@ -31,9 +32,27 @@ void initNavigation() {
   navTick=core::haptic::catalog::scroll;
   navSelect=core::haptic::catalog::select;
 }
-void output(Owner next,bool on) { haptic_playback::stop(next!=Owner::None); pulseActive=false; owner=next; hal::io::setVibration(on); }
+void output(Owner next,bool on) {
+  haptic_playback::stop(next!=Owner::None);
+  pulseActive=false;
+  owner=next;
+  if(on){
+    pendingOff=false;
+    const bool ok=hal::io::writeVibration(true);
+    lastDrivenOn=true;
+    drivenKnown=ok && next!=Owner::None;
+  } else {
+    pendingOff=!hal::io::writeVibration(false);
+    lastDrivenOn=false;
+    drivenKnown=!pendingOff && next!=Owner::None;
+  }
 }
-void drive(Owner who,uint8_t id,uint32_t elapsed) { output(who,activeAt(pattern(id),elapsed)); }
+}
+void drive(Owner who,uint8_t id,uint32_t elapsed) {
+  const bool on=activeAt(pattern(id),elapsed);
+  if(owner==who && who!=Owner::None && drivenKnown && lastDrivenOn==on && !pulseActive && !pendingOff && !effectPlaying()) return;
+  output(who,on);
+}
 void release(Owner who) { if(owner==who)output(Owner::None,false); }
 void stopAll() { previewActive=false; output(Owner::None,false); }
 bool previewCustom(const Pattern& p,uint32_t duration) {
@@ -75,16 +94,19 @@ bool pulse(Owner who,uint32_t duration) {
 void servicePulse(uint32_t now,bool available) {
   if(pulseActive && (!available || uint32_t(now-pulseStart)>=pulseDuration))
     release(owner);
+  else if(pendingOff && !pulseActive && !effectPlaying() && owner==Owner::None)
+    pendingOff=!hal::io::writeVibration(false);
 }
 namespace {
 bool startEffect(const core::haptic::Effect& e,Owner who) {
   if(feedbackOwner(who) && !hapticsEnabled())return false;
-  if((owner==Owner::Haptic || owner==Owner::Navigation || owner==Owner::Dizzy || owner==Owner::Widget) && !effectPlaying())owner=Owner::None;
+  if(!pulseActive && (owner==Owner::Haptic || owner==Owner::Navigation || owner==Owner::Dizzy || owner==Owner::Widget) && !effectPlaying())owner=Owner::None;
   if(!core::haptic::valid(e) || previewActive ||
      (owner!=Owner::None && owner!=Owner::Navigation && owner!=Owner::Haptic && owner!=Owner::Dizzy && owner!=Owner::Widget))return false;
   if(who==Owner::Widget && owner==Owner::Haptic)return false;
   if(who==Owner::Navigation && (owner==Owner::Haptic || owner==Owner::Widget))return false;
   if(who==Owner::Dizzy && owner!=Owner::None && owner!=Owner::Dizzy)return false;
+  pendingOff=false;
   if(!(who==Owner::Dizzy ? haptic_playback::startLoop(e,core::haptic::DizzyFeedback::kMaximumMs) : haptic_playback::start(e)))return false;
   ++effectStartCount;
   pulseActive=false;owner=who;
@@ -108,7 +130,7 @@ void stopEffect() {
 void serviceEffect(uint32_t now,bool available) {
   (void)now;
   if(!available){stopWidgetCue();stopEffect();}
-  else if(!effectPlaying() && (owner==Owner::Haptic || owner==Owner::Navigation || owner==Owner::Dizzy || owner==Owner::Widget))owner=Owner::None;
+  else if(!pulseActive && !effectPlaying() && (owner==Owner::Haptic || owner==Owner::Navigation || owner==Owner::Dizzy || owner==Owner::Widget))owner=Owner::None;
 }
 bool effectPlaying(){return haptic_playback::status().playing;}
 uint32_t effectMaxGapMs(){return (haptic_playback::status().maxGapUs+999)/1000;}

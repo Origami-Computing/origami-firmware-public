@@ -1,7 +1,7 @@
 #include "core/mic_tuning.h"
+#include "core/store.h"
 
 #include <Arduino.h>
-#include <Preferences.h>
 #include <math.h>
 
 namespace core {
@@ -44,15 +44,13 @@ void noteChanged() {
 
 void load() {
     if (s_loaded) return;
-    Preferences p;
-    if (p.begin(kPrefsNs, true)) {
+    if (core::store::namespaceExists(kPrefsNs)) {
         s_settings.gainBasisPoints = clampGain(
-            (int)p.getUShort(kGainKey, s_settings.gainBasisPoints));
+            (int)core::store::getU16Ro(kPrefsNs, kGainKey, s_settings.gainBasisPoints));
         s_settings.highPassHz = clampHighPass(
-            (int)p.getUShort(kHighPassKey, s_settings.highPassHz));
+            (int)core::store::getU16Ro(kPrefsNs, kHighPassKey, s_settings.highPassHz));
         s_settings.limiterDbfs = clampLimiter(
-            (int)p.getChar(kLimiterKey, s_settings.limiterDbfs));
-        p.end();
+            (int)core::store::getI8Ro(kPrefsNs, kLimiterKey, s_settings.limiterDbfs));
     }
     s_loaded = true;
 }
@@ -94,13 +92,9 @@ void resetDefaults() {
 
 bool save() {
     load();
-    Preferences p;
-    if (!p.begin(kPrefsNs, false)) return false;
-    const bool ok = p.putUShort(kGainKey, s_settings.gainBasisPoints) > 0 &&
-                    p.putUShort(kHighPassKey, s_settings.highPassHz) > 0 &&
-                    p.putChar(kLimiterKey, s_settings.limiterDbfs) > 0;
-    p.end();
-    return ok;
+    return core::store::putU16(kPrefsNs, kGainKey, s_settings.gainBasisPoints) &&
+           core::store::putU16(kPrefsNs, kHighPassKey, s_settings.highPassHz) &&
+           core::store::putI8(kPrefsNs, kLimiterKey, s_settings.limiterDbfs);
 }
 
 uint32_t generation() {

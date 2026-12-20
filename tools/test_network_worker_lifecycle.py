@@ -1,122 +1,163 @@
-"""Compile the production lifecycle, offline worker and HAL against a threaded scheduler.
-Controlled gates force publication, cancellation, notification and deletion races.
-Does not emulate HTTP, FreeRTOS priorities or idle-task memory reclamation.
+"""Compile actual single-actor net_poll_lifecycle.cpp and verify start/stop/TLS
+cancellation and concurrent StepScope handoffs under ASan/UBSan or TSan.
 """
 from pathlib import Path
-import argparse,re,subprocess,tempfile,hashlib,json
-ROOT=Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser(description=__doc__)
-p.add_argument('--thread-sanitizer',action='store_true')
-p.add_argument('--restart-admission-probe',action='store_true',help='Compatibility alias: admission is now included by default')
-p.add_argument('--negative-control',action='store_true',help='Reproduce stale admission using frozen build156 coordinator bodies')
-args=p.parse_args()
-source=(ROOT/'src/services/net_poll.cpp').read_text()
-def function(signature):
- a=source.index(signature+' {');b=source.index('{',a)+1;depth=1
- while depth:depth+=(source[b]=='{')-(source[b]=='}');b+=1
- return source[a:b]
+import argparse
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('--thread-sanitizer', action='store_true')
+p.add_argument('--restart-admission-probe', action='store_true')
+args = p.parse_args()
+
 with tempfile.TemporaryDirectory() as directory:
- temp=Path(directory)
- def write(name,data):
-  f=temp/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(data)
- write('freertos/FreeRTOS.h', '''#pragma once
+    temp = Path(directory)
+
+    def write(name, data):
+        f = temp / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(data)
+
+    write('freertos/FreeRTOS.h', '#pragma once\n#include <stdint.h>\n#define pdMS_TO_TICKS(x) (x)\n')
+    write('freertos/task.h', '''#pragma once
 #include <stdint.h>
-using BaseType_t=int;using UBaseType_t=unsigned;
-using TaskFunction_t=void(*)(void*);
-struct FakeTask;using TaskHandle_t=FakeTask*;
-#define pdPASS 1
-#define pdFAIL 0
-using StackType_t=uint8_t;struct StaticTask_t{int unused;};
-#define pdTRUE 1
-#define pdMS_TO_TICKS(x) (x)
-''')
- write('freertos/task.h', '''#pragma once
-#include "freertos/FreeRTOS.h"
-BaseType_t xTaskCreatePinnedToCore(TaskFunction_t,const char*,uint32_t,void*,UBaseType_t,TaskHandle_t*,BaseType_t);
-UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t);
-void vTaskDelete(TaskHandle_t);
+using TaskHandle_t = void*;
 TaskHandle_t xTaskGetCurrentTaskHandle();
-TaskHandle_t xTaskCreateStaticPinnedToCore(TaskFunction_t,const char*,uint32_t,void*,UBaseType_t,StackType_t*,StaticTask_t*,BaseType_t);
 void vTaskDelay(uint32_t);
-void xTaskNotifyGive(TaskHandle_t);
-unsigned ulTaskNotifyTake(BaseType_t,uint32_t);
 ''')
- write('esp_freertos_hooks.h', '''#pragma once
-#define ESP_OK 0
-int esp_register_freertos_idle_hook_for_cpu(bool(*)(),unsigned);
+    write('freertos/portmacro.h', '''#pragma once
+#include <mutex>
+using portMUX_TYPE = std::mutex;
+#define portMUX_INITIALIZER_UNLOCKED {}
+inline void portENTER_CRITICAL(portMUX_TYPE* m) { m->lock(); }
+inline void portEXIT_CRITICAL(portMUX_TYPE* m) { m->unlock(); }
 ''')
- write('Arduino.h', '''#pragma once
+    write('Arduino.h', '''#pragma once
 #include <stdint.h>
-struct Logger {void println(const char*){}template<class... A>void printf(const char*,A...){}};extern Logger Serial;
+struct Logger { void println(const char*) {} template<class... A> void printf(const char*, A...) {} };
+extern Logger Serial;
 uint32_t millis();
 ''')
- write('esp_heap_caps.h', '''#pragma once
-#include <stddef.h>
-#define MALLOC_CAP_INTERNAL 1
-inline size_t heap_caps_get_free_size(int){return 65536;}
-inline size_t heap_caps_get_largest_free_block(int){return 32768;}
+    write('core/telemetry.h', '#pragma once\n#define LOGI(...) ((void)0)\n')
+    write('services/net_actor.h', '''#pragma once
+#include <atomic>
+namespace services { namespace net_actor {
+extern std::atomic<bool> bgPaused;
+extern std::atomic<unsigned> wakes;
+extern thread_local bool isActor;
+inline void wake() { wakes.fetch_add(1, std::memory_order_relaxed); }
+inline bool backgroundPauseRequested() { return bgPaused.load(std::memory_order_acquire); }
+inline bool isActorTask() { return isActor; }
+} }
 ''')
- write('freertos/portmacro.h', r'''#pragma once
-#include <mutex>
+    write('test.cpp', r'''
+#include <atomic>
 #include <cassert>
-using portMUX_TYPE=std::mutex;
-#define portMUX_INITIALIZER_UNLOCKED {}
-extern thread_local unsigned criticalDepth;
-inline void portENTER_CRITICAL(portMUX_TYPE* m){m->lock();++criticalDepth;}
-inline void portEXIT_CRITICAL(portMUX_TYPE* m){--criticalDepth;m->unlock();}
+#include <chrono>
+#include <cstdio>
+#include <thread>
+#include "Arduino.h"
+#include "freertos/task.h"
+#include "services/net_poll.h"
+#include "services/net_actor.h"
+#include "net_poll_lifecycle.h"
+
+Logger Serial;
+namespace services { namespace net_actor {
+std::atomic<bool> bgPaused{false};
+std::atomic<unsigned> wakes{0};
+thread_local bool isActor = false;
+} }
+int actorId = 1, uiId = 2;
+thread_local TaskHandle_t currentHandle = &uiId;
+TaskHandle_t xTaskGetCurrentTaskHandle() { return currentHandle; }
+uint32_t millis() {
+    return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void vTaskDelay(uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+
+int main() {
+    using namespace services::net_poll;
+    assert(!lifecycle::enabled());
+    assert(!running());
+    assert(!startRequested());
+
+    // Coalesced requestStart() -> startRequested() enables polling.
+    requestStart();
+    assert(startRequested());
+    assert(lifecycle::enabled());
+    assert(!startRequested());  // Consumed once.
+
+    // Stop cancels pending start request before admission.
+    requestStart();
+    requestStop();
+    assert(!startRequested());
+    assert(!lifecycle::enabled());
+    assert(stopRequested());
+
+    // StepScope identifies current net_task worker and TLS handshake cancellation.
+    assert(start());
+    assert(lifecycle::enabled() && !stopRequested());
+    {
+        currentHandle = &actorId;
+        services::net_actor::isActor = true;
+        lifecycle::StepScope scope;
+        assert(running());
+        assert(isCurrentWorker());
+        assert(!cancelHandshakeForCurrentTask());
+
+        // Another task sees isCurrentWorker() == false.
+        currentHandle = &uiId;
+        assert(!isCurrentWorker());
+        assert(!cancelHandshakeForCurrentTask());
+
+        // Background pause triggers stopRequested() and TLS cancel on actor task.
+        services::net_actor::bgPaused.store(true);
+        currentHandle = &actorId;
+        assert(stopRequested());
+        assert(cancelHandshakeForCurrentTask());
+        services::net_actor::bgPaused.store(false);
+        assert(!cancelHandshakeForCurrentTask());
+    }
+    assert(!running());
+    assert(!isCurrentWorker());
+
+    // Concurrent stop/start handoff across UI and net_task under sanitizer.
+    currentHandle = &uiId;
+    services::net_actor::isActor = false;
+    std::atomic<bool> done{false};
+    std::thread actor([&] {
+        currentHandle = &actorId;
+        services::net_actor::isActor = true;
+        while (!done.load(std::memory_order_acquire)) {
+            if (lifecycle::enabled() && !stopRequested()) {
+                lifecycle::StepScope scope;
+                std::this_thread::yield();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+    for (int i = 0; i < 400; ++i) {
+        assert(start());
+        std::this_thread::yield();
+        assert(stop(2000));
+        assert(!running());
+    }
+    done.store(true, std::memory_order_release);
+    actor.join();
+    puts("PASS single-actor net_poll_lifecycle: coalescing, StepScope TLS cancel, 400 concurrent start/stop handoffs");
+    return 0;
+}
 ''')
- write('core/telemetry.h', '#pragma once\n#define LOGI(...) ((void)0)\n')
- code=Path(__file__).with_name('network_worker_lifecycle_test.cpp').read_text().replace('namespace background_network {','namespace background_network { std::atomic<bool> voicePriority{false};')
- background=(ROOT/'src/services/background_network.cpp').read_text()
- if args.negative_control:
-  frozen=ROOT/'test/fixtures/background_restart_admission'
-  background=(frozen/'background.cpp').read_text()
-  assert hashlib.sha256(background.encode()).hexdigest()==json.loads((frozen/'manifest.json').read_text())['sha256']
- def background_body(signature):
-  a=background.index(signature+' {');b=background.index('{',a)+1;depth=1
-  while depth:depth+=(background[b]=='{')-(background[b]=='}');b+=1
-  return background[a:b]
- bridge=r'''
-namespace widgets {namespace sync {void restartPollingIfRequested(){}}}
-namespace hal {namespace audio {bool retirementPending(){return false;}}}
-namespace services {namespace background_network {
-struct AudioSuspension {enum class Poller {NotRequested,Stopped,StopPending};bool uploadsReady;Poller poller;};
-std::atomic<bool> voicePriority{false};
-bool audioPriorityActive(){return voicePriority.load();}
-std::function<void()> beforeStart;
-bool queueReady=true, uploadRunning=false;
-struct Queue {
-bool workerRunning(){if(beforeStart){auto f=beforeStart;beforeStart=nullptr;f();}return uploadRunning;}
-bool resumeWorker(){return true;}bool stopWorkerForVoice(uint32_t){return true;}
-} queue;
-namespace uploads {Queue* readyQueue(){return queueReady?&queue:nullptr;}}
-'''
- if args.negative_control:
-  bridge+=re.search(r'^std::atomic<[^>]+> s_restartNetPoll[^\n]+',background,re.M)[0]+'\n'
-  bridge+=background_body('void setPollerRestart(bool requested)')+'\n'
- for sig in ['void tick()','void resumeAfterMusicAudio()','AudioSuspension suspendForMusicAudio(uint32_t timeoutMs)']:
-  bridge+=background_body(sig)+'\n'
- bridge+='}}\n'
- bridge+='#define NEGATIVE_CONTROL '+str(int(args.negative_control))+'\n'
- bridge+=Path(__file__).with_name('background_restart_lifecycle_test.cpp').read_text()
- code=code.replace('int main(){',bridge+'int main(){')
- code=code.replace('assert(queries==0);','assert(queries==0);if(testRestartAdmission())return 0;')
- # This harness deliberately keeps Wi-Fi offline. Network admission must never run;
- # production ownership/contention is covered by test_background_network.py.
- code+='\nnamespace services {namespace background_network {struct PeriodicWork {static bool hasMemoryReserve(){assert(false);return false;}static bool retainedStackReserve(){assert(false);return false;}static bool shouldYieldRetainedStack(){assert(false);return false;}bool tryEnterRetainedStack(){assert(false);return false;}bool tryEnter(bool=false,bool=true){assert(false);return false;}bool yieldIfNeeded(){assert(false);return false;}void release(){assert(false);}};}}\n'
- # Registration admission (phone setup) reads the account; also unreachable offline.
- code+='namespace core {namespace secrets {struct BackendConfig {char url[8];char apiKey[8];};inline bool hasDeviceToken(){assert(false);return false;}inline BackendConfig backendConfig(){assert(false);return {};}}}\n'
- code+='namespace services {namespace net_poll {void phase(const char*){} void publishRegistrationPriority(bool){} bool onboardingRequestPending(){assert(false);return false;}}}\n'
- code+='#include "registration_retry.h"\nnamespace services {namespace net_poll {RegistrationRetry s_registrationRetry;}}\n'
- code+='namespace services {namespace account_info {void poll(){assert(false);}}}\n'
- code+='namespace services {namespace video_upload_accounts {bool identityKnown(){return true;}}}\n'
- code+= '\nnamespace services {namespace net_poll {\n'
- code+=re.search(r'^constexpr uint32_t kTickMs[^\n]+',source,re.M)[0]+'\n'
- code+=function('void lifecycle::run(void*)')+'\n}}\n'
- write('test.cpp',code)
- subprocess.run(['c++','-std=c++14','-pthread','-g',
-  '-fsanitize='+('thread' if args.thread_sanitizer else 'address,undefined'),
-  '-I'+str(temp),'-I'+str(ROOT/'include'),'-I'+str(ROOT/'src/services'),
-  str(temp/'test.cpp'),str(ROOT/'src/services/net_poll_lifecycle.cpp'),
-  str(ROOT/'src/hal/hal_tasks.cpp'),'-o',str(temp/'test')],check=True)
- subprocess.run([str(temp/'test')],check=True,timeout=45)
+    subprocess.run([
+        'c++', '-std=c++14', '-pthread', '-g',
+        '-fsanitize=' + ('thread' if args.thread_sanitizer else 'address,undefined'),
+        '-I' + str(temp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'src/services'),
+        str(temp / 'test.cpp'), str(ROOT / 'src/services/net_poll_lifecycle.cpp'),
+        '-o', str(temp / 'test'),
+    ], check=True)
+    subprocess.run([str(temp / 'test')], check=True, timeout=45)

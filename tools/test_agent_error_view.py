@@ -69,7 +69,31 @@ int main(){
  events.clear();assert(kScreenError.onChord());assert((events==std::vector<int>{8}));
  // A+B retries through the tap/hold gesture; C has no retry meaning any more.
  events.clear();ev.type=E::ButtonC_Tap;kScreenError.onInput(ev);assert((events==std::vector<int>{1}));
+ // Onboarding Talk: A dismisses immediately; B must not open Settings over onboarding.
+ testState.onboardingTalk=true;testState.noticeKind=notice::Kind::Offline;
+ events.clear();ev.type=E::ButtonB_Tap;kScreenError.onInput(ev);assert((events==std::vector<int>{1}));
+ events.clear();ev.type=E::ButtonA_Tap;kScreenError.onInput(ev);assert((events==std::vector<int>{1,2}));
+ testState.onboardingTalk=false;
  events.clear();kScreenError.onExit();assert(!testState.errBuf[0]&&events.empty());
+ // Ownership conflict: its own copy, not the generic service error, on any bearer.
+ assert(notice::classify("This Kami belongs to another account",true)==notice::Kind::OwnedElsewhere);
+ assert(notice::classify("This Kami belongs to another account",false)==notice::Kind::OwnedElsewhere);
+ assert(!strcmp(notice::message(notice::Kind::OwnedElsewhere),"This Kami is on another account."));
+ assert(!strcmp(notice::title(notice::Kind::OwnedElsewhere),"Different account"));
+ assert(!strcmp(notice::hint(notice::Kind::OwnedElsewhere),"A Back"));
+ // Errors look worried and carry a title; connection progress does neither.
+ for(auto k:{notice::Kind::Offline,notice::Kind::Lost,notice::Kind::Service,notice::Kind::Timeout,notice::Kind::Mic,notice::Kind::Empty,
+             notice::Kind::Busy,notice::Kind::Overflow,notice::Kind::Auth,notice::Kind::OwnedElsewhere}){
+  assert(notice::isError(k)&&notice::title(k)&&!strcmp(notice::emotion(k),"worried"));
+ }
+ // Joined Wi-Fi without internet: titled, B opens Wi-Fi, and Wi-Fi being up never turns it into "connected".
+ assert(notice::classify("No internet",true)==notice::Kind::NoInternet);
+ assert(!strcmp(notice::title(notice::Kind::NoInternet),"No internet")&&!strcmp(notice::hint(notice::Kind::NoInternet),"A Back   B Wi-Fi"));
+ assert(notice::offersWifi(notice::Kind::NoInternet)&&!notice::connectionNotice(notice::Kind::NoInternet));
+ assert(notice::connectionTick(notice::Kind::NoInternet,true,99999)==notice::Kind::NoInternet);
+ for(auto k:{notice::Kind::Reconnecting,notice::Kind::Ready}){
+  assert(!notice::isError(k)&&!notice::title(k)&&!strcmp(notice::emotion(k),"neutral"));
+ }
 }
 '''
 with tempfile.TemporaryDirectory(prefix='kami-error-view-') as directory:

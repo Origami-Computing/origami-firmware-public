@@ -27,12 +27,15 @@ uint32_t millis();
 #include <string>
 #include <set>
 #define UPLOAD_QUEUE_MAX_ITEMS 20
+#define UPLOAD_QUEUE_RESERVED_SLOTS 4
+#define UPLOAD_QUEUE_CAPACITY (UPLOAD_QUEUE_MAX_ITEMS + UPLOAD_QUEUE_RESERVED_SLOTS)
 struct QueueItem {char filePath[96],id[32];};
 struct UploadQueue {
  struct Counts {int total=0,photos=0;uint32_t confirmedPhotos=0;};
  std::set<std::string> items;uint32_t confirmed=0;bool paused=false,fail=false;
  int size()const{return items.size();}bool containsFile(const char*p)const{return items.count(p);}
  bool uploadPaused()const{return paused;}bool workerRunning()const{return false;}
+ bool hasSlotFor(bool)const{return size()<UPLOAD_QUEUE_CAPACITY;}
  Counts counts()const{return {size(),size(),confirmed};}
  bool enqueue(const char*,const char*,const char*,bool,uint32_t,bool);
 };
@@ -89,7 +92,8 @@ bool claim(const char*p){++claims;owner.erase(p);return true;}
 
 bool claimUnowned(const char*p){++unownedClaims;if(ownedOnReread.count(p))return false;owner.erase(p);return true;}
 bool decline(const char*p){owner[p]='D';return true;}
-bool suppressed(const char*p){return held.count(p);}
+std::set<std::string> failedHere;
+Status inspect(const char*p,bool upgrade){Status s;s.owner=classify(p,upgrade);s.suppressed=held.count(p);s.failed=failedHere.count(p);return s;}
 }}
 namespace hal {namespace sd {
 bool mounted(){return ::sd;}bool exists(const char* path){return openOk&&folders.count(path);}
@@ -103,9 +107,9 @@ bool UploadQueue::enqueue(const char*kind,const char*p,const char*mime,bool owne
  assert(video ? (!strcmp(kind,"video")&&!strcmp(mime,"video/x-msvideo")&&stamp==0)
               : (!strcmp(kind,"image")&&!strcmp(mime,"image/jpeg")&&stamp==expectedCapture));
  assert(!owned&&automatic);
- assert(size()<20);if(fail||held.count(p))return false;assert(!containsFile(p));items.insert(p);return true;
+ assert(size()<UPLOAD_QUEUE_CAPACITY);if(fail||held.count(p))return false;assert(!containsFile(p));items.insert(p);return true;
 }
-void ticks(UploadQueue&q,unsigned n=40){for(unsigned i=0;i<n;++i){now+=250;unsigned before=reads;services::photo_upload_backlog::tick(q);assert(reads-before<=4);assert(q.size()<=20);}}
+void ticks(UploadQueue&q,unsigned n=40){for(unsigned i=0;i<n;++i){now+=250;unsigned before=reads;services::photo_upload_backlog::tick(q);assert(reads-before<=4);assert(q.size()<=UPLOAD_QUEUE_CAPACITY);}}
 void deliverAll(UploadQueue& q){while(!q.items.empty()){auto path=*q.items.begin();receipts.insert(path);q.items.erase(path);++q.confirmed;ticks(q);}}
 int main(){
  using namespace services::photo_upload_backlog;
@@ -116,7 +120,7 @@ int main(){
  // Identity unknown (no /api/profile yet): nothing can be decided, so no scan at all.
  services::known=false;ticks(q);assert(!reads&&!opens&&q.size()==0);services::known=true;
  q.fail=true;ticks(q);assert(q.size()==0&&pending(q.counts())==37);q.fail=false;
- changed();ticks(q);assert(q.size()==20&&pending(q.counts())==37);
+ changed();ticks(q);assert(q.size()==UPLOAD_QUEUE_CAPACITY&&pending(q.counts())==37);
  const auto beforeReads=reads;for(int i=0;i<100;++i)assert(pending(q.counts())==37);assert(reads==beforeReads);
  q.paused=true;saved(q.counts());assert(pending(q.counts())==38&&reads==beforeReads);
  // A new capture deleted before the next scan is reconciled back to 37.
@@ -134,13 +138,13 @@ int main(){
  // Durable receipts survive a new queue instance and repeated reconciliation.
  UploadQueue reboot;changed();ticks(reboot);assert(reboot.size()==0&&pending(reboot.counts())==0);
  receipts.clear();held.insert("/photos/IMG_00000.jpg");++account;changed();ticks(reboot);
- assert(reboot.size()==20&&pending(reboot.counts())==36&&!reboot.containsFile("/photos/IMG_00000.jpg"));
+ assert(reboot.size()==UPLOAD_QUEUE_CAPACITY&&pending(reboot.counts())==36&&!reboot.containsFile("/photos/IMG_00000.jpg"));
  const auto saved=reads;sd=false;ticks(reboot);assert(reads==saved);sd=true;
  // Overflow discovery recovers UTC from the original, not current wall time.
  reboot.items.clear();expectedCapture=1700000000;
  core::cine::ExifInfo info{"fixture","Natural",1000,2048,1536,true,expectedCapture};
  jpegBytes=2+core::cine::buildExif(jpeg+2,sizeof(jpeg)-4,info);jpeg[jpegBytes++]=0xff;jpeg[jpegBytes++]=0xd9;
- changed();ticks(reboot);assert(reboot.size()==20);
+ changed();ticks(reboot);assert(reboot.size()==UPLOAD_QUEUE_CAPACITY);
 
  // ---- Receipt ownership (spec) ----
  // Start clean: every photo delivered to this account, no queue.
@@ -202,7 +206,7 @@ int main(){
  // A newly verified account identity triggers a rescan without any other change.
  const unsigned scans=adoption().scans;now+=1000;ticks(m);assert(adoption().scans==scans); // no change, no rescan within 60 s
  ++identity;ticks(m);assert(adoption().scans>scans);
- puts("PASS 37 photos / 20 slots, bounded scans, failed admission, refill to completion, cached count, receipts/reboot, cancellation, SD absence; "
+ puts("PASS 37 photos / 24 photo-capable slots, bounded scans, failed admission, refill to completion, cached count, receipts/reboot, cancellation, SD absence; "
       "videos (not .part), unowned claimed, other account's media only counted for the prompt, adoption No/Yes/re-offer, deferred answer, identity rescan");
 }
 ''')

@@ -1,10 +1,12 @@
 #include "services/firmware_update.h"
 #include "services/background_network.h"
 #include "services/agent_coordination.h"
+#include "services/net_actor.h"
 #include "services/ota_client.h"
 #include "core/memory.h"
+#include "core/board_time.h"
+#include "core/watchdog.h"
 #include "hal/hal_wifi.h"
-#include "hal/hal_tasks.h"
 #include <Arduino.h>
 #include <atomic>
 
@@ -13,7 +15,6 @@ namespace {
 enum class NoticeState { Idle, Pending, Running, Complete };
 std::atomic<NoticeState> noticeState{NoticeState::Idle};
 bool noticeValid=false;
-background_network::PeriodicWork noticeNetworkWork;
 unsigned reservations=0;
 uint32_t checkedMs=0;
 ota_client::ReleaseChannel noticeChannel=ota_client::ReleaseChannel::Production;
@@ -31,56 +32,79 @@ void pollSettingsNotice() {
     if (noticeState.load(std::memory_order_acquire)==NoticeState::Complete)
         noticeState.store(NoticeState::Idle);
 }
-bool noticeInFlight(){const auto state=noticeState.load();return state==NoticeState::Pending || state==NoticeState::Running;}
-bool noticeBusy(){pollSettingsNotice();return noticeState.load()!=NoticeState::Idle;}
+bool noticeInFlight(){return noticeState.load(std::memory_order_acquire)==NoticeState::Running;}
+bool noticePending(){return noticeState.load(std::memory_order_acquire)==NoticeState::Pending;}
+bool noticeBusy(){pollSettingsNotice();return noticeState.load(std::memory_order_acquire)!=NoticeState::Idle;}
+bool cancelPendingNotice() {
+    auto expected=NoticeState::Pending;
+    if(!noticeState.compare_exchange_strong(expected,NoticeState::Idle,std::memory_order_acq_rel)) {
+        return false;
+    }
+    checkedMs=0;
+    return true;
+}
 void invalidateSettingsNotice(){
     if(!noticeBusy()) { noticeValid=false;checkedMs=0; }
 }
-static void noticeWorker(void*) {
+bool stepNotice() {
     auto expected=NoticeState::Pending;
-    if(!noticeState.compare_exchange_strong(expected,NoticeState::Running)) {
-        noticeNetworkWork.release();
-        vTaskDelete(nullptr);
-        return;
+    if(!noticeState.compare_exchange_strong(expected,NoticeState::Running,std::memory_order_acq_rel)) {
+        return false;
     }
+    background_network::PeriodicWork periodic;
+    if(!periodic.tryEnter()) {
+        noticeState.store(NoticeState::Idle,std::memory_order_release);
+        return false;
+    }
+    agent_coordination::BackgroundIoScope bgIoScope;
+    core::watchdog::feed();
     performNoticeCheck();
-    hal::tasks::recordCurrentStack(hal::tasks::Id::OtaNotice);
-    noticeNetworkWork.release();
+    core::watchdog::feed();
+    periodic.release();
     noticeState.store(NoticeState::Complete,std::memory_order_release);
-    vTaskDelete(nullptr);
+    return true;
 }
 bool settingsUpdateAvailable(){return !noticeBusy() && noticeValid &&
     noticeChannel==ota_client::releaseChannel() && ota_client::isReleaseNewer(noticeChannel,noticeRelease.tag);}
 bool copySettingsRelease(ota_client::ReleaseInfo* out){if(!out || !settingsUpdateAvailable())return false;*out=noticeRelease;return true;}
 void checkSettingsNotice() {
     pollSettingsNotice();
-    if(noticeState.load()!=NoticeState::Idle || reservations || !hal::wifi::connected())return;
+    if(noticeState.load()!=NoticeState::Idle || reservations || !hal::wifi::connected() || !core::time::isSynced())return;
     const auto channel=ota_client::releaseChannel();const uint32_t now=millis();
     if(checkedMs && channel==noticeChannel && now-checkedMs<(noticeValid?300000u:30000u))return;
-    // Admission precedes stack allocation: even an idle 10 KiB worker can
-    // starve an in-flight upload's AES/DMA allocation. Busy work simply defers.
-    if (!noticeNetworkWork.tryEnter()) return;
+    const auto admission=background_network::admissionState();
+    if(admission.paused || admission.audio || admission.install || !background_network::PeriodicWork::hasTlsDmaFloor()) return;
     checkedMs=now;noticeChannel=channel;
-    // Optional metadata must never wait for radio ownership or run a
-    // synchronous fallback on the Settings/UI task. Low memory defers it.
     noticeState.store(NoticeState::Pending,std::memory_order_release);
-    if(!hal::tasks::spawn(hal::tasks::Id::OtaNotice,noticeWorker)) {
-        noticeNetworkWork.release();
-        noticeState.store(NoticeState::Idle);
-        Serial.println("[ota-notice] deferred: no worker stack");
-    }
+    services::net_actor::wake();
 }
 Session::Result Session::reserveNetwork() {
+    for (;;) {
+        const auto result = pollNetwork();
+        if (result != Result::Waiting) return result;
+        core::watchdog::feed();
+        delay(10);
+    }
+}
+
+Session::Result Session::pollNetwork() {
     if (reserved_) return Result::Ready;
-    if (noticeBusy()) return Result::BackgroundBusy;
-    if (!background_network::suspendForPeripheralIo(1500)) return Result::BackgroundBusy;
-    // Preserve OTA's longer transport timeout and keep Wi-Fi connected.
-    if (!agentPause_.acquire(15000)) {
-        background_network::resumeAfterPeripheralIo();
-        return Result::AgentBusy;
+    if (!requested_) {
+        (void)cancelPendingNotice();
+        requestedMs_ = millis();
+        requested_ = true;
+        ++reservations;
+        background_network::requestPeripheralIo();
+    }
+    // Keep the same pause across ticks so a new upload cannot take the next slot.
+    const bool drained = !noticeBusy() && background_network::peripheralIoReady();
+    if (!drained || !agentPause_.pollAcquire()) {
+        if (uint32_t(millis() - requestedMs_) < 15000u) return Result::Waiting;
+        if (!drained) background_network::printPeripheralBlockers();
+        releaseNetwork();
+        return drained ? Result::AgentBusy : Result::BackgroundBusy;
     }
     reserved_ = true;
-    ++reservations;
     core::memory::logSnapshot("ota.network.reserved");
     return Result::Ready;
 }
@@ -89,7 +113,12 @@ void Session::cancel() { services::ota_client::abortFlash(); }
 
 void Session::close() {
     cancel(); // abortFlash waits for the download worker to finish its cleanup.
-    if (!reserved_) return;
+    releaseNetwork();
+}
+
+void Session::releaseNetwork() {
+    if (!requested_) return;
+    requested_ = false;
     agentPause_.release();
     background_network::resumeAfterPeripheralIo();
     reserved_ = false;

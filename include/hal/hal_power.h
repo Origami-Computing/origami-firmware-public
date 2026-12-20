@@ -54,6 +54,18 @@ struct FuelGaugeTelemetry {
 bool readFuelGauge(FuelGaugeTelemetry& telemetry);
 
 /**
+ * Poll charger PG/CHG and BQ27220 fuel gauge (<= 1 Hz) over Wire I2C and
+ * publish the coherent snapshot consumed in O(1) by read()/readFuelGauge().
+ * Owned by sys_hw_task once started; also called once during setup().
+ */
+void pollFromBus(uint32_t nowMs);
+/** Enable/disable O(1) cached reads while sys_hw_task owns periodic polling. */
+void setBackgroundPolling(bool enabled);
+bool backgroundPolling();
+/** Refresh cached workaround-derived percent/estimated fields without I2C. */
+void syncWorkaroundSnapshot();
+
+/**
  * Best-effort "on adapter/USB" for UI/idle: true when the BQ24040 reports either Charging or Done
  * (either way an input source is present). With dual-line STAT decoding we no longer have to
  * collapse "Done" into "on battery" the way the single-line code did.

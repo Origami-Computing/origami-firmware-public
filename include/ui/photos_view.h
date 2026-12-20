@@ -278,7 +278,9 @@ template <class C> void shadowText(C& c, Bounds s, const char* str, int x, int y
 // Capture date and time, bottom centre: "24 Nov · 4:12 pm". Segments are
 // joined by a drawn middle dot (the UI font is ASCII-only). Null segments are
 // skipped; pass all null when the photo has no capture time and nothing draws.
-template <class C> void dateCaption(C& c, Bounds s, const char* const* parts, int n) {
+// inks (optional, one per part) colours a segment, e.g. a kMuted upload hold.
+template <class C> void dateCaption(C& c, Bounds s, const char* const* parts, int n,
+                                    const uint16_t* inks = nullptr) {
     int count = 0, width = 0;
     const int gap = 14;  // space for " · "
     for (int i = 0; i < n; ++i) if (parts[i] && *parts[i]) { width += textWidth(parts[i], kCaptionSize); ++count; }
@@ -294,7 +296,7 @@ template <class C> void dateCaption(C& c, Bounds s, const char* const* parts, in
             disc(c, s, x + gap / 2.f, cy, 1.6f, kWhite);
             x += gap;
         }
-        shadowText(c, s, parts[i], x, y, kCaptionSize);
+        shadowText(c, s, parts[i], x, y, kCaptionSize, inks ? inks[i] : kWhite);
         x += textWidth(parts[i], kCaptionSize);
     }
 }
@@ -380,6 +382,7 @@ struct SheetModel {
     const char* error;       // replaces the cloud state when set
     const SheetRow* rows;
     int rowCount, selected;
+    const char* hold = nullptr;  // not uploaded and held by policy ("Waits  for  Wi-Fi"), kMuted
 };
 constexpr int kSheetRowH = 34, kSheetHeader = 30;
 inline int sheetTop(Bounds s, int rowCount) { return s.h - (kSheetHeader + rowCount * kSheetRowH + 14); }
@@ -413,7 +416,7 @@ template <class C> void sheet(C& c, Bounds s, const SheetModel& m, bool full) {
     char title[32];
     snprintf(title, sizeof title, "%s    %d  of  %d", m.kind, m.index1, m.count);
     text(c, s, title, 18, y0 + 15, 12, kMuted);
-    const char* state = m.error ? m.error : m.uploaded ? "Uploaded" : "Not  uploaded";
+    const char* state = m.error ? m.error : m.uploaded ? "Uploaded" : m.hold ? m.hold : "Not  uploaded";
     const uint16_t ink = m.error ? kRed : m.uploaded ? kGreen : kMuted;
     const int sw = textWidth(state, 12);
     if (m.uploaded && !m.error) iconCheck(c, s, s.w - 18 - sw - 9, y0 + 19.5f, 9, kGreen, 1.8f);

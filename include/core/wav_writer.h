@@ -1,5 +1,5 @@
 #pragma once
-#include <SD.h>
+#include <FS.h>
 #include <stdint.h>
 
 namespace core {
@@ -12,7 +12,7 @@ public:
     bool isOpen() const { return open_; }
 
 private:
-    File     file_;
+    fs::File file_;
     bool     open_         = false;
     uint32_t totalSamples_ = 0;
     uint16_t channels_     = 1;

@@ -4,8 +4,10 @@ namespace cfg { namespace agent {
 /** Persistent WebSocket endpoint appended to the configured backend URL. */
 constexpr const char* kWebSocketPath = "/api/device-agent";
 
-/** Maximum PCM payload per frame. Send available samples immediately; never
- * wait to fill this. Larger frames let a reconnect backlog drain efficiently. */
+/** Send the first samples immediately. Combine subsequent 16 kHz mic callbacks
+ * into ~40 ms writes to leave room for transcript traffic. Flush any tail on commit. */
+constexpr uint32_t kLiveBatchSamples = 640;
+/** Maximum payload for catching up after a reconnect. */
 constexpr uint32_t kAudioFrameBytes = 4096;
 /** Yield to receive/cancel work after at most 256 ms of queued PCM. */
 constexpr uint32_t kAudioFramesPerPump = 2;

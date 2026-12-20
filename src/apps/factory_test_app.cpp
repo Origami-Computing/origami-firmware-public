@@ -5,8 +5,10 @@
 #include "services/manufacturing_access.h"
 #include "hal/hal_power.h"
 #include "core/release_policy.h"
+#include "core/store.h"
 #include "apps/cine_camera_app.h"
 #include "services/onboarding_progress.h"
+#include "services/shipping.h"
 #include "services/vibration.h"
 #include "hal/hal_display.h"
 #include "nav_handler.h"
@@ -200,9 +202,12 @@ bool serviceBootOffer(){
     auto& nav=NavHandler::instance();
     if(nav.root()==&apps::boot::app||nav.depth()!=1||nav.systemScreenActive())return true;
     bootChecked=true;
-    // Once onboarding starts, its unfinished checkpoint owns boot recovery.
+    // Once onboarding starts, or after manual step 2 / station scrub, factory test must not hijack boot.
+    // Leaving shipping lock means the board was armed for its next user: that
+    // boot belongs to onboarding even on development builds without a passed
+    // checklist (the tutorial marks itself offered, so later boots stay there).
     const auto onboarding=services::onboarding_progress::load();
-    if(core::release_policy::productionOnly||services::manufacturing::accepted()||onboarding.offered||onboarding.completed)return false;
+    if(core::release_policy::productionOnly||services::shipping::unlockedThisBoot()||services::manufacturing::accepted()||services::manufacturing::manualStep(2)||core::store::getBoolRo("station","clean",false)||onboarding.offered||onboarding.completed)return false;
     nav.push(&app);return true;
 }
 void restart(){NavHandler::instance().popToRoot();bootChecked=true;

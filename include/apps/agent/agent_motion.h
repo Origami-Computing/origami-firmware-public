@@ -15,6 +15,8 @@ bool tick(AgentState& s, uint32_t now);
 void cancel();
 void status();
 bool ownsStatusBackground();
+// 255 unless a Home transition is bringing the status bar in with the eyes.
+uint8_t statusBarOpacity();
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 bool seek(int ms);
 #endif

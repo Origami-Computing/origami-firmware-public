@@ -37,8 +37,17 @@ void releaseChatSprites(AgentState& s);
 
 // ── Per-screen paints ────────────────────────────────────────────────────────
 
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+/** Development fixtures: while held, only forced paints draw, at `nowMs`. */
+void holdClockForDevelopment(bool hold, uint32_t nowMs = 0);
+/** Bottom-row paints so far (the sweep and ring frame rate). */
+uint32_t bottomRowPaintsForDevelopment();
+#endif
+
 /** Paint the full-panel conversation view (eyes, your line, Kami's reply).
  * Skips unchanged frames unless force; UI task only. */
+unsigned visibleReaction(const AgentState& s);
+void paintReactionReturn(unsigned icon, unsigned age, uint32_t now);
 void paintConversation(AgentState& s, uint32_t nowMs, bool force);
 
 /** Paint available reply text on the open conversation surface. */
@@ -52,6 +61,9 @@ void beginRecordingView(AgentState& s, uint32_t nowMs);
 /** Scroll the retained answer while listening. Scrolling back suspends live
  * tail-follow; reaching the bottom resumes it for subsequent reply deltas. */
 bool scrollListeningReply(AgentState& s, int delta);
+/** Hands-free: B shows the next page of Kami's answer, from its top. False on
+ * the last page (B has no label there). UI task only. */
+bool nextListeningPage(AgentState& s);
 void paintRecordingBorder(AgentState& s, uint32_t nowMs, bool clear = false);
 
 /** Paint canonical conversation eyes on expression/blink changes. */
@@ -68,6 +80,17 @@ void paintEyesHomeStatic(AgentState& s);
 
 /** Service one animation step of the eye shell (cheap, called on idle ticks). */
 void serviceEyesShellTick(AgentState& s);
+
+/** Home timekeeping readout under the eyes (ui/home_readout.h), from the
+ *  countdown and stopwatch services. Active: one shows now (fresh query). */
+bool homeReadoutActive();
+/** Home entry: repaint the readout on the next tick. Home exit: release its
+ *  eye floor and vertical travel so other eye views keep the full range. */
+void resetHomeReadout(bool homeVisible);
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+/** Serial: the readout values and the layout the painter chooses. */
+void printHomeReadout();
+#endif
 
 /** Bottom-of-screen status hint.
  *  mode: 0 = hide, 1 = "Connecting…", 2 = "Connected". */

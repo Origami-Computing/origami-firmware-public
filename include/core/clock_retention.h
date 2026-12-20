@@ -146,6 +146,16 @@ inline int64_t sleepCorrectionUs(int64_t measuredUs, int32_t ppm) {
 }
 
 /**
+ * RTC-timer duration to request so that `trueUs` of real time elapses on an RC
+ * running at rate error `ppm` (the inverse of sleepCorrectionUs): measured =
+ * true * (1 + ppm/1e6). Non-positive input and implausible rates pass through.
+ */
+inline int64_t trueToSleepMeasuredUs(int64_t trueUs, int32_t ppm) {
+  if (trueUs <= 0 || ppm <= -1000000) return trueUs;
+  return trueUs + (int64_t)((long double)trueUs * ppm / 1000000.0L);
+}
+
+/**
  * Refine the sleep rate after a network sync applied `stepUs` (true - device;
  * negative when the corrected clock was still fast) to a clock that slept
  * `sleepUs` (RTC-measured) since the previous sync. Returns `currentPpm` when the

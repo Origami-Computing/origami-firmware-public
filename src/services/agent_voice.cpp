@@ -10,6 +10,7 @@
 #include "hal/hal_audio.h"
 #include "hal/hal_ble.h"
 #include "hal/hal_wifi.h"
+#include "services/phone_link.h"
 namespace services { namespace agent_voice {
 namespace {
 core::AgentSlab slab;
@@ -26,13 +27,21 @@ bool acquireResources() {
     // Voice historically permits a pending net_poll stop once uploads are paused.
     if (!suspension.uploadsReady) return false;
 
-    // Hold BLE down for the whole session: phone-setup radio policy would
-    // otherwise restart it alongside Wi-Fi from wifi_mgr.
+    hal::wifi::logCoexHeap("voice turn acquire");
+    // Coexistence switch: BLE stays up; the slab/DMA gates below still decide.
+    // A turn carried by the phone's relay needs the link it rides on.
+    if (hal::wifi::keepBleForWork() || services::phone_link::agentRelayOpen()) {
+        s_held = true;
+        core::memory::logSnapshot("voice.resources.acquired");
+        return true;
+    }
+    // Hold BLE advertising down for the whole voice session without tearing
+    // down the permanent BT controller block.
     hal::ble::setSuspended(true);
     if (hal::ble::started()) {
-        hal::ble::deinit();
+        hal::ble::suspend();
         s_blePaused = true;
-        Serial.println("[agent-res] BLE paused for voice TLS");
+        Serial.println("[agent-res] BLE suspended for voice turn");
     }
 
     s_held = true;
@@ -58,6 +67,7 @@ void releaseResourcesImpl() {
     services::background_network::resumeAfterKamiVoice();
     s_held = false;
     core::memory::logSnapshot("voice.resources.released");
+    hal::wifi::logCoexHeap("voice turn release");
 }
 
 } // namespace
@@ -65,7 +75,8 @@ bool prepare() {
     if (hal::audio::retirementPending()) return false;
     poll();
     // Capture can buffer while Wi-Fi reconnects; connection is not an entry gate.
-    if (!hal::wifi::connected()) (void)hal::wifi::connect();
+    // A phone relay carries the turn; a Wi-Fi join would only contend with it.
+    if (!hal::wifi::connected() && !services::phone_link::agentRelayOpen()) (void)hal::wifi::connect();
     return acquireResources();
 }
 StartResult start(services::audio::MicCapture::SampleSink sink, void* user) {

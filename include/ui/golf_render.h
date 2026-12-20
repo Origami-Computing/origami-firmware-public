@@ -10,9 +10,17 @@
 
 #include "core/golf_course.h"
 
+#ifdef KAMI_KAPP_MODULE
+namespace kapp_kres { class ArtCache; }
+#endif
+
 namespace ui {
 namespace golf {
 using namespace core::golf;
+
+#ifdef KAMI_KAPP_MODULE
+void setRenderKresCache(kapp_kres::ArtCache* cache);
+#endif
 
 // World <-> pixel: x = x0 + px / scale, y = y0 - py / scale (the top of the buffer is the far end of the hole).
 struct View {

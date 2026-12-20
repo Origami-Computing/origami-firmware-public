@@ -18,6 +18,7 @@
 
 #include "app.h"
 #include "hal/hal_input.h"
+#include "ui/list_row.h"
 #include <TB_TFT_eSPI.h>
 
 namespace scene {
@@ -39,6 +40,11 @@ void onDraw(TFT_eSprite& canvas);
 bool onChord();
 // UI-task snapshot of the real root menu data, without changing selection/history.
 void drawOnboardingPreview(TFT_eSprite& canvas);
+// Narrow read-only access to the real root menu entries (labels, static icons and
+// animated focus frames) for onboarding menu lessons without pushing MenuApp.
+int mainEntryCount();
+ui::ListItem mainListItem(int index, bool focused, uint32_t focusedMs);
+uint8_t mainMotionFrame(uint32_t focusedMs);
 
 }  // namespace menu
 }  // namespace apps

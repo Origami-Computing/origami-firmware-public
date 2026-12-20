@@ -1,25 +1,36 @@
 """Exercise the actual upload body with offline transport and SD fault injection."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'src/services/device_fs.cpp').read_text()
-start = source.index('void doPush(')
-end = source.index('{', start) + 1
-depth = 1
-while depth:
-    depth += (source[end] == '{') - (source[end] == '}')
-    end += 1
-body = source[start:end]
+def extract_block(text, anchor):
+    pos = text.index(anchor)
+    end = text.index('{', pos) + 1
+    depth = 1
+    while depth:
+        depth += (text[end] == '{') - (text[end] == '}')
+        end += 1
+    if end < len(text) and text[end] == ';':
+        end += 1
+    return text[pos:end]
+
+wc_raw = (root / 'include/services/watchdog_client.h').read_text()
+watchdog_client = re.sub(r'^(?:#pragma once|#include\b[^\n]*)\n', '', wc_raw, flags=re.M)
+psram_scratch = extract_block(source, 'template<typename T>\nstruct PsramScratch')
+body = watchdog_client + '\nusing services::WatchdogClient;\n' + psram_scratch + '\n' + extract_block(source, 'void doPush(')
 stub = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <new>
 #include <string>
 #include <algorithm>
+#include <type_traits>
 struct String : std::string {
  using std::string::string;
  String(const std::string& s):std::string(s){}
@@ -33,7 +44,7 @@ enum Fault {None, Excluded, Active, PauseTimeout, StopBefore, StopDuringPause,
  TextBefore, TextDuringPause, TextDuringWrite, SlowResponse};
 Fault fault;
 bool held=false, stopping=false, opened=false, locked=false, textPending=false;
-unsigned connects=0, releases=0, written=0, reports=0, clears=0;
+unsigned connects=0, releases=0, written=0, reports=0, clears=0, tlsBundles=0;
 unsigned clockMs=0, lastFeed=0;
 constexpr unsigned kChunk=1024, MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2, MALLOC_CAP_INTERNAL=4;
 constexpr int FILE_READ=0;
@@ -52,6 +63,7 @@ bool parseBackend(const char*,char* host,size_t,uint16_t* port,bool* tls,char* b
  strcpy(host,"fixture.invalid");*port=443;*tls=true;*base=0;return fault!=BadUrl;
 }
 void* heap_caps_malloc(size_t n,unsigned){return fault==Allocation?nullptr:malloc(n);}
+void heap_caps_free(void* p){free(p);}
 unsigned heap_caps_get_free_size(unsigned){return 12345;}
 unsigned heap_caps_get_largest_free_block(unsigned){return 12345;}
 namespace core {namespace secrets {
@@ -69,7 +81,7 @@ namespace services {namespace net_poll {bool stopRequested(){return stopping;}}
   ~TransportPause(){if(own){assert(!opened);held=false;++releases;}}
  };
  }
- namespace tls {template<class T>void useRootBundle(T&) {}}
+ namespace tls {template<class T>void useRootBundle(T& c) { ++tlsBundles; c.bundleAttached=true; }}
 }
 namespace hal {namespace bus {void lockSpi(){assert(!locked);locked=true;}void unlockSpi(){assert(locked);locked=false;}}}
 struct File {
@@ -81,35 +93,39 @@ struct File {
  void close(){assert(locked);}
 };
 struct SDType {File open(const String&,int){assert(locked&&held);return {};}} SD;
+namespace hal {namespace sd {inline File openLocked(const char* p,int m=FILE_READ){return SD.open(p,m);}}}
 struct WiFiClient {
- bool live=false;
+ bool live=false, bundleAttached=false;
+ std::string resp;
+ size_t respPos=0;
  virtual ~WiFiClient(){if(live){assert(held);opened=false;}}
- bool connect(const char*,unsigned,unsigned){assert(held&&!locked);++connects;if(fault==CancelConnect){stopping=true;return false;}if(fault==Connect||(fault==ConnectOnce&&connects==1))return false;opened=live=true;return true;}
+ virtual int connect(const char*,uint16_t,int32_t){assert(held&&!locked);++connects;if(fault==CancelConnect){stopping=true;return 0;}if(fault==Connect||(fault==ConnectOnce&&connects==1))return 0;opened=live=true;resp=fault==SlowResponse?"":fault==Http500?"HTTP/1.1 500\r\n":fault==Http401?"HTTP/1.1 401\r\n":"HTTP/1.1 200\r\n";respPos=0;return 1;}
  void setNoDelay(bool){}
+ void setTimeout(unsigned seconds){assert(seconds>0&&seconds<=8);}
  template<class... A> void printf(const char*,A...) {assert(held);}
  void print(const char*){assert(held);}
- size_t write(const uint8_t*,size_t n){assert(held&&!locked);if(fault==Write)return 0;if(fault==CancelWrite)stopping=true;if(fault==TextDuringWrite)textPending=true;written+=n;return n;}
- void stop(){assert(held&&!locked);live=opened=false;}
+ virtual size_t write(const uint8_t*,size_t n){assert(held&&!locked);if(fault==Write)return 0;if(fault==CancelWrite)stopping=true;if(fault==TextDuringWrite)textPending=true;written+=n;return n;}
+ virtual void stop(){assert(held&&!locked);live=opened=false;bundleAttached=false;}
  void flush(){}
- bool connected(){return live;}
- bool available(){return fault!=SlowResponse;}
- String readStringUntil(char){if(fault==SlowResponse)return "";return fault==Http500?"HTTP/1.1 500":fault==Http401?"HTTP/1.1 401":"HTTP/1.1 200";}
+ virtual uint8_t connected(){return live;}
+ virtual int available(){return fault!=SlowResponse&&respPos<resp.size();}
+ int read(){return respPos<resp.size()?(unsigned char)resp[respPos++]:-1;}
 };
-struct WiFiClientSecure:WiFiClient {void setHandshakeTimeout(unsigned){}int lastError(void*,int){return -1;}};
+struct WiFiClientSecure:WiFiClient {void setHandshakeTimeout(unsigned){}void setCACert(const char*){}int lastError(void*,int){return -1;}};
 '''
 checks = r'''
 int main(){
  for(int f=None;f<=SlowResponse;++f){
   fault=static_cast<Fault>(f);held=opened=locked=false;stopping=fault==StopBefore;
   textPending=fault==TextBefore;
-  connects=releases=written=reports=clears=0;clockMs=lastFeed=0;
+  connects=releases=written=reports=clears=tlsBundles=0;clockMs=lastFeed=0;
   doPush("/synthetic.bin","synthetic-op");
   assert(!held&&!opened&&!locked);
   if(fault==Excluded||fault==Active||fault==PauseTimeout||fault==StopBefore||fault==TextBefore)assert(releases==0&&connects==0);
   else assert(releases==1);
   if(fault==StopDuringPause||fault==BadUrl||fault==Missing||fault==TextDuringPause)assert(connects==0);
   if(fault==None||fault==Http500||fault==Http401)assert(written==2500);
-  if(fault==ConnectOnce)assert(connects==2&&written==2500);
+  if(fault==ConnectOnce)assert(connects==2&&written==2500&&tlsBundles>=3);
   if(fault==Connect)assert(connects==2&&!written);
   if(fault==CancelConnect)assert(connects==1&&!written);
   if(fault==CancelWrite||fault==TextDuringWrite)assert(written==1024);

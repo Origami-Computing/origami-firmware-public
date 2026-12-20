@@ -79,7 +79,6 @@ namespace core {namespace watchdog {
 }}
 namespace hal {namespace wifi {bool connected(){return false;}}}
 namespace services {
- namespace eyes_asset {void service(){assert(false);}}
  namespace automation {void pollTransportNow(){assert(false);}}
  namespace device_fs {void poll(){assert(false);}}
 }

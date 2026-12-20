@@ -20,7 +20,7 @@ int feedbackStops=0,delegationCancels=0;
 void stopEyesFeedback(){++feedbackStops;}
 namespace motion {void cancel(){}}
 namespace ui {namespace listening_style {void releaseCache(){}}}
-struct App {};namespace apps {namespace menu {App app;}}
+struct App {};namespace apps {namespace menu {App app;} namespace media_adoption {int homeSheetsClosed=0; void closeHomeSheet(){++homeSheetsClosed;}}}
 struct NavHandler {
  int depth_=1;App* pushed=nullptr;int pops=0;
  static NavHandler& instance(){static NavHandler nav;return nav;}
@@ -31,7 +31,7 @@ enum class Stage {Eyes,Recording,Thinking,Reply,Error};
 enum class CancelTarget {None,Eyes};
 struct Conv {void release(){events.push_back(8);}};
 struct PreviousReply {void release(){events.push_back(10);}};
-struct AgentState {bool viewInit=false,eyesUp=false;uint32_t agentStartAtMs=0;uint8_t pendingCue=0;char* documentSavedText=nullptr;bool documentPreview=false;bool handsFree=false,handsFreeReady=false;char* documentText=nullptr;char documentId[37]={};bool documentVisible=false;Stage stage;CancelTarget cancelResult;bool recStartedByChord;int chordHoldDeadlineMs,pcmN;Conv conv;PreviousReply previousReply;bool hasPreviousReply;} state;
+struct AgentState {bool viewInit=false,eyesUp=false,onboardingTalk=false;uint32_t agentStartAtMs=0;uint8_t pendingCue=0;char* documentSavedText=nullptr;bool documentPreview=false;bool handsFree=false,handsFreeReady=false;char* documentText=nullptr;char documentId[37]={};bool documentVisible=false;Stage stage;CancelTarget cancelResult;bool recStartedByChord;int chordHoldDeadlineMs,pcmN;Conv conv;PreviousReply previousReply;bool hasPreviousReply;} state;
 AgentState& S(){return state;}
 void NavHandler::runtimePolicyChanged(){assert(state.stage==Stage::Eyes);events.push_back(9);}
 bool isRecording(){return state.stage==Stage::Recording;}
@@ -61,7 +61,8 @@ for(Stage stage:{Stage::Eyes,Stage::Recording,Stage::Thinking,Stage::Reply,Stage
  if(stage==Stage::Thinking)assert((events==std::vector<int>{0,1,4,5,9,6,7,8,10}));
  else if(stage==Stage::Recording)assert((events==std::vector<int>{1,2,0,4,5,9,6,7,8,10}));
  else assert((events==std::vector<int>{1,4,5,9,6,7,8,10}));
- state.stage=stage;events.clear();feedbackStops=delegationCancels=0;prepareForSleep();
+ state.stage=stage;events.clear();feedbackStops=delegationCancels=0;apps::media_adoption::homeSheetsClosed=0;prepareForSleep();
+ assert(apps::media_adoption::homeSheetsClosed==1);
  assert(feedbackStops==((stage==Stage::Thinking||stage==Stage::Recording)?2:1));
  assert(delegationCancels==((stage==Stage::Thinking||stage==Stage::Recording)?1:0));
  if(stage==Stage::Thinking)assert((events==std::vector<int>{0,0,1,4,5,9,6,7,8,10}));

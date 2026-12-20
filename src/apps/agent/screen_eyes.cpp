@@ -1,3 +1,4 @@
+#include "services/agent_transport.h"
 #include "apps/agent/agent_motion.h"
 #include "config/screen_chrome_layout.h"
 #include "apps/agent/agent_screens.h"
@@ -12,7 +13,6 @@
 #include "apps/voice_recorder_app.h"
 #include "apps/menu_app.h"
 #include "apps/media_adoption_app.h"
-#include "services/eyes_asset.h"
 #include "hal/hal_display.h"
 #include "hal/hal_imu.h"
 #include "hal/hal_input.h"
@@ -20,6 +20,7 @@
 #include "nav_handler.h"
 #include "services.h"
 #include "ui/home_eyes.h"
+#include "ui/kami_eye_renderer.h"
 #include "ui/kami_motion.h"
 #include "ui/home_motion.h"
 #include "core/dizzy_feedback.h"
@@ -56,16 +57,22 @@ static float gravity[3]={0,0,0};
 static constexpr uint32_t kConnHintWarmupMs=8000;
 static uint32_t sConnHintEnterMs=0,sConnReadyAtMs=0;
 static bool sConnWasReady=false;
+// 0..1: how far the eyes have moved up to make room for the timekeeping
+// readout under them (eases over kReadoutStageSec).
+static float readoutStage=0;
+static constexpr float kReadoutStageSec=.35f;
+
+// Rest point and vertical travel for a readout stage: at 1 the eyes rest 10 px
+// higher and travel -30..-2, so their lowest edge stays above the band.
+static void applyReadoutStage(float stage){
+    const float s=ui::home_motion::ease(stage);
+    character.restY=-10.f*s;
+    character.minY=-23.25f-6.75f*s;
+    character.maxY=23.25f-25.25f*s;
+    ui::home_eyes::setVerticalTravel(character.minY,character.maxY);
+}
 
 void onTick(AgentState& s, uint32_t nowMs) {
-    if (services::eyes_asset::takeInstalledNotification()) {
-        Serial.println("[eyes-asset] rebuilding eye sprites from restored bitmap");
-        hal::display::releaseSpiForSd();
-        ui::home_eyes::endSession();
-        render::paintEyesHomeStatic(s);
-        hal::display::markAllDirty();
-    }
-
     // A delegation result that arrived while the eyes were showing.
     if (flow::showInboxReply()) return;
 
@@ -93,9 +100,20 @@ void onTick(AgentState& s, uint32_t nowMs) {
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
         if(testShakeUntil && int32_t(testShakeUntil-nowMs)>0)jolt=4;
 #endif
+        const float stageTarget=render::homeReadoutActive()?1.f:0.f;
+        readoutStage+=ui::home_motion::limit(stageTarget-readoutStage,-dt/kReadoutStageSec,dt/kReadoutStageSec);
+        applyReadoutStage(readoutStage);
         character.step(dt,roll,pitch,jolt);
         s.eyeFloatX=character.x+character.gazeX;s.eyeFloatY=character.y+character.gazeY;
-        ui::home_eyes::setHomeMotion(character.squeeze,character.contact);
+        ui::EyeRenderState eyeState{};
+        eyeState.mode       = ui::EyeMode::Home;
+        eyeState.renderPath = ui::EyeRenderPath::DirectBand;
+        eyeState.flags      = character.contact ? ui::kEyeFlagContact : 0u;
+        eyeState.gazeX      = s.eyeFloatX;
+        eyeState.gazeY      = s.eyeFloatY;
+        eyeState.squeeze    = character.squeeze;
+        eyeState.elapsedMs  = nowMs;
+        ui::eyeRenderer()->update(eyeState, static_cast<uint32_t>(dt * 1000.f));
         const bool settling=character.squeeze<.95f || character.now-character.lastMove>=.18f;
         const bool strong=character.unmoored && character.agitation>=1.6f;
         services::vibration::dizzyFeedback(dizzy.update(nowMs,strong,settling));
@@ -109,7 +127,8 @@ void onTick(AgentState& s, uint32_t nowMs) {
         if (ready && !sConnWasReady) sConnReadyAtMs = nowMs;
         sConnWasReady = ready;
 
-        const bool wifiReady = hal::wifi::connected() && !hal::wifi::suspended();
+        const bool wifiReady = (hal::wifi::connected() && !hal::wifi::suspended()) ||
+                               services::agent_transport::relayAvailable();
         int hintMode = 0;
         if (ready) {
             hintMode = ((nowMs - sConnReadyAtMs) < 2000u) ? 2 : 0;
@@ -148,7 +167,10 @@ bool onChord(AgentState& s) {
 }
 
 void tickScreen(uint32_t nowMs) {
-    if (!motion::tick(flow::state(),nowMs)) onTick(flow::state(), nowMs);
+    // Time spent in the transition is not a physics step. Resume gravity
+    // from the last drawn frame rather than integrating the entire animation.
+    if (motion::tick(flow::state(),nowMs)) motionAt=nowMs;
+    else onTick(flow::state(), nowMs);
     serviceScreenTick(nowMs);
 }
 
@@ -168,6 +190,7 @@ bool chordScreen() {
 }  // namespace
 
 void stopEyesFeedback(){
+    render::resetHomeReadout(false);
     dizzy=core::haptic::DizzyFeedback{};
     services::vibration::dizzyFeedback(false);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -184,6 +207,11 @@ bool testEyesShake(uint32_t duration){
 void prepareEyesView(AgentState& s) {
     stopEyesFeedback();
     character=ui::home_motion::Model{};motionAt=millis();gravityReady=false;
+    // Re-entry with a readout running starts with the room already made.
+    readoutStage=render::homeReadoutActive()?1.f:0.f;
+    applyReadoutStage(readoutStage);
+    character.y=character.restY;
+    render::resetHomeReadout(true);
     ui::home_eyes::setHomeMotion(0,false);
     // paintEyesHomeStatic already resets physics fields and offset to (0,0).
     render::paintEyesHomeStatic(s);

@@ -1,5 +1,13 @@
 #pragma once
 
+#if defined(__has_include_next)
+#if __has_include_next(<NetworkClient.h>)
+#include_next <NetworkClient.h>
+#define KAMI_HAS_NATIVE_NETWORK_CLIENT 1
+#endif
+#endif
+
+#ifndef KAMI_HAS_NATIVE_NETWORK_CLIENT
 #include <Arduino.h>
 #include <Client.h>
 
@@ -25,4 +33,5 @@ class NetworkClient : public Client {
   uint8_t connected() override { return 0; }
   operator bool() override { return false; }
 };
+#endif
 #endif

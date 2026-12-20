@@ -2,6 +2,8 @@
 #include "assets/kami_dialogue.h"
 #include "config/ui_theme.h"
 #include "ui/eye_rig.h"
+#include "ui/kami_eye_renderer.h"
+#include <string.h>
 namespace ui { namespace kami_dialogue {
 static uint16_t blend(uint16_t fg,uint16_t bg,int a){
   const int r=(((fg>>11)&31)*a+((bg>>11)&31)*(15-a)+7)/15;
@@ -19,7 +21,32 @@ static void mask(TFT_eSPI& t,const uint8_t* data,int x,int y,int w,int h,uint16_
 void drawAvatar(TFT_eSPI& t,int x,int y,bool open,const char* emotion){
   const auto* preset=eye_rig::preset(emotion);
   kami_expression::Frame frame;bool named=kami_expression::namedShape(emotion,frame.shape);
-  drawAvatarPose(t,x,y,open,preset?preset->pose:eye_rig::kPresets[0].pose,eye_rig::kDefaultSpacing,named?&frame:nullptr);
+  if (!named) {
+    constexpr uint16_t red=0xF945;
+    mask(t,assets::kami_dialogue::kBody,x,y,24,26,red,kUiBg);
+    uint8_t presetIdx=0;
+    if (preset) {
+      for (uint8_t i=0; i<eye_rig::kPresetCount; ++i) {
+        if (&eye_rig::kPresets[i] == preset) { presetIdx = i; break; }
+      }
+    }
+    EyeRenderState st{};
+    st.mode          = EyeMode::Avatar;
+    st.expression    = presetIdx;
+    st.renderPath    = EyeRenderPath::Framebuffer;
+    st.flags         = kEyeFlagComposite;
+    st.blinkProgress = open ? 0.0f : 1.0f;
+    st.accentColor   = red;
+    st.bgColor       = red;
+    st.regionX       = (int16_t)(x + 4);
+    st.regionY       = (int16_t)(y + 7);
+    st.regionW       = 16;
+    st.regionH       = 10;
+    st.surface       = &t;
+    (void)eyeRenderer()->render(st);
+    return;
+  }
+  drawAvatarPose(t,x,y,open,preset?preset->pose:eye_rig::kPresets[0].pose,eye_rig::kDefaultSpacing,&frame);
 }
 void drawAvatarPose(TFT_eSPI& t,int x,int y,bool open,const eye_rig::Pose& pose,float spacing,const kami_expression::Frame* expression){
   constexpr uint16_t red=0xF945;

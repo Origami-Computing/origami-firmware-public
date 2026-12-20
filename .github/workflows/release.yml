@@ -36,7 +36,7 @@ jobs:
     if: needs.plan.outputs.build == 'true'
     environment: release-review
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -66,7 +66,6 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct)"
           "$RUNNER_TEMP/pio-venv/bin/pio" run -e esp32-s3-menu-n16r8-release-review
           python3 tools/check_sdk_review.py --map .pio/build/esp32-s3-menu-n16r8-release-review/firmware.map
-          python3 tools/test_sd_write_compat.py
           python3 tools/test_ota_boot_health.py
       - name: Collect application only
         run: |

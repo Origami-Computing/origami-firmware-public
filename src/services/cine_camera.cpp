@@ -29,6 +29,7 @@ bool Session::open(void (*onProgress)()) {
     return false;
   autoFrameVts_ = 0;
   configured_ = false;
+  asyncSaveFailed_ = false;
   ispReadback_ = {};
   status_ = {};
   shutter_ = {};
@@ -117,6 +118,10 @@ bool Session::close(bool restoreUi) {
   status_.open = false;
   camera_.returnFrame();
   camera_.stop();
+  if (!photos::flushPending(3000u)) {
+    asyncSaveFailed_ = true;
+    snprintf(status_.message, sizeof(status_.message), "Background photo save failed");
+  }
   // Failed teardown retains ownership and allocations until a safe retry.
   if (camera_.running()) {
     snprintf(status_.message, sizeof(status_.message), "Camera cleanup pending; retry");
@@ -129,7 +134,19 @@ bool Session::close(bool restoreUi) {
     camera_.restoreUi(camera::Session::Resume::DeferredWithInputRecovery);
   return true;
 }
+bool Session::pollAsyncSaveFailure() {
+  if (photos::drainCompleted()) {
+    asyncSaveFailed_ = true;
+  }
+  if (!asyncSaveFailed_) return false;
+  asyncSaveFailed_ = false;
+  status_.saved = false;
+  status_.queued = false;
+  snprintf(status_.message, sizeof(status_.message), "Save failed; partial files retained");
+  return true;
+}
 bool Session::preview(bool (*shouldAbort)(void *), void *context) {
+  if (photos::drainCompleted()) asyncSaveFailed_ = true;
   if (!status_.open)
     return false;
   status_.previewInterrupted = false;
@@ -198,9 +215,21 @@ bool Session::capture(void (*onFrameReady)(), bool enqueueUpload) {
   const auto settings = captureSettings();
   if (!switchStillSize(true, settings))
     return false;
-  const bool saved = saveStill(onFrameReady, enqueueUpload);
+  const uint64_t switchedUs = esp_timer_get_time();
+  CaptureTiming timing{};
+  const bool saved = saveStill(onFrameReady, enqueueUpload, &timing);
+  const uint64_t afterSaveUs = esp_timer_get_time();
   if (!switchStillSize(false, settings))
     return false;
+  const uint64_t restoredUs = esp_timer_get_time();
+  Serial.printf("[camera-timing] total_ms=%lu switch_ms=%lu frame_ms=%lu feedback_ms=%lu write_ms=%lu restore_ms=%lu saved=%u\n",
+                (unsigned long)((restoredUs - started) / 1000u),
+                (unsigned long)((switchedUs - started) / 1000u),
+                (unsigned long)timing.frameMs,
+                (unsigned long)timing.feedbackMs,
+                (unsigned long)timing.writeMs,
+                (unsigned long)((restoredUs - afterSaveUs) / 1000u),
+                saved ? 1u : 0u);
   status_.saved = saved;
   return saved;
 }
@@ -214,7 +243,7 @@ bool Session::switchStillSize(bool fullResolution, const hal::camera::CineIspReq
   return false;
 }
 
-bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
+bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload, CaptureTiming* timing) {
   const uint64_t started = esp_timer_get_time();
   status_.saved = false;
   status_.photoPath[0] = status_.metadataPath[0] = 0;
@@ -230,19 +259,28 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
   status_.sequence = target.sequence;
   hal::camera::CameraFrame frame{};
   bool acquired = false;
+  // The first frame after the switch to full resolution is often a broken
+  // JPEG, which read() rejects. Try the next frame instead of failing the
+  // photo; stop after 12 frames or 1.5 s so a stalled sensor can't hang the UI.
+  constexpr uint64_t kFrameBudgetUs = 1500000;
   for (unsigned i = 0; i < 12; ++i) {
     core::watchdog::feed();
-    if (!camera_.read(&frame))
-      break;
+    if (!camera_.read(&frame)) {
+      if (esp_timer_get_time() - started >= kFrameBudgetUs)
+        break;
+      continue;
+    }
     if (frame.dmaStartUs + 25000 >= started && frame.dmaStartUs >= shutterReadyUs_ &&
-        core::cine::hasJpegDimensions(frame.buf, frame.len, 2048, 1536) &&
         frame.format == PIXFORMAT_JPEG &&
-        core::cine::validJpeg(frame.buf, frame.len, frame.width, frame.height, 2048, 1536)) {
+        core::cine::validJpeg(frame.buf, frame.len, frame.width, frame.height, 2048, 1536) &&
+        core::cine::hasJpegDimensions(frame.buf, frame.len, 2048, 1536)) {
       acquired = true;
       break;
     }
     camera_.returnFrame();
   }
+  const uint64_t frameDoneUs = esp_timer_get_time();
+  if (timing) timing->frameMs = uint32_t((frameDoneUs - started) / 1000u);
   if (!acquired) {
     snprintf(status_.message, sizeof(status_.message), "Fresh sensor frame unavailable");
     return false;
@@ -251,24 +289,18 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
   status_.capturedAtUnix = target.capturedAtUnix;
   const bool sampleValid = autoExposure() ? refreshExposure() : shutter_.valid;
   const auto exposure = sampleValid ? shutter_ : hal::camera::ShutterInfo{};
+  const uint64_t beforeFeedbackUs = esp_timer_get_time();
   if (onFrameReady) onFrameReady();
+  const uint64_t afterFeedbackUs = esp_timer_get_time();
+  if (timing) timing->feedbackMs = uint32_t((afterFeedbackUs - beforeFeedbackUs) / 1000u);
   uint8_t exif[core::cine::exifCapacity];
   const core::cine::ExifInfo exifInfo{core::device::firmwareVersion(), colorName(colorMode_),
       exposure.valid ? exposure.actualUs : 0, uint16_t(frame.width), uint16_t(frame.height),
       autoExposure(), target.capturedAtUnix};
   const size_t exifBytes = core::cine::buildExif(exif, sizeof(exif), exifInfo);
-  const bool ok =
-      frame.format == PIXFORMAT_JPEG &&
-      core::cine::validJpeg(frame.buf, frame.len, frame.width, frame.height, 2048, 1536) &&
-      photos::write(target, frame.buf, frame.len, exif, exifBytes);
-  camera_.returnFrame();
-  status_.saved = ok;
-  // Persist the upload request only after the JPEG is saved and the sensor
-  // frame is returned. The camera reservation defers network work until exit.
-  status_.queued = ok && enqueueUpload && photos::enqueue(target);
   snprintf(status_.photoPath, sizeof(status_.photoPath), "%s", target.path);
   snprintf(status_.metadataPath, sizeof(status_.metadataPath), "/cine/SHOT_%05lu.json",
-           (unsigned long)status_.sequence);
+           (unsigned long)target.sequence);
   char metadata[1200];
   const int n = snprintf(metadata, sizeof(metadata),
                          "{\"version\":3,\"mode\":\"Cine ISP 3MP\",\"source\":\"sensor ISP "
@@ -280,7 +312,7 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
                          "\"automatic\":%s,\"ae_level\":%s,\"manual\":%s,"
                          "\"requested_us\":%lu,\"actual_us\":%lu,\"integration_ticks_q4\":%lu,"
                          "\"gain_q4\":%u,\"hts\":%u,\"vts\":%u,\"clock_hz\":%lu},\"saved\":%s}",
-                         unsigned(core::cine::jpegQuantizationScale), ok && exifBytes ? "true" : "false", unsigned(colorMode_),
+                         unsigned(core::cine::jpegQuantizationScale), exifBytes ? "true" : "false", unsigned(colorMode_),
                          colorName(colorMode_), colorMode_ == ColorMode::Mono
                              ? "sRGB + classic silver" : "sRGB approximation",
                          sampleValid ? "true" : "false",
@@ -291,10 +323,23 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
                          exposure.valid && exposure.manual ? "true" : "false",
                          (unsigned long)exposure.requestedUs, (unsigned long)exposure.actualUs,
                          (unsigned long)exposure.ticks, exposure.gainQ4, exposure.hts, exposure.vts,
-                         (unsigned long)exposure.clockHz, ok ? "true" : "false");
-  const bool metadataOk =
-      n > 0 && size_t(n) < sizeof(metadata) &&
-      hal::sd::writeFile(status_.metadataPath, reinterpret_cast<const uint8_t *>(metadata), n);
+                         (unsigned long)exposure.clockHz, "true");
+  const bool metaValid = n > 0 && size_t(n) < sizeof(metadata);
+  const photos::AsyncMetadata meta{status_.metadataPath, metadata, metaValid ? size_t(n) : 0u};
+  // Frame format and JPEG SOI/EOI/dimensions were already validated on acquisition above.
+  // Offload SD write + EXIF + sidecar JSON to Core 0 storage_task via bounded PSRAM pool,
+  // returning the sensor framebuffer immediately after copying into PSRAM.
+  bool queued = false;
+  bool metadataOk = false;
+  bool asyncSubmitted = false;
+  const bool ok = photos::writeAsync(target, frame.buf, frame.len, exif, exifBytes,
+                                     enqueueUpload, metaValid ? &meta : nullptr,
+                                     &queued, &metadataOk, &asyncSubmitted);
+  camera_.returnFrame();
+  status_.saved = ok;
+  status_.queued = asyncSubmitted ? (ok && enqueueUpload && queued)
+                                  : (ok && enqueueUpload && photos::enqueue(target));
+  if (timing) timing->writeMs = uint32_t((esp_timer_get_time() - afterFeedbackUs) / 1000u);
   snprintf(status_.message, sizeof(status_.message),
            ok ? (enqueueUpload && !status_.queued ? "Photo saved; not queued. Retry in Photos"
                  : metadataOk && exifBytes ? "Photo saved" : "Photo saved; metadata failed")

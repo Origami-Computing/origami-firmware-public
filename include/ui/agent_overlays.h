@@ -26,7 +26,7 @@ void paintThinkingScreen(TFT_eSPI& tft, int topY);
  * @param err  Null-terminated error string (may be "HTTP NNN", "Empty reply",
  *             or any other message).
  */
-void paintKamiNotice(TFT_eSPI& tft, apps::agent::notice::Kind kind, int topY);
-void paintKamiError(TFT_eSPI& tft, const char* err, int topY);
+void paintKamiNotice(TFT_eSPI& tft, apps::agent::notice::Kind kind, int topY, bool onboardingTalk = false);
+void paintKamiError(TFT_eSPI& tft, const char* err, int topY, bool onboardingTalk = false);
 
 }  // namespace ui

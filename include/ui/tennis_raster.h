@@ -49,6 +49,9 @@ inline void blendPx(const Canvas& c, int x, int y, uint16_t col, uint8_t a) {
 }
 
 inline int textWidth(const char* text, const doodle_art::Font& font) {
+#ifdef KAMI_KAPP_MODULE
+  if (!text || !font.glyphs) return 0;
+#endif
   int width = 0;
   for (; *text; ++text) {
     const unsigned ch = (unsigned char)*text;
@@ -60,6 +63,9 @@ inline int textWidth(const char* text, const doodle_art::Font& font) {
 // doodle_draw::text() semantics: y is the alphabetic baseline; align 0 = left, 1 = centre, 2 = right.
 inline void text(const Canvas& c, const char* value, int x, int baseline, const doodle_art::Font& font, uint16_t color,
                  int align = 0) {
+#ifdef KAMI_KAPP_MODULE
+  if (!value || !font.alpha || !font.glyphs) return;
+#endif
   const int width = textWidth(value, font);
   if (align == 1) x -= width / 2;
   else if (align == 2) x -= width;
@@ -88,6 +94,9 @@ inline void text(const Canvas& c, const char* value, int x, int baseline, const 
 
 // A sprite with per-pixel alpha, top-left at (x, y).
 inline void blit(const Canvas& c, const doodle_art::Sprite& img, int x, int y) {
+#ifdef KAMI_KAPP_MODULE
+  if (!img.pixels || !img.alpha) return;
+#endif
   const int x0 = x < c.x0 ? c.x0 - x : 0, x1 = x + img.w > c.x1 ? c.x1 - x : img.w;
   const int y0 = y < c.y0 ? c.y0 - y : 0, y1 = y + img.h > c.y1 ? c.y1 - y : img.h;
   for (int row = y0; row < y1; ++row) {

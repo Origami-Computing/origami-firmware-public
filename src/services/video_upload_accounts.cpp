@@ -73,17 +73,11 @@ bool remember(const char* binding,const char* owner) {
     return !memcmp(&next,&old,sizeof(next));
 }
 Access decision(const Published& value){return value.choice==Send?Access::Send:value.choice==Keep?Access::Keep:Access::Review;}
-}
-bool observe(const core::secrets::BackendRequest& request,const char* userId,const char* name) {
-    if(!core::uploads::validReceiptId(userId)||!name||request.revision!=core::secrets::backendRequest().revision)return false;
-    char credential[65],owner[65];
-    if(!video_upload::binding(request.backend,credential))return false;
-    // Separate stable identity from authentication: same user UUID on another
-    // backend is a different owner. Never persist the raw API key or bearer.
-    auto identity=request.backend;
-    snprintf(identity.apiKey,sizeof(identity.apiKey),"user:%s",userId);
-    for(char* p=identity.apiKey;*p;++p)if(*p>='A'&&*p<='F')*p+=32;
-    if(!video_upload::binding(identity,owner))return false;
+// Records `owner` as the verified account of the current credentials (SD
+// mapping, active-owner state, published snapshot). Shared by the two sources
+// of a verified identity: /api/profile (observe) and the phone that just
+// handed Kami its key (adoptLinkedOwner).
+bool adopt(const core::secrets::BackendRequest& request,const char* credential,const char* owner,const char* name) {
     Guard guard;
     if(request.revision!=core::secrets::backendRequest().revision||!remember(credential,owner))return false;
     if(!loaded){State disk;if(core::store::getBlob("video_accounts","active",&disk,sizeof(disk))&&valid(disk))state=disk;loaded=true;}
@@ -95,9 +89,39 @@ bool observe(const core::secrets::BackendRequest& request,const char* userId,con
     auto next=snapshot();const bool same=next.ready&&next.review.epoch==state.epoch;
     next.ready=true;next.review.pending=same&&next.review.pending&&state.choice==Undecided;
     next.review.revision=request.revision;next.review.epoch=state.epoch;
-    snprintf(next.review.account,sizeof(next.review.account),"%s",name);
+    snprintf(next.review.account,sizeof(next.review.account),"%s",name?name:"");
     strcpy(next.binding,credential);strcpy(next.owner,owner);next.choice=state.choice;
     publish(next);return true;
+}
+}
+bool adoptLinkedOwner(const core::secrets::BackendRequest& request,const char* owner) {
+    if(!hash(owner)||request.revision!=core::secrets::backendRequest().revision)return false;
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+    if(core::secrets::devBackendOverrideActive())return false;
+#endif
+    char credential[65];
+    if(!video_upload::binding(request.backend,credential))return false;
+    // Keep a name /api/profile already supplied for this account.
+    const auto value=snapshot();
+    const char* name=current(request,value)&&!strcmp(value.owner,owner)?value.review.account:"";
+    char kept[sizeof(value.review.account)];snprintf(kept,sizeof(kept),"%s",name);
+    return adopt(request,credential,owner,kept);
+}
+bool observe(const core::secrets::BackendRequest& request,const char* userId,const char* name) {
+    if(!core::uploads::validReceiptId(userId)||!name||request.revision!=core::secrets::backendRequest().revision)return false;
+#if defined(ORIGAMI_DEV_SERIAL_INPUT) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+    // A RAM-only test backend's account is never recorded (NVS/SD) as an owner.
+    if(core::secrets::devBackendOverrideActive())return false;
+#endif
+    char credential[65],owner[65];
+    if(!video_upload::binding(request.backend,credential))return false;
+    // Separate stable identity from authentication: same user UUID on another
+    // backend is a different owner. Never persist the raw API key or bearer.
+    auto identity=request.backend;
+    snprintf(identity.apiKey,sizeof(identity.apiKey),"user:%s",userId);
+    for(char* p=identity.apiKey;*p;++p)if(*p>='A'&&*p<='F')*p+=32;
+    if(!video_upload::binding(identity,owner))return false;
+    return adopt(request,credential,owner,name);
 }
 bool currentOwner(char (&owner)[65]) {
     owner[0]=0;const auto value=snapshot();
@@ -155,6 +179,10 @@ void phoneIdentity(char (&key)[65],char (&owner)[65]) {
     if(!video_upload::binding(request.backend,key)){key[0]=0;return;}
     const auto value=snapshot();
     if(current(request,value)&&!strcmp(value.binding,key))strcpy(owner,value.owner);
+    // Same sources as identityKnown(): an owner verified earlier for this key
+    // (SD record) counts too, so "verified" and the phone's same-account check
+    // never disagree.
+    else if(!ownerOfBinding(key,owner))owner[0]=0;
 }
 Review review(){const auto value=snapshot();return current(core::secrets::backendRequest(),value)?value.review:Review{};}
 bool decide(const Review& expected,bool send) {

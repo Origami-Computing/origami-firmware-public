@@ -1,7 +1,7 @@
 #include "services/media_volume.h"
+#include "core/store.h"
 
 #include <Arduino.h>
-#include <Preferences.h>
 #include <math.h>
 #include <atomic>
 #include <freertos/FreeRTOS.h>
@@ -15,7 +15,10 @@ namespace media_volume {
 
 namespace {
 constexpr char kPrefsNs[] = "mp3vol2";
+constexpr char kLegacySfxNs[] = "sfxvol";
 constexpr char kVolumeKey[] = "ui";
+constexpr char kMasterVersionKey[] = "master_v";
+constexpr uint8_t kMasterVersion = 1;
 constexpr char kSpeakerMinKey[] = "sp_min_bp";
 constexpr char kSpeakerMaxKey[] = "sp_max_bp";
 constexpr char kSpeakerStepsKey[] = "sp_steps";
@@ -31,6 +34,7 @@ struct State {
 };
 State s_state;
 int s_savedVolume = 80;
+bool s_masterMigrationPending = false;
 std::atomic<unsigned> s_loadState{0}; // 0 uninitialized, 1 reading NVS, 2 published
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 struct StateGuard {
@@ -101,29 +105,68 @@ void load() {
         return;
     }
     State loaded = snapshot();
+    const bool hasMp3 = core::store::namespaceExists(kPrefsNs);
+    bool migrated = false;
+    bool hasMp3Ui = false;
+    int mp3Ui = loaded.volume;
 
-    Preferences p;
-    if (p.begin(kPrefsNs, true)) {
-        loaded.volume = clampVolume((int)p.getUChar(kVolumeKey, (uint8_t)loaded.volume));
+    auto readU8Present = [](const char* ns, const char* key, uint8_t* out) {
+        const uint8_t a = core::store::getU8Ro(ns, key, 254);
+        const uint8_t b = core::store::getU8Ro(ns, key, 255);
+        if (a != b) return false;
+        *out = a;
+        return true;
+    };
+
+    if (hasMp3) {
+        migrated = core::store::getU8Ro(kPrefsNs, kMasterVersionKey, 0) == kMasterVersion;
+        uint8_t rawMp3 = 0;
+        if (readU8Present(kPrefsNs, kVolumeKey, &rawMp3)) {
+            hasMp3Ui = true;
+            mp3Ui = clampVolume((int)rawMp3);
+        }
         loaded.speaker.minGainBasisPoints = clampBasisPoints(
-            p.getUShort(kSpeakerMinKey, loaded.speaker.minGainBasisPoints),
+            core::store::getU16Ro(kPrefsNs, kSpeakerMinKey, loaded.speaker.minGainBasisPoints),
             loaded.speaker.minGainBasisPoints);
         loaded.speaker.maxGainBasisPoints = clampBasisPoints(
-            p.getUShort(kSpeakerMaxKey, loaded.speaker.maxGainBasisPoints),
+            core::store::getU16Ro(kPrefsNs, kSpeakerMaxKey, loaded.speaker.maxGainBasisPoints),
             loaded.speaker.maxGainBasisPoints);
         loaded.speaker.steps = clampSteps(
-            p.getUChar(kSpeakerStepsKey, loaded.speaker.steps),
+            core::store::getU8Ro(kPrefsNs, kSpeakerStepsKey, loaded.speaker.steps),
             loaded.speaker.steps);
         loaded.headphone.minGainBasisPoints = clampBasisPoints(
-            p.getUShort(kHeadphoneMinKey, loaded.headphone.minGainBasisPoints),
+            core::store::getU16Ro(kPrefsNs, kHeadphoneMinKey, loaded.headphone.minGainBasisPoints),
             loaded.headphone.minGainBasisPoints);
         loaded.headphone.maxGainBasisPoints = clampBasisPoints(
-            p.getUShort(kHeadphoneMaxKey, loaded.headphone.maxGainBasisPoints),
+            core::store::getU16Ro(kPrefsNs, kHeadphoneMaxKey, loaded.headphone.maxGainBasisPoints),
             loaded.headphone.maxGainBasisPoints);
         loaded.headphone.steps = clampSteps(
-            p.getUChar(kHeadphoneStepsKey, loaded.headphone.steps),
+            core::store::getU8Ro(kPrefsNs, kHeadphoneStepsKey, loaded.headphone.steps),
             loaded.headphone.steps);
-        p.end();
+    }
+
+    if (migrated) {
+        loaded.volume = hasMp3Ui ? mp3Ui : 80;
+    } else {
+        const bool hasSfx = core::store::namespaceExists(kLegacySfxNs);
+        bool hasSfxUi = false;
+        int sfxUi = 100;
+        if (hasSfx) {
+            uint8_t rawSfx = 0;
+            if (readU8Present(kLegacySfxNs, kVolumeKey, &rawSfx)) {
+                hasSfxUi = true;
+                sfxUi = clampVolume((int)rawSfx);
+            }
+        }
+        if (hasMp3Ui && hasSfxUi) {
+            loaded.volume = mp3Ui < sfxUi ? mp3Ui : sfxUi;
+        } else if (hasMp3Ui) {
+            loaded.volume = mp3Ui;
+        } else if (hasSfxUi) {
+            loaded.volume = sfxUi;
+        } else {
+            loaded.volume = 80;
+        }
     }
 
     loaded.speaker = normalizeProfile(loaded.speaker, kSpeakerMaxGainBasisPoints);
@@ -133,6 +176,7 @@ void load() {
         s_state.speaker = loaded.speaker;
         s_state.headphone = loaded.headphone;
         s_state.volume = s_savedVolume = loaded.volume;
+        s_masterMigrationPending = !migrated;
     }
     s_loadState.store(2, std::memory_order_release);
 }
@@ -144,31 +188,37 @@ int volume() {
 
 void setVolume(int vol0to100) {
     load();
-    StateGuard guard;
-    s_state.volume = clampVolume(vol0to100);
+    {
+        StateGuard guard;
+        s_state.volume = clampVolume(vol0to100);
+    }
+#if defined(ARDUINO)
+    hal::audio::syncSpeakerAttenuation();
+#endif
 }
 
 void saveVolume() {
     load();
     int value;
+    bool migrationPending;
     {
         StateGuard guard;
         value = s_state.volume;
-        if (value == s_savedVolume) return;
+        migrationPending = s_masterMigrationPending;
+        if (value == s_savedVolume && !migrationPending) return;
     }
 
-    Preferences p;
-    if (!p.begin(kPrefsNs, false)) {
-        Serial.println("[media-vol] save failed: NVS open");
-        return;
-    }
-    const size_t written = p.putUChar(kVolumeKey, (uint8_t)value);
-    p.end();
-    if (written == 0) {
+    if (!core::store::putU8(kPrefsNs, kVolumeKey, (uint8_t)value) ||
+        !core::store::putU8(kPrefsNs, kMasterVersionKey, kMasterVersion) ||
+        !core::store::putU8(kLegacySfxNs, kVolumeKey, (uint8_t)value)) {
         Serial.println("[media-vol] save failed: NVS write");
         return;
     }
-    { StateGuard guard; s_savedVolume = value; }
+    {
+        StateGuard guard;
+        s_savedVolume = value;
+        s_masterMigrationPending = false;
+    }
     Serial.printf("[media-vol] saved ui=%d\n", value);
 }
 
@@ -199,18 +249,16 @@ void setHeadphoneProfile(VolumeProfile profile) {
 void saveProfiles() {
     load();
     const State state = snapshot();
-    Preferences p;
-    if (!p.begin(kPrefsNs, false)) {
+    if (!core::store::ensureNamespace(kPrefsNs)) {
         Serial.println("[media-vol] profile save failed: NVS open");
         return;
     }
-    p.putUShort(kSpeakerMinKey, state.speaker.minGainBasisPoints);
-    p.putUShort(kSpeakerMaxKey, state.speaker.maxGainBasisPoints);
-    p.putUChar(kSpeakerStepsKey, state.speaker.steps);
-    p.putUShort(kHeadphoneMinKey, state.headphone.minGainBasisPoints);
-    p.putUShort(kHeadphoneMaxKey, state.headphone.maxGainBasisPoints);
-    p.putUChar(kHeadphoneStepsKey, state.headphone.steps);
-    p.end();
+    core::store::putU16(kPrefsNs, kSpeakerMinKey, state.speaker.minGainBasisPoints);
+    core::store::putU16(kPrefsNs, kSpeakerMaxKey, state.speaker.maxGainBasisPoints);
+    core::store::putU8(kPrefsNs, kSpeakerStepsKey, state.speaker.steps);
+    core::store::putU16(kPrefsNs, kHeadphoneMinKey, state.headphone.minGainBasisPoints);
+    core::store::putU16(kPrefsNs, kHeadphoneMaxKey, state.headphone.maxGainBasisPoints);
+    core::store::putU8(kPrefsNs, kHeadphoneStepsKey, state.headphone.steps);
     Serial.println("[media-vol] profiles saved");
 }
 
@@ -218,7 +266,9 @@ int scaledRouteVolumeBasisPoints(int vol0to100) {
     load();
     const State state = snapshot();
     const bool speaker = hal::audio::getEffectiveOutputRoute() != hal::audio::OutputRoute::HeadphonesOnly;
-    return applyProfile(vol0to100, speaker ? state.speaker : state.headphone);
+    int bp = applyProfile(vol0to100, speaker ? state.speaker : state.headphone);
+    if (speaker && bp > kSpeakerMaxGainBasisPoints) bp = kSpeakerMaxGainBasisPoints;
+    return bp;
 }
 
 int scaledVolumeBasisPoints() {
@@ -227,14 +277,21 @@ int scaledVolumeBasisPoints() {
     const bool speaker = hal::audio::getEffectiveOutputRoute() != hal::audio::OutputRoute::HeadphonesOnly;
     if (state.overrideGain >= 0) return speaker && state.overrideGain > kSpeakerMaxGainBasisPoints
         ? kSpeakerMaxGainBasisPoints : state.overrideGain;
-    return applyProfile(state.volume, speaker ? state.speaker : state.headphone);
+    int bp = applyProfile(state.volume, speaker ? state.speaker : state.headphone);
+    if (speaker && bp > kSpeakerMaxGainBasisPoints) bp = kSpeakerMaxGainBasisPoints;
+    return bp;
 }
 
 void setGainOverrideBasisPoints(int gainBasisPoints) {
     if (gainBasisPoints < 0) gainBasisPoints = -1;
     if (gainBasisPoints > 10000) gainBasisPoints = 10000;
-    StateGuard guard;
-    s_state.overrideGain = gainBasisPoints;
+    {
+        StateGuard guard;
+        s_state.overrideGain = gainBasisPoints;
+    }
+#if defined(ARDUINO)
+    hal::audio::syncSpeakerAttenuation();
+#endif
 }
 
 int gainOverrideBasisPoints() {

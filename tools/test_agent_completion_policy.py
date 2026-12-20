@@ -24,8 +24,8 @@ enum class Stage {Eyes,Recording,Thinking,Reply,Error};
 enum class CancelTarget {None,Eyes,Menu};
 enum class SendOutcome {Ok,HttpError,NetworkError,Cancelled};
 bool convOk,doneFlag;
-struct Conversation {bool ensure(){events.push_back("ensure-conversation");return convOk;}};
-struct AgentState {bool handsFree=false,handsFreeReady=false,documentReceived=false;char transcript[8]={};Stage stage;Conversation conv;char errBuf[128];uint32_t lastAnim=0,animFrame=0,miniBlinkMs=0;bool miniEyesOpen=false,returnHomeAfterReply=false;uint32_t returnHomeAtMs=0;} s_state;
+struct Conversation {bool anyNonEmpty()const{return true;}bool ensure(){events.push_back("ensure-conversation");return convOk;}};
+struct AgentState {unsigned reaction=0,reactionPainted=0,reactionSince=0;bool handsFree=false,handsFreeReady=false,documentReceived=false;char transcript[8]={};Stage stage;Conversation conv;char errBuf[128];uint32_t lastAnim=0,animFrame=0,miniBlinkMs=0;bool miniEyesOpen=false,returnHomeAfterReply=false;uint32_t returnHomeAtMs=0;} s_state;
 namespace services {namespace agent_voice {void poll(){events.push_back("voice-poll");}}}
 namespace transport {
  struct Result {SendOutcome outcome;uint8_t cancelTag;uint8_t pendingTasks;} reply;
@@ -35,6 +35,7 @@ namespace transport {
  void clearDone(){events.push_back("clear-done");doneFlag=false;}
 }
 void restoreAudio(){events.push_back("restore-audio");}
+void cancelDelegation(){}
 int delegated=-1;
 void awaitDelegatedReplies(uint8_t count){delegated=count;}
 void requestExitToMenu(){events.push_back("request-menu");}

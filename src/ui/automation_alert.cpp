@@ -14,6 +14,7 @@
 #include "ui/scene.h"
 #include "ui/morning_eyes.h"
 #include "ui/eye_rig.h"
+#include "ui/kami_eye_renderer.h"
 #include "ui/timer_controls.h"
 #include "services/countdown.h"
 #include "core/menu_config.h"
@@ -144,6 +145,7 @@ static void enterAlert() {
   }
   s_lastSound = sound;
   s_lastPhase = services::automation::morningAlarmPhase();
+  ui::eyeRenderer()->enterMode(ui::EyeMode::Alarms);
   s_needRedraw = true;
   hal::display::markAllDirty();
 }
@@ -247,7 +249,19 @@ static void drawAlert(TFT_eSprite& canvas) {
     canvas.drawLine(239,24,245,30,kUiFg);canvas.drawLine(246,29,258,17,kUiFg);
     timer_controls::snooze(canvas);
    }
-    eye_rig::drawRingingEyes(canvas,millis(),timer_controls::kActive);
+    ui::EyeRenderState eyeState{};
+    eyeState.mode       = ui::EyeMode::Alarms;
+    eyeState.renderPath = ui::EyeRenderPath::Framebuffer;
+    eyeState.elapsedMs  = millis();
+    eyeState.bgColor    = timer_controls::kActive;
+    eyeState.screenW    = canvas.width();
+    eyeState.screenH    = canvas.height();
+    eyeState.regionX    = 24;
+    eyeState.regionY    = 90;
+    eyeState.regionW    = 232;
+    eyeState.regionH    = 100;
+    eyeState.surface    = &canvas;
+    (void)ui::eyeRenderer()->render(eyeState);
   }
   s_iconicPainted=iconic;s_iconicMinute=minute;
   ++s_renderFrames;s_maxRenderUs=max(s_maxRenderUs,(uint32_t)(micros()-renderStart));

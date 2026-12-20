@@ -8,6 +8,7 @@ struct SoundPlayer {
     bool        repeating = false;
     uint16_t    repeatGapMs = 0;
     uint32_t    repeatAtMs = 0;
+    uint32_t    lastPumpMs = 0;
     SfxDef      repeatDef = {};
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     uint32_t startedCount = 0, completedCount = 0, renderedFrames = 0;

@@ -64,13 +64,17 @@ const char* escaped="\\\" // /*";
 
     def test_operational_widgets_and_downward_imports_allowed(self):
         self.write('src/apps/app.cpp', '#include "services/session.h"\n')
-        self.write('include/services/session.h', '#include "core/model.h"\n#include "widgets/launch.h"\n')
+        self.write('include/services/session.h', '#include "core/model.h"\n')
+        self.write('src/services/agent_inbox.cpp', '#include "widgets/launch.h"\n')
         self.write('include/core/model.h', '#include <stdint.h>\n#include "hal/device.h"\n')
         self.write('include/hal/device.h')
         self.write('include/widgets/launch.h', '#include <stddef.h>\n')
         self.assertEqual(self.check(), [])
         self.write('include/widgets/launch.h', '#include "app.h"\n')
         self.write('include/app.h')
+        self.assertEqual(len(self.check()), 1)
+        self.write('include/widgets/launch.h', '#include <stddef.h>\n')
+        self.write('include/services/session.h', '#include "core/model.h"\n#include "widgets/launch.h"\n')
         self.assertEqual(len(self.check()), 1)
 
     def test_all_conditional_branches_checked(self):

@@ -9,8 +9,16 @@
 #include "core/bowling.h"
 #include "games/dirty_rects.h"
 
+#ifdef KAMI_KAPP_MODULE
+namespace kapp_kres { class ArtCache; }
+#endif
+
 namespace games {
 namespace bowling_view {
+
+#ifdef KAMI_KAPP_MODULE
+void setKresCache(kapp_kres::ArtCache* cache);
+#endif
 
 enum class View : uint8_t { Approach, Deck };
 enum class Pose : uint8_t { Stance, Swing, FollowThrough };

@@ -43,14 +43,33 @@ struct InputEvent {
 };
 
 /**
- * Sample all physical inputs (MCP23017 buttons via hal::io, rotary encoder),
- * run edge detection / chord detection / hold-timer, and enqueue InputEvents.
+ * Sample all physical inputs (buttons from sys_hw_task snapshot/queue or hal::io
+ * fallback, rotary encoder), run edge/chord/hold detection, and enqueue InputEvents.
  * Call once per main-loop iteration, before poll().
  */
 void service(uint32_t nowMs);
 
+/** Lock-free hardware button source registered by sys_hw_task so ui_task never touches Wire. */
+struct HardwareButtonSample {
+    bool     valid       = false;
+    bool     buttonA     = false;
+    bool     buttonB     = false;
+    bool     buttonC     = false;
+    uint32_t chordSeq    = 0;
+    uint32_t timestampMs = 0;
+};
+struct HardwareButtonSource {
+    bool (*readSnapshot)(HardwareButtonSample& out);
+    bool (*popEdge)(HardwareButtonSample& out);
+    void (*flushEdges)();
+};
+void setHardwareButtonSource(const HardwareButtonSource* source);
+
 /** Dequeue the next InputEvent. Returns true if an event was available. */
 bool poll(InputEvent& out);
+
+/** True when one or more InputEvents are queued and waiting for poll(). */
+bool hasPendingEvents();
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 /** OR virtual A/B levels into the sampled pins: bit 0=A, bit 1=B; zero releases. */

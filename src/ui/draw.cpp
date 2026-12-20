@@ -21,8 +21,10 @@ namespace ui {
 void paintAppOpeningSplash(TFT_eSprite& canvas, const char* appName) {
     if (!appName) appName = "App";
 
+    // The apps that use this open straight into a full-panel menu, so the splash
+    // owns the whole panel too: no old strip left behind and no bar to flash.
     Painter s(canvas);
-    s.clear();
+    canvas.fillRect(0, 0, canvas.width(), canvas.height(), kUiBg);
 
     const int sw         = canvas.width();
     const int contentTop = kSystemStatusBarH;
@@ -54,8 +56,6 @@ void showAppOpeningSplash(const char* appName) {
     paintAppOpeningSplash(hal::display::canvas(), appName);
     hal::display::markAllDirty();
     hal::display::flush();
-    NavHandler::instance().invalidateChrome();
-    NavHandler::instance().chrome().paint(hal::display::tft());
 }
 
 // ---------------------------------------------------------------------------

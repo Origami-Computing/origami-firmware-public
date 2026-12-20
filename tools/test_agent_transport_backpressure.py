@@ -49,6 +49,7 @@ code = r'''
 namespace core { namespace memory {
  Snapshot available{0,0,65536,32768};
  Snapshot snapshot(){return available;}
+ void* allocPsram(const char*, size_t){return nullptr;}  // relay audio path (unused: Wi-Fi socket)
 }}
 constexpr unsigned MALLOC_CAP_DMA=1;
 size_t dmaLargest=32768;
@@ -64,6 +65,16 @@ struct StartHeld {bool value=false; bool load(){return value;}} s_startHeld;
 #define LOGD(...) ((void)0)
 #define LOGI(...) ((void)0)
 #define LOGW(...) ((void)0)
+struct SerialFake { template<class... A> void printf(const char*, A...) {} } Serial;
+namespace services { namespace phone_link {
+ inline size_t agentRelayWritable(){ return 0; }
+ inline bool agentRelaySend(bool,const uint8_t*,size_t){ return false; }
+}}
+namespace core { namespace ima_adpcm {
+ struct Encoder {};
+ constexpr size_t encodedBytes(size_t n){ return 8 + n/2; }
+ template<class E> size_t encode(E&,uint16_t,const int16_t*,size_t,uint8_t*,size_t){ return 0; }
+}}
 bool s_audioAttached=true,s_streamOverflow=false,s_socketConnected=true,s_serverReady=true,
  s_listening=false,s_sendCancel=false,s_startSent=false,s_commitSent=false,
  s_commitRequested=false,s_transportLost=false,s_replyReceived=false;
@@ -76,6 +87,7 @@ constexpr uint32_t cap=64*512;
 int16_t ring[cap],s_wsFrameStorage[(cfg::agent::kAudioFrameBytes+14)/2];int16_t* wsFrame(){return s_wsFrameStorage;}
 int16_t* pcm(){return ring;}
 uint32_t capacity(){return cap;}
+namespace core { namespace watchdog { inline void feed() {} } }
 namespace services {namespace agent_coordination {
  bool active=true,paused=false;
  void setSessionActive(bool b){active=b;}
@@ -118,6 +130,22 @@ struct Socket {
  }
  void disconnect(){assert(!criticalDepth);++disconnects;damaged=false;received.clear();handleSessionDrop();}
 }s_socket;
+
+// Relay / durable-turn fakes (agent_transport relay port): Wi-Fi socket only.
+static char s_turnId[37]={};
+static bool s_turnDurable=false,s_resumePending=false,s_serverTurnResume=false,s_socketRelay=false;
+static uint32_t s_lastTurnEventId=0; static uint16_t s_relayAudioSeq=0;
+struct RelayEncoderFake{}; static RelayEncoderFake s_relayEncoder;
+static void newTurnId(char out[37]){ snprintf(out,37,"test-turn"); }
+static bool relayPreferred(){ return false; }
+static uint8_t* s_relayAudioFrame=nullptr;
+struct AudioStats { uint32_t frames = 0, bytes = 0; }; static AudioStats s_audioStats;
+static char s_pendingStartFields[64]="";
+#define sockSendTXT(t) s_socket.sendTXT(t)
+#define sockSendBIN(p,n) s_socket.sendBIN(p,n,true)
+#define sockDisconnect() s_socket.disconnect()
+#define sockLoop() s_socket.loop()
+template<class D> bool turnMatches(const D& doc,uint32_t epoch){ return doc["turnId"].template is<uint32_t>() && doc["turnId"].template as<uint32_t>()==epoch; }
 '''
 for signature in ['void resetSessionFlags()', 'bool socketReadyForAudioLocked(uint32_t nowMs)',
                   'void resetAudioRingLocked()', 'bool streamMicSamples(const int16_t* samples, uint32_t count, void*)',
@@ -178,7 +206,14 @@ int main(){
  acknowledge();pumpAudio();assert(writes==1&&commits==1&&s_commitSent);
  pumpAudio();assert(commits==1);puts("PASS ready/listening gates and one commit");
  reset(85);s_startSent=s_listening=true;pumpAudio();
- assert(writes==1&&received.size()==85&&s_ringUsed==0); // Never wait to fill a frame.
+ assert(writes==1&&received.size()==85&&s_ringUsed==0); // First audio is immediate.
+ reset(85);s_startSent=s_listening=true;s_sentSamples=640;pumpAudio();
+ assert(!writes&&s_ringUsed==85);
+ s_commitRequested=true;pumpAudio();
+ assert(writes==1&&received.size()==85&&commits==1);
+ reset(cfg::agent::kLiveBatchSamples);s_startSent=s_listening=true;s_sentSamples=640;pumpAudio();
+ assert(writes==1&&s_ringUsed==0&&!commits);
+ puts("PASS live batching and immediate tail flush");
  // A sustained producer cannot trap the worker inside one pump.
  reset(frameSamples);s_startSent=s_listening=true;refillUntil=40;pumpAudio();
  assert(writes==cfg::agent::kAudioFramesPerPump&&s_ringUsed==frameSamples);

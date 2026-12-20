@@ -9,6 +9,7 @@ namespace services { namespace alerts {
 // audible; the existing vibration owner check protects a preempting alarm.
 class IntervalFeedback {
 public:
+    static constexpr uint8_t kSoundOff = 4;
     explicit IntervalFeedback(services::vibration::Owner owner) : owner_(owner) {}
     IntervalFeedback(const IntervalFeedback&) = delete;
     IntervalFeedback& operator=(const IntervalFeedback&) = delete;

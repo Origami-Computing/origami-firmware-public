@@ -28,7 +28,11 @@ inline const char* talkCopy(unsigned page){
 }
 inline unsigned talkReady(unsigned page){return 450+unsigned(strlen(talkCopy(page)))*kCharacterMs+140;}
 template<class C> void smallControl(C& c,int y=190){
-#if defined(ARDUINO) || defined(ONBOARDING_BAKED_TEST)
+#if !defined(KAMI_EMBED_STATIC_ART) && (defined(ARDUINO) || defined(KRES_HOST_TEST))
+ struct Shift {C& target;int dy;void fillRect(int x,int yy,int w,int h,uint16_t ink){target.fillRect(x,yy+dy,w,h,ink);}} shifted{c,y-146};
+ if(ui::onboarding_baked::control(shifted,0))return;
+ cornerIcon(c,30,y,.53f);
+#elif defined(ONBOARDING_BAKED_TEST)
  struct Shift {C& target;int dy;void fillRect(int x,int yy,int w,int h,uint16_t ink){target.fillRect(x,yy+dy,w,h,ink);}} shifted{c,y-146};
  ui::onboarding_baked::control(shifted,0);
 #else

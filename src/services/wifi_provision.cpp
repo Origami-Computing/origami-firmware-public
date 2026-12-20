@@ -1,7 +1,6 @@
 #include "services/wifi_provision.h"
 #include "services/background_network.h"
 #include <Arduino.h>
-#include <WiFi.h>
 #include <cstring>
 #include "core/secrets.h"
 #include "hal/hal_wifi.h"

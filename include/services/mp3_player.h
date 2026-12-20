@@ -54,6 +54,9 @@ public:
     // is harmless. Existing Music failure policy is preserved by the caller.
     bool openSession();
     void closeSession();
+    // Retry any missing openSession() components (upload pause, buffers, codec, worker).
+    // Safe on UI task while sessionOpen_ is true. Returns ready().
+    bool ensureReady();
 
     // Low-level diagnostic hooks; application code uses openSession/closeSession.
     // Retain existing buffers. New rings try all supported PSRAM sizes before
@@ -105,6 +108,7 @@ private:
     void stopTrackUnlocked(); // Caller holds PlaybackWorker::Control.
     bool sessionOpen_ = false;
     bool sessionReady_ = false;
+    bool uploadsSuspended_ = false;
     core::audio::Mp3Codec           codec_;
     core::dsp::PcmRing ring_{};
     uint8_t*           inBuf_   = nullptr;

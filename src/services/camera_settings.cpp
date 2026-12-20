@@ -69,7 +69,10 @@ hal::camera::Tuning Settings::tuning() const {
 void Settings::load() {
   mode = (Mode)clampInt(core::store::getU8(kPrefsNs, kKeyMode, (uint8_t)Mode::Default), 0, (int)Mode::Manual);
   autofocus = core::store::getBool(kPrefsNs, kKeyAf, true);
-  capture = (CaptureResolution)clampInt(core::store::getU8(kPrefsNs, kKeyCapture, (uint8_t)CaptureResolution::Vga), 0, (int)CaptureResolution::FiveMp);
+  // Lock video capture to 480p VGA 4:3 (full sensor FOV parity), ignoring any legacy persisted Hd/FiveMp override.
+  capture = (CaptureResolution)clampInt(
+      core::store::getU8(kPrefsNs, kKeyCapture, (uint8_t)CaptureResolution::Vga),
+      (int)CaptureResolution::Vga, (int)CaptureResolution::Vga);
   manual.ae_level = decodeSigned(core::store::getU8(kPrefsNs, kKeyManualAe, encodeSigned(0)), -2, 2);
   manual.gainceiling_idx = (uint8_t)clampInt(core::store::getU8(kPrefsNs, kKeyManualGain, 1), 0, 3);
   manual.wb_mode = (uint8_t)clampInt(core::store::getU8(kPrefsNs, kKeyManualWb, 0), 0, 4);
@@ -82,7 +85,7 @@ bool Settings::save(Setting field) const {
   switch (field) {
     case Setting::Mode: return core::store::putU8(kPrefsNs, kKeyMode, (uint8_t)mode);
     case Setting::Autofocus: return core::store::putBool(kPrefsNs, kKeyAf, autofocus);
-    case Setting::Capture: return core::store::putU8(kPrefsNs, kKeyCapture, (uint8_t)capture);
+    case Setting::Capture: return core::store::putU8(kPrefsNs, kKeyCapture, (uint8_t)CaptureResolution::Vga);
     case Setting::Exposure: return core::store::putU8(kPrefsNs, kKeyManualAe, encodeSigned(manual.ae_level));
     case Setting::Gain: return core::store::putU8(kPrefsNs, kKeyManualGain, manual.gainceiling_idx);
     case Setting::WhiteBalance: return core::store::putU8(kPrefsNs, kKeyManualWb, manual.wb_mode);

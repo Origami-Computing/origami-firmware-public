@@ -1,6 +1,7 @@
 #include <new>
 #ifdef ORIGAMI_NATIVE_APPS
 #include "control/native_apps.h"
+#include "services/native_apps.h"
 #endif
 /**
  * @file lua_app.cpp
@@ -17,6 +18,9 @@
 #include "services/vibration.h"
 #include "apps/app_store_app.h"
 #include "assets/menu_icons.h"
+#include "assets/menu_extra_icons.h"
+#include "assets/settings_icons.h"
+#include "apps/custom_apps_settings_app.h"
 
 #include <Arduino.h>
 #include <esp_heap_caps.h>
@@ -37,6 +41,8 @@
 #include "scene/screen.h"
 #include "services.h"
 #include "ui/list_view.h"
+#include "ui/menu_list.h"
+#include "ui/menu_icon_colors.h"
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
 #include "ui/frame_damage.h"
@@ -73,27 +79,40 @@ custom::Package s_currentPackage, s_readyPackage;
 bool s_externalSelected=false;
 bool s_loadRequested=false;
 bool s_nativePreparing=false;
+#ifdef ORIGAMI_NATIVE_APPS
+bool s_selectedNative=false;
+#endif
 uint32_t s_catalogJob=0,s_launchJob=0,s_syncJob=0;
 bool s_catalogWanted=false;
 char s_remoteId[40]={},s_remoteSlug[kSlugLen]={};
-void releaseLoadedScript(){s_currentPackage.reset();}
-void cancelLoading(){s_nativePreparing=false;s_loadRequested=false;s_remoteId[0]=0;if(s_launchJob)storage::abandon(s_launchJob);s_launchJob=0;s_readyPackage.reset();}
+void releaseLoadedScript(){s_currentPackage.reset();ui::scene::scratchScene().clear();}
+void cancelLoading(){s_nativePreparing=false;
+#ifdef ORIGAMI_NATIVE_APPS
+    s_selectedNative=false;
+#endif
+    s_loadRequested=false;s_remoteId[0]=0;if(s_launchJob)storage::abandon(s_launchJob);s_launchJob=0;s_readyPackage.reset();}
 void closeAppWork(){s_catalogWanted=false;cancelLoading();if(s_catalogJob)storage::abandon(s_catalogJob);s_catalogJob=0;
     if(s_syncJob)storage::abandon(s_syncJob);s_syncJob=0;}
 int  s_sdCount = 0;          // external apps in the bounded catalog
 int  s_sel = 0;
 bool s_needRedraw = false;
 ui::ListView s_list;
+ui::menu_list::State s_pickerView;
 
 // Result of the last "sync from kami" action, shown under the picker title.
 char s_syncMsg[40] = "";
 
-// App Downloader first, then the user's installed and synced apps, then sync.
-int pickerCount() { return s_sdCount + 2; }
+// Sync apps and App Downloader first, then the user's installed and synced
+// apps, then Manage apps (the same screen as Settings > Manage apps).
+constexpr int kSyncRow = 0, kDownloaderRow = 1, kFirstAppRow = 2;
+int manageRow() { return s_sdCount + kFirstAppRow; }
+bool appRow(int idx) { return idx >= kFirstAppRow && idx < manageRow(); }
+int pickerCount() { return s_sdCount + kFirstAppRow + 1; }
 const char* pickerLabel(int idx) {
-    if(idx==0)return "App Downloader";
-    if(idx>0 && idx<=s_sdCount)return s_catalog->entries[idx-1].name;
-    return "Sync apps";
+    if(idx==kSyncRow)return "Sync apps";
+    if(idx==kDownloaderRow)return "App Downloader";
+    if(appRow(idx))return s_catalog->entries[idx-kFirstAppRow].name;
+    return "Manage apps";
 }
 
 void rescanWidgets() {
@@ -314,28 +333,54 @@ void loadingTick(uint32_t now) {
         return;
     }
     // Existing worker loads owned bytes; no filesystem or HTTP in this tick.
-    if(s_loadRequested&&!s_launchJob){s_launchJob=storage::request(storage::Operation::Load,s_selected);if(s_launchJob)s_loadRequested=false;}
+    if(s_loadRequested&&!s_launchJob){
+#ifdef ORIGAMI_NATIVE_APPS
+        if(s_selectedNative){
+            control::native_apps::collect();
+            s_launchJob=storage::request(storage::Operation::PrepareNative,s_selected);
+            if(s_launchJob){s_loadRequested=false;s_nativePreparing=true;}
+        }else
+#endif
+        {
+            s_launchJob=storage::request(storage::Operation::Load,s_selected);
+            if(s_launchJob)s_loadRequested=false;
+        }
+    }
     if(s_launchJob){custom::Result result;
         if(storage::take(s_launchJob,result,&s_readyPackage,nullptr,&s_selected)){
             s_launchJob=0;
             if(result==custom::Result::Ok){
 #ifdef ORIGAMI_NATIVE_APPS
                 if(s_nativePreparing){
-                    s_nativePreparing=false;s_readyPackage.reset();showWidgetScreen(&kScreenPicker);
-                    if(!control::native_apps::openPrepared()){snprintf(s_syncMsg,sizeof(s_syncMsg),"Native app could not start");hal::display::markAllDirty();}
+                    s_nativePreparing=false;s_readyPackage.reset();
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+                    Serial.printf("[widgets] launch %s native=1 ms=%lu\n",
+                                  s_selected.id,(unsigned long)(millis()-s_loadingStartMs));
+#endif
+                    showWidgetScreen(&kScreenPicker);
+                    if(!control::native_apps::openPrepared()){services::native_apps::discardPrepared();control::native_apps::collect();snprintf(s_syncMsg,sizeof(s_syncMsg),"Native app could not start");hal::display::markAllDirty();}
                     return;
                 }
                 custom::View view;
                 if(custom::inspect(s_readyPackage.bytes,s_readyPackage.size,view)==custom::Result::Ok && view.native){
+                    control::native_apps::collect();
                     s_launchJob=storage::request(storage::Operation::PrepareNative,s_selected,s_readyPackage.bytes,s_readyPackage.size);
                     s_readyPackage.reset();s_nativePreparing=s_launchJob!=0;
                     if(!s_launchJob){snprintf(s_loadingErr,sizeof(s_loadingErr),"Native loader busy");s_loadingErrMs=now;hal::display::markAllDirty();}
                     return;
                 }
 #endif
+#ifdef ORIGAMI_DEV_SERIAL_INPUT
+                Serial.printf("[widgets] launch %s native=0 ms=%lu\n",
+                              s_selected.id,(unsigned long)(millis()-s_loadingStartMs));
+#endif
                 s_externalSelected=true;showWidgetScreen(&kScreenLua);
             }
-            else {s_readyPackage.reset();snprintf(s_loadingErr,sizeof(s_loadingErr),"%s",custom::resultName(result));s_loadingErrMs=now;hal::display::markAllDirty();}
+            else {
+#ifdef ORIGAMI_NATIVE_APPS
+                s_nativePreparing=false;
+#endif
+                s_readyPackage.reset();snprintf(s_loadingErr,sizeof(s_loadingErr),"%s",custom::resultName(result));s_loadingErrMs=now;hal::display::markAllDirty();}
         }
         return;
     }
@@ -418,11 +463,24 @@ ui::ListItem pickerItemFn(int idx, void*) {
     ui::ListItem item;
     item.label = (idx >= 0 && idx < pickerCount()) ? pickerLabel(idx) : "";
     item.fg    = kUiFg;
+    item.iconSize = 20;
+    // Downloader and Manage apps open screens; Sync runs here; apps launch.
+    item.opensScreen = idx == kDownloaderRow || idx == manageRow();
+    if (idx == kSyncRow && s_syncMsg[0]) {
+        // A status, so it gives way: "Sync apps" always stays readable.
+        static char status[96];
+        const int room = ui::menu_list::valueRight - ui::menu_list::valueGap - ui::menu_list::textLeft -
+                         ui::proportional::width("Sync apps", ui::menu_list::fontSize);
+        item.value = ui::menu_list::fitted(s_syncMsg, room, status);
+    }
     namespace icons=assets::menu_icons;
-    item.icon=idx==0?icons::kInstall:idx==s_sdCount+1?icons::kTools:icons::kSdCard;
-    if(idx>0 && idx<=s_sdCount && s_catalog->entries[idx-1].native){
-        const auto& entry=s_catalog->entries[idx-1];
-        item.icon=entry.hasIcon&&s_icons?s_icons+(idx-1)*200:icons::kGames;
+    namespace color=ui::icon_motion::color;
+    item.icon=idx==kSyncRow?assets::menu_extra_icons::kSync:idx==kDownloaderRow?icons::kInstall:
+              idx==manageRow()?assets::settings_icons::kDeleteStill:icons::kSdCard;
+    item.spinColor=idx==kSyncRow?color::kBlue:idx==manageRow()?color::kRed:ui::menu_icon_colors::spinColor(item.icon);
+    if(appRow(idx) && s_catalog && s_catalog->entries[idx-kFirstAppRow].native){
+        const auto& entry=s_catalog->entries[idx-kFirstAppRow];
+        item.icon=entry.hasIcon&&s_icons?s_icons+(idx-kFirstAppRow)*200:icons::kGames;
         if(!entry.hasIcon){
             const char* id=entry.identity.id;
             if(!strcmp(id,"pong"))item.icon=icons::kPong;
@@ -434,6 +492,7 @@ ui::ListItem pickerItemFn(int idx, void*) {
             else if(!strcmp(id,"doodle-jump"))item.icon=icons::kJump;
             else if(!strcmp(id,"dumb-flappy-bird"))item.icon=icons::kBird;
         }
+        item.spinColor=ui::menu_icon_colors::spinColor(item.icon);  // Games menu colours; app art turns white.
     }
     return item;
 }
@@ -449,6 +508,7 @@ void applyPickerListLayout() {
 }
 
 void pickerEnter() {
+    s_pickerView = ui::menu_list::State{};
     rescanWidgets();
     Serial.printf("[lua-app] picker: %d installed app(s) + built-in\n", s_sdCount);
     s_needRedraw = true;
@@ -457,24 +517,35 @@ void pickerEnter() {
 
 void pickerExit() {}
 
-// Keep focus on the same app (or built-in action) when an async scan reorders rows.
+// Keep focus on the same app (or built-in row) when an async scan reorders rows.
+// builtinRow: a top row as itself (0 or 1), or -1 for Manage apps at the end.
 int catalogSelection(const custom::Catalog& catalog,const custom::Identity* selected,int builtinRow) {
-    if(!selected)return builtinRow<0?0:int(catalog.count)+builtinRow;
+    if(!selected)return builtinRow>=0?builtinRow:int(catalog.count)+kFirstAppRow;
     for(size_t i=0;i<catalog.count;++i){const auto& id=catalog.entries[i].identity;
         if(id.medium==selected->medium && id.legacy==selected->legacy &&
-           !strcmp(id.origin,selected->origin) && !strcmp(id.id,selected->id))return int(i)+1;
+           !strcmp(id.origin,selected->origin) && !strcmp(id.id,selected->id))return int(i)+kFirstAppRow;
     }
-    return 0;
+    return kSyncRow;
 }
 
 void pickerTick(uint32_t) {
     custom::Result result;
     if(s_catalogWanted && !s_catalogJob && !s_syncJob)rescanWidgets();
     custom::Identity focused;
-    const bool focusedExternal=s_sel>0 && s_sel<=s_sdCount;
-    const int builtinRow=s_sel==0?-1:s_sel-s_sdCount;
-    if(focusedExternal)focused=s_catalog->entries[s_sel-1].identity;
+    const bool focusedExternal=appRow(s_sel) && s_catalog!=nullptr;
+    const int builtinRow=s_sel<kFirstAppRow?s_sel:-1;
+    if(focusedExternal)focused=s_catalog->entries[s_sel-kFirstAppRow].identity;
     if(s_catalogJob && storage::take(s_catalogJob,result,nullptr,s_catalog)){
+        // Games are owned by the dedicated Games menu; hide game-category packages
+        // from Custom Apps to eliminate duplicate entries across menus.
+        size_t kept = 0;
+        for (size_t i = 0; i < s_catalog->count; ++i) {
+            if (!s_catalog->entries[i].isGame) {
+                if (kept != i) s_catalog->entries[kept] = s_catalog->entries[i];
+                ++kept;
+            }
+        }
+        s_catalog->count = kept;
         s_sel=catalogSelection(*s_catalog,focusedExternal?&focused:nullptr,builtinRow);
         s_catalogJob=0;s_sdCount=int(s_catalog->count);
         bool needsIcons=false;for(int i=0;i<s_sdCount;++i)needsIcons|=s_catalog->entries[i].hasIcon;
@@ -506,34 +577,41 @@ void pickerInput(hal::input::InputEvent ev) {
     using ET = hal::input::EventType;
 
     if (ev.type == ET::Scroll && ev.delta != 0) {
-        s_list.totalItems = pickerCount();
-        s_list.selected   = s_sel;
+        s_list.visibleRows = 4;
+        s_list.totalItems  = pickerCount();
+        s_list.selected    = s_sel;
         s_list.scroll(ev.delta);
         if (s_list.selected != s_sel) {
             s_sel = s_list.selected;
-            s_needRedraw = true;
-            hal::display::markAllDirty();
         }
         return;
     }
 
     if (ui::nav::isEnterTap(ev)) {
-        if(s_sel==0){closeAppWork();NavHandler::instance().push(&apps::app_store::app);return;}
-        if (s_sel == s_sdCount + 1) {
+        if(s_sel==kDownloaderRow){closeAppWork();NavHandler::instance().push(&apps::app_store::app);return;}
+        if(s_sel==manageRow()){closeAppWork();NavHandler::instance().push(&apps::custom_apps_settings::app);return;}
+        if (s_sel == kSyncRow) {
             // Queue the existing worker; keep input and presentation responsive.
             runSync();
             s_needRedraw = true;
             hal::display::markAllDirty();
             return;
         }
-        if(s_sel<=0 || s_sel>s_sdCount)return;
+        if(!appRow(s_sel))return;
         closeAppWork();
         s_externalSelected=true;
         {
-            s_selected=s_catalog->entries[s_sel-1].identity;
+            const auto& chosen=s_catalog->entries[s_sel-kFirstAppRow];
+            s_selected=chosen.identity;
+#ifdef ORIGAMI_NATIVE_APPS
+            const bool chosenNative=chosen.native;
+#endif
             showWidgetScreen(&kScreenLoading);
+#ifdef ORIGAMI_NATIVE_APPS
+            s_selectedNative=chosenNative;
+#endif
             s_loadRequested=true;
-            snprintf(s_loadingTitle,sizeof(s_loadingTitle),"%s",s_catalog->entries[s_sel-1].name);
+            snprintf(s_loadingTitle,sizeof(s_loadingTitle),"%s",chosen.name);
         }
         return;
     }
@@ -550,15 +628,9 @@ bool pickerChord() {
 }
 
 void buildPickerScene(ui::scene::Scene& scene, int16_t, int16_t) {
-    // Content bg starts below the status bar so the bar (battery/wifi/clock)
-    // stays visible — same offset as the native app menu. The list area
-    // (kMenuListAreaY) is already below the bar. Sync status sits at the bottom.
+    // Full-panel four-row menu preview (StatusBar::Hidden).
     scene.clear();
-    scene.addRect("bg", {0, kBarH, 280, (int16_t)(240 - kBarH)}, kUiBg);
-    if (s_syncMsg[0]) {
-        scene.addLabel("sync", {0, 222, 280, 14}, s_syncMsg, kUiMuted, kUiBg, 1,
-                       ui::scene::TextAlign::TopCenter);
-    }
+    scene.addRect("bg", {0, 0, 280, 240}, kUiBg);
     applyPickerListLayout();
     s_list.totalItems = pickerCount();
     s_list.selected   = s_sel;
@@ -566,19 +638,24 @@ void buildPickerScene(ui::scene::Scene& scene, int16_t, int16_t) {
                       menu_layout::kMenuListAreaX,
                       menu_layout::kMenuListAreaY,
                       menu_layout::kMenuListAreaW,
-                      menu_layout::kMenuListAreaH - (s_syncMsg[0] ? 16 : 0),
+                      menu_layout::kMenuListAreaH,
                       pickerItemFn, nullptr,
                       kUiSelBg, kUiSelFg, kUiBg, kUiMuted, kUiFg);
 }
 
 void pickerDraw(TFT_eSprite& canvas) {
-    if (!s_needRedraw) return;
+    s_list.totalItems = pickerCount();
+    s_list.selected   = s_sel;
+    if (const auto band = s_pickerView.draw(canvas, s_list, [](int i) { return pickerItemFn(i, nullptr); }, millis(), s_needRedraw)) {
+        hal::display::markDirtyRect(0, band.y0, 280, band.y1 - band.y0);
+    }
     s_needRedraw = false;
-    ui::scene::Scene& scene = ui::scene::scratchScene();
-    buildPickerScene(scene, canvas.width(), canvas.height());
-    scene.render(canvas);
-    NavHandler::instance().invalidateChrome();  // keep the status bar painted on top
-    hal::display::markAllDirty();
+}
+
+AppPresentation pickerPresentation() {
+    return (!app.currentScreen || app.currentScreen == &kScreenPicker)
+        ? AppPresentation{true, true, AppPresentation::StatusBar::Hidden}
+        : AppPresentation{};
 }
 
 const ::scene::Screen kScreenPicker = {
@@ -602,7 +679,7 @@ static void exitWorkflow(){closeAppWork();stopWidget();}
 static const ::scene::Screen* const kScreens[] = {&kScreenPicker, &kScreenLua, &kScreenLoading};
 App app = {"Custom Apps", &kScreenPicker, nullptr, nullptr, exitWorkflow, "lua",
     "src/widgets/app.cpp", kScreens, uint8_t(sizeof(kScreens)/sizeof(kScreens[0])),
-    nullptr, nullptr, nullptr, resumeWorkflow, nullptr, services::vibration::stopWidgetCue};
+    pickerPresentation, nullptr, nullptr, resumeWorkflow, nullptr, services::vibration::stopWidgetCue};
 
 // Entry point for the push-driven launch flow: the ui_task main loop calls this
 // when the server pushes widget_loading, after ensuring this app is on the nav

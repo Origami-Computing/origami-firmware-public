@@ -18,6 +18,7 @@
 
 namespace services { namespace shipping {
 namespace {
+bool s_unlockedThisBoot=false; // written once by bootGate() before other tasks start
 constexpr char partition[]="shipping";
 constexpr uint32_t normal=0x53485000,locked=0x53485001,usbReady=0x53485002;
 constexpr uint32_t debounceMs=150;
@@ -50,6 +51,7 @@ State state() {
     if(result!=ESP_OK) return State::Fault;
     return value==normal?State::Normal:(value==locked || value==usbReady)?State::Locked:State::Fault;
 }
+bool unlockedThisBoot() { return s_unlockedThisBoot; }
 bool bootGate() {
     State s=state();
     if(s==State::Normal || s==State::Unsupported) return false;
@@ -94,7 +96,7 @@ bool bootGate() {
                     manufacturing::markUnlock();
                     Serial.println(phase==usbReady?"[shipping] unlocked=usb-insertion":
                         "[shipping] unlocked=usb-power-on");
-                    return true;
+                    s_unlockedThisBoot=true; return true;
                 }
                 s=State::Fault;
             }
@@ -107,7 +109,7 @@ bool bootGate() {
                     command[used]=0;
                     if(!strcmp(command,"shipping status")) Serial.printf("[shipping] state=%s outputs_off=%u buttons=%u usb=%u tutorial_ready=%u usb_ready=%u\n",name(s),hal::shipping::outputsOff(),in.buttons,in.usb,manufacturing::tutorialReady(),phase==usbReady);
                     if(!strcmp(command,"shipping recover CONFIRM") && save(normal)) {
-                        Serial.println("[shipping] unlocked=usb-recovery"); return true;
+                        Serial.println("[shipping] unlocked=usb-recovery"); s_unlockedThisBoot=true; return true;
                     }
                     used=0;
                 } else if(used<sizeof(command)-1) command[used++]=c;
@@ -129,7 +131,7 @@ bool enter() {
     // Commit before any irreversible rail transition; reset always sees lock.
     if(!save(locked)) return false;
     automation::prepareForBatterySleep(); vibration::stopAll();
-    hal::ble::deinit(); hal::wifi::powerDown(); hal::camera::deinit();
+    hal::ble::shutdownForSleep(false); hal::wifi::powerDown(); hal::camera::deinit();
     hal::audio::deinitMic(); hal::sd::end();
     const bool prepared=hal::shipping::prepare();
     Serial.printf("[shipping] committed outputs_off=%u\n",prepared);

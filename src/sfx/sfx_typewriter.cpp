@@ -21,7 +21,7 @@ constexpr uint32_t kBlipIntervalMs = 56; // Greeting cadence, independent of tex
 bool typewriterOpen(uint32_t sampleRate) {
     if (s_open && hal::audio::txReady() && s_ownedTxGen == hal::audio::txGeneration()) return true;
     s_open = false;
-    if (!hal::audio::configureForPlayback()) return false;
+    if (!hal::audio::ensurePlaybackReady()) return false;
     if (!hal::audio::txBegin(sampleRate)) {
         hal::audio::restoreForUiPlayback();
         return false;
@@ -34,6 +34,7 @@ bool typewriterOpen(uint32_t sampleRate) {
 }
 
 bool typewriterPlayChar(char c, size_t charIndex) {
+    if (scaledVolumeBasisPoints() <= 0) return false;
     if (!s_open) return false;
     if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || (unsigned char)c < 32u) return false;
     const uint32_t now = millis();
@@ -47,7 +48,7 @@ bool typewriterPlayChar(char c, size_t charIndex) {
 
     constexpr int   kFrames       = 128;                // 8 ms @ 16 kHz — shorter blip, less blocking
     constexpr float kDuty         = 0.125f;             // 12.5 % pulse → digital nasal timbre
-    constexpr float kAmp          = 0.90f;              // louder — low-freq needs more drive on small speakers
+    constexpr float kAmp          = 0.55f;              // level-matched to UI SFX (0.45-0.55)
     constexpr int   kReleaseStart = (kFrames * 6) / 10; // last 40 % linear fade
     const float     deviceGain    = (float)scaledVolumeBasisPoints() / 10000.0f;
 
@@ -86,6 +87,7 @@ bool typewriterServiceChar(char c, size_t charIndex) {
         typewriterTeardown();
         return false;
     }
+    if (scaledVolumeBasisPoints() <= 0) return false;
     if ((unsigned char)c <= 32u) return false;
     if (!typewriterOpen()) return false;
     return typewriterPlayChar(c, charIndex);

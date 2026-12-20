@@ -31,7 +31,7 @@ struct SDT {bool remove(const char*){return true;} bool rename(const char*,const
     put('freertos/FreeRTOS.h', '#pragma once\n#define pdMS_TO_TICKS(n) (n)\n#define pdTRUE 1\n')
     put('freertos/semphr.h', '#pragma once\nusing SemaphoreHandle_t=int*; extern bool deny; inline int* xSemaphoreCreateMutex(){static int x;return &x;} inline int xSemaphoreTake(int*,int){return !deny;} inline void xSemaphoreGive(int*){}\n')
     put('hal/hal_bus.h','#pragma once\nnamespace hal {namespace bus {inline bool lockSpi(int){return false;} inline void unlockSpi(){}}}\n')
-    put('hal/hal_sd.h','#pragma once\nnamespace hal {namespace sd {inline bool mounted(){return false;}}}\n')
+    put('hal/hal_sd.h','#pragma once\n#include "SD.h"\nnamespace hal {namespace sd {inline bool mounted(){return false;} inline File openLocked(const char* p,int m=FILE_READ){return SD.open(p,m);} inline bool existsLocked(const char* p){return SD.exists(p);} inline bool mkdirLocked(const char* p){SD.mkdir(p);return true;} inline bool removeLocked(const char* p){return SD.remove(p);} inline bool renameLocked(const char* a,const char* b){return SD.rename(a,b);}}}\n')
     put('test.cpp',r'''
 #include "core/telemetry_queue.h"
 #include <cassert>

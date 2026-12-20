@@ -16,6 +16,7 @@ Result mount(Medium medium);
 // Existing, corrupt or nonblank stores are never erased. Idempotent if mounted.
 Result initializeBlankFlash(Cancel cancel = nullptr);
 Result read(Medium, const char* path, uint8_t* out, size_t capacity, size_t& size);
+Result readPrefix(Medium, const char* path, uint8_t* out, size_t capacity, size_t& outRead, size_t& outTotal);
 Result write(Medium, const char* path, const uint8_t*, size_t, Cancel = nullptr);
 Result mkdir(Medium, const char* path);
 Result remove(Medium, const char* path);

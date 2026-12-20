@@ -47,6 +47,10 @@ inline int mbedtls_sha256_update_ret(mbedtls_sha256_context* c,const unsigned ch
 inline int mbedtls_sha256_finish_ret(mbedtls_sha256_context* c,unsigned char* p){return CC_SHA256_Final(p,c)==1?0:-1;}
 inline int mbedtls_sha256_ret(const unsigned char* p,size_t n,unsigned char* out,int){mbedtls_sha256_context c;
   return mbedtls_sha256_starts_ret(&c,0)||mbedtls_sha256_update_ret(&c,p,n)||mbedtls_sha256_finish_ret(&c,out)?-1:0;}
+inline int mbedtls_sha256_starts(mbedtls_sha256_context* c,int is224){return mbedtls_sha256_starts_ret(c,is224);}
+inline int mbedtls_sha256_update(mbedtls_sha256_context* c,const unsigned char* p,size_t n){return mbedtls_sha256_update_ret(c,p,n);}
+inline int mbedtls_sha256_finish(mbedtls_sha256_context* c,unsigned char* p){return mbedtls_sha256_finish_ret(c,p);}
+inline int mbedtls_sha256(const unsigned char* p,size_t n,unsigned char* out,int is224){return mbedtls_sha256_ret(p,n,out,is224);}
 ''')
     write('hal/hal_sd.h',r'''#pragma once
 #include <stddef.h>
@@ -79,6 +83,9 @@ bool pauseDownload=false,pauseInDownload=false,clearPauseOnRead=false;
 bool noMemory=false,offline=false,blankFlash=false,ioRead=false,ioClose=false,corruptWrite=false;
 int writes=0,failWrite=0,cancelPoint=0,checkpoints=0;
 size_t cut=SIZE_MAX;uint64_t space=1024*1024;
+namespace core { namespace secrets {
+const char* appStoreUrl() { return "https://store.example"; }
+} }
 namespace hal { namespace app_storage {
 std::string key(Medium m,const char* path){return std::to_string(int(m))+":"+path;}
 unsigned blankInits=0;Result initializeBlankFlash(Cancel){++blankInits;if(offline)return Result::Unavailable;blankFlash=false;return Result::Ok;}
@@ -88,6 +95,8 @@ Result mkdir(Medium,const char*){return Result::Ok;}
 Result freeBytes(Medium,uint64_t& n){n=space;return Result::Ok;}
 Result read(Medium m,const char* path,uint8_t* out,size_t cap,size_t& n){n=0;if(ioRead)return Result::Io;auto it=files.find(key(m,path));if(it==files.end())return Result::Missing;
  if(it->second.size()>cap)return Result::TooLarge;n=it->second.size();memcpy(out,it->second.data(),n);return Result::Ok;}
+Result readPrefix(Medium m,const char* path,uint8_t* out,size_t cap,size_t& outRead,size_t& outTotal){outRead=0;outTotal=0;if(ioRead)return Result::Io;auto it=files.find(key(m,path));if(it==files.end())return Result::Missing;
+ outTotal=it->second.size();outRead=std::min(cap,outTotal);if(outRead)memcpy(out,it->second.data(),outRead);return Result::Ok;}
 Result write(Medium m,const char* path,const uint8_t* in,size_t n,Cancel cancel){if(cancel&&cancel())return Result::Cancelled;
  ++writes;auto& bytes=files[key(m,path)];size_t actual=writes==failWrite?std::min(n,cut):n;bytes.assign(in,in+actual);
  if(corruptWrite&&actual)bytes.back()^=1;
@@ -325,6 +334,30 @@ int main(){
  assert(command("apps status 42345678").find("receiving ok")!=std::string::npos);
  tooling::serviceCustomAppCommands(30101);
  assert(command("apps status 42345678").find("complete cancelled")!=std::string::npos);
+ // Flash-only catalog & monotonic revision invalidation contract.
+ enumerateCatalog=true;
+ Identity sdOnly;sdOnly.medium=Medium::Sd;strcpy(sdOnly.id,"sd-only-app");
+ Package sdPkg;assert(pack("sd-only-app","SD Only","1","return {}",9,nullptr,0,sdPkg)==Result::Ok);
+ const uint32_t rev0=catalogRevision();
+ assert(install(sdOnly,sdPkg.bytes,sdPkg.size)==Result::Ok);
+ const uint32_t rev1=catalogRevision();assert(rev1>rev0);
+ Catalog flashCat;hal::app_storage::flashStore=true;
+ assert(catalogFlash(flashCat)==Result::Ok);
+ assert(catalogRevision()==rev1);
+ for(size_t i=0;i<flashCat.count;++i)assert(flashCat.entries[i].identity.medium==Medium::Flash && strcmp(flashCat.entries[i].identity.id,"sd-only-app"));
+ ticket=jobs::request(jobs::Operation::FlashCatalog);assert(ticket);jobs::process(nullptr);
+ Catalog workerFlashCat;assert(jobs::take(ticket,result,nullptr,&workerFlashCat)&&result==Result::Ok);
+ for(size_t i=0;i<workerFlashCat.count;++i)assert(workerFlashCat.entries[i].identity.medium==Medium::Flash);
+ // Legacy partition tables without a flash store fall back to SD.
+ hal::app_storage::flashStore=false;
+ Catalog legacyCat;assert(catalogFlash(legacyCat)==Result::Ok);
+ bool sawSdOnly=false;for(size_t i=0;i<legacyCat.count;++i)if(!strcmp(legacyCat.entries[i].identity.id,"sd-only-app"))sawSdOnly=true;
+ assert(sawSdOnly);
+ hal::app_storage::flashStore=true;
+ assert(uninstall(sdOnly)==Result::Ok);
+ assert(catalogRevision()>rev1);
+ enumerateCatalog=false;
+ puts("PASS flash-only catalog and monotonic catalogRevision invalidation");
  puts("PASS production USB adapter: chunk replay, install, receipt replay, export and cooperative cancellation");
  puts("PASS actual worker jobs: Lua syntax-only validation, single admission, completion ownership, cancellation and concurrent handoff");
  puts("PASS production app store: framing, hashes, every interrupted write byte, fallback repair, cancellation, capacity, snapshots, namespaces and saved-data preservation");

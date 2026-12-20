@@ -30,6 +30,7 @@
 #include "ui/pixel_dialogue_frame.h"
 #include "assets/kami_dialogue.h"
 #include "ui/kami_dialogue.h"
+#include "ui/kami_eye_renderer.h"
 
 namespace apps {
 namespace morning_routine {
@@ -193,6 +194,23 @@ void drawScene(TFT_eSprite& canvas,
   auto& scene = ui::scene::scratchScene();
   builder(scene, canvas.width(), canvas.height());
   scene.render(canvas);
+  if (builder != buildRecordingScene && ui::eyeRenderer() != &ui::defaultEyeRenderer()) {
+    const auto p = ui::reflection::layout(canvas.width(), canvas.height());
+    ui::EyeRenderState st{};
+    st.mode       = ui::EyeMode::Avatar;
+    st.renderPath = ui::EyeRenderPath::Framebuffer;
+    st.flags      = ui::kEyeFlagComposite;
+    st.bgColor    = 0xF945;
+    st.screenW    = canvas.width();
+    st.screenH    = canvas.height();
+    st.regionX    = (int16_t)p.eyes.x;
+    st.regionY    = (int16_t)p.eyes.y;
+    st.regionW    = (int16_t)p.eyes.w;
+    st.regionH    = (int16_t)p.eyes.h;
+    st.elapsedMs  = millis();
+    st.surface    = &canvas;
+    (void)ui::eyeRenderer()->render(st);
+  }
   // Scaled expression frames may include white padding above the content band.
   NavHandler::instance().invalidateChrome();
   hal::display::markAllDirty();

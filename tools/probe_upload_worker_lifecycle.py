@@ -69,36 +69,14 @@ class UploadQueue {public:
  void workerLoop();bool startWorker();bool stopWorkerForVoice(uint32_t);
 };
 '''
-if not args.source_ref:
-    code = code.replace('#include <cassert>', '#include <cassert>\n#include <atomic>\n#include <thread>\n#include <mutex>\n#include <chrono>')
-    # Current admission returns an outcome and backs off low-memory deferrals
-    # with the production policy header (pure; no hardware dependencies).
-    code = code.replace('namespace upload_queue_policy {bool deadlinePending(uint32_t now,uint32_t deadline){return deadline&&int32_t(now-deadline)<0;}}',
-                        '#include "upload_queue_policy.h"')
-    code = code.replace('bool (*m_networkAcquire)(uint32_t)=nullptr;',
-                        'enum class NetworkAdmission:uint8_t{Acquired,Busy,LowMemory};\n NetworkAdmission (*m_networkAcquire)(uint32_t)=nullptr;uint8_t m_lowMemoryDeferrals=0;')
-    code = code.replace('unsigned now=0,staleNotifications=0,releases=0;', 'std::atomic<unsigned> now{0}; unsigned staleNotifications=0,releases=0; bool spawnFails=false; std::atomic<bool> publicationWait{false};')
-    code = code.replace('bool alive=true;', 'std::atomic<bool> alive{true};')
-    code = code.replace('task={};','task.alive=true;')
-    code = code.replace('invoke(duringSpawn);return &task;', 'invoke(duringSpawn);return spawnFails?nullptr:&task;')
-    code = code.replace('void vTaskDelay(uint32_t n){now+=n;}', 'void vTaskDelay(uint32_t n){now+=n;publicationWait=true;std::this_thread::sleep_for(std::chrono::milliseconds(1));}')
-    code = code.replace('class UploadQueue {public:', '''using portMUX_TYPE=std::mutex;
-#define portENTER_CRITICAL(p) (p)->lock()
-#define portEXIT_CRITICAL(p) (p)->unlock()
-class UploadQueue {public:
- enum class WorkerPhase {Idle,Starting,Running,Retiring};
- mutable portMUX_TYPE m_workerMux; WorkerPhase m_workerPhase=WorkerPhase::Idle;
- unsigned m_notifications=0;
- bool workerRunning() const;void notifyWorker();void retireWorker();void requestStopForVoice();''')
-    code = code.replace('bool m_initialized=true,m_uploadPaused=false,m_workerStop=false,m_networkHeld=false;', 'bool m_initialized=true,m_networkHeld=false; std::atomic<bool> m_uploadPaused{false},m_workerStop{false};')
-    code += '\n'.join(method(marker) for marker in ('bool UploadQueue::workerRunning(', 'void UploadQueue::notifyWorker(', 'void UploadQueue::retireWorker(', 'void UploadQueue::requestStopForVoice('))
-code += '\n'.join(method(marker) for marker in (
-    'void UploadQueue::workerTaskTrampoline(',
-    'void UploadQueue::workerLoop(',
-    'bool UploadQueue::startWorker(',
-    'bool UploadQueue::stopWorkerForVoice(',
-))
-code += r'''
+if args.source_ref:
+    code += '\n'.join(method(marker) for marker in (
+        'void UploadQueue::workerTaskTrampoline(',
+        'void UploadQueue::workerLoop(',
+        'bool UploadQueue::startWorker(',
+        'bool UploadQueue::stopWorkerForVoice(',
+    ))
+    code += r'''
 void reset(){task={};now=staleNotifications=releases=0;current=nullptr;duringSpawn=beforeNotify=nullptr;}
 void run(UploadQueue& q){current=&task;q.workerLoop();}
 void lease(UploadQueue& q){q.m_networkAcquire=[](uint32_t){return true;};q.m_networkRelease=[](){++releases;};}
@@ -123,66 +101,193 @@ int main(){
  puts("REPRODUCED: stop copies handle, worker exits, then notification uses deleted handle");
 }
 '''
-if not args.source_ref:
-    code = code[:code.index('void reset(){')] + r'''
-void reset(){task.alive=true;now=0;staleNotifications=releases=0;current=nullptr;duringSpawn=beforeNotify=nullptr;spawnFails=false;publicationWait=false;}
-void run(UploadQueue& q){current=&task;q.workerLoop();}
-void lease(UploadQueue& q){q.m_networkAcquire=[](uint32_t){return UploadQueue::NetworkAdmission::Acquired;};q.m_networkRelease=[](){++releases;};}
-int main(){
- reset();UploadQueue first;lease(first);std::thread worker;
- duringSpawn=[&]{worker=std::thread([&]{run(first);});while(!publicationWait)std::this_thread::yield();assert(task.alive&&first.workerRunning());};
- assert(first.startWorker());worker.join();
- assert(!first.workerRunning()&&!task.alive&&!staleNotifications&&releases==1);
- puts("PASS early worker waits for handle publication");
+else:
+    code = r'''
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <mutex>
+#include <thread>
+using TaskHandle_t = void*;
+using TickType_t = uint32_t;
+#define pdMS_TO_TICKS(x) (x)
+struct { void println(const char*) {} template<class... A> void printf(const char*, A...) {} } Serial;
+std::atomic<uint32_t> now{1000};
+std::atomic<unsigned> wakes{0}, releases{0}, processCalls{0}, bgScopes{0};
+thread_local bool isActor = false;
+uint32_t millis() { return now.load(); }
+void vTaskDelay(uint32_t n) { now.fetch_add(n); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+TaskHandle_t xTaskGetCurrentTaskHandle() { static int tok = 0; return &tok; }
+namespace core { namespace watchdog { inline void feed() {} } }
+namespace hal { namespace wifi { inline bool connected() { return true; } } }
+namespace upload_queue_policy {
+constexpr uint8_t kLowMemoryDeferralSteps = 5;
+inline uint32_t lowMemoryAdmissionDelayMs(uint8_t step) {
+    static constexpr uint32_t kDelays[] = {2000u, 4000u, 8000u, 16000u, 32000u, 60000u};
+    return kDelays[step < 6 ? step : 5];
+}
+}
+namespace services {
+namespace net_actor {
+inline void wake() { wakes.fetch_add(1); }
+inline bool isActorTask() { return isActor; }
+}
+namespace agent_coordination {
+struct BackgroundIoScope {
+    BackgroundIoScope() { bgScopes.fetch_add(1); }
+    ~BackgroundIoScope() { bgScopes.fetch_sub(1); }
+};
+}
+}
+using portMUX_TYPE = std::mutex;
+#define portENTER_CRITICAL(p) (p)->lock()
+#define portEXIT_CRITICAL(p) (p)->unlock()
 
- reset();UploadQueue second;lease(second);bool stopped=true;
- duringSpawn=[&]{stopped=second.stopWorkerForVoice(0);};
- assert(second.startWorker());assert(!stopped&&second.workerRunning()&&!second.m_uploadPaused);
- run(second);assert(releases==1);
- puts("PASS stop during creation times out honestly and preserves resume policy");
+class UploadQueue {
+public:
+    enum class NetworkAdmission { Acquired, Busy, LowMemory };
+    enum class WorkerPhase { Idle, Starting, Running, Retiring };
+    mutable portMUX_TYPE m_workerMux;
+    WorkerPhase m_workerPhase = WorkerPhase::Idle;
+    bool m_initialized = true;
+    std::atomic<bool> m_uploadPaused{false};
+    std::atomic<bool> m_workerStop{false};
+    bool m_networkHeld = false;
+    TaskHandle_t m_worker = nullptr;
+    uint32_t m_nextWorkerStartAt = 0;
+    uint8_t m_lowMemoryDeferrals = 0;
+    bool workReady = true;
+    std::function<NetworkAdmission(uint32_t)> m_networkAcquire;
+    std::function<void()> m_networkRelease;
+    std::function<bool()> onProcess;
+    bool hasWorkReady() { return workReady && !m_uploadPaused && !workerRunning(); }
+    bool processOnePending() {
+        processCalls.fetch_add(1);
+        return onProcess ? onProcess() : true;
+    }
+    bool stepUpload();
+    bool workerRunning() const;
+    void notifyWorker();
+    void retireWorker();
+    void requestStopForVoice();
+    bool stopWorkerForVoice(uint32_t timeoutMs);
+    bool resumeWorker();
+};
+''' + '\n'.join(method(marker) for marker in (
+        'bool UploadQueue::stepUpload(',
+        'bool UploadQueue::workerRunning(',
+        'void UploadQueue::notifyWorker(',
+        'void UploadQueue::retireWorker(',
+        'void UploadQueue::requestStopForVoice(',
+        'bool UploadQueue::stopWorkerForVoice(',
+        'bool UploadQueue::resumeWorker(',
+    )) + r'''
+void resetGlobals() { now = 1000; wakes = 0; releases = 0; processCalls = 0; bgScopes = 0; }
+void attachLease(UploadQueue& q) {
+    q.m_networkAcquire = [](uint32_t) { return UploadQueue::NetworkAdmission::Acquired; };
+    q.m_networkRelease = []() { releases.fetch_add(1); };
+}
 
- reset();UploadQueue third;lease(third);assert(third.startWorker());
- beforeNotify=[&]{worker=std::thread([&]{run(third);});for(;;){std::lock_guard<std::mutex> lock(third.m_workerMux);if(third.m_workerPhase==UploadQueue::WorkerPhase::Retiring)break;}assert(task.alive);};
- assert(third.stopWorkerForVoice(1000));worker.join();
- assert(!staleNotifications&&!task.alive&&releases==1);
- puts("PASS retirement waits for outstanding notification before deleting task");
+int main() {
+    // 1. Concurrent stopWorkerForVoice waits for active stepUpload to retire and release lease.
+    {
+        resetGlobals();
+        UploadQueue q; attachLease(q);
+        std::atomic<bool> inProcess{false}, allowFinish{false};
+        q.onProcess = [&]() {
+            inProcess = true;
+            while (!allowFinish.load() && !q.m_workerStop.load()) {
+                std::this_thread::yield();
+            }
+            return true;
+        };
+        std::thread actor([&]() { isActor = true; assert(q.stepUpload()); isActor = false; });
+        while (!inProcess.load()) std::this_thread::yield();
+        assert(q.workerRunning());
+        assert(q.stopWorkerForVoice(1000));
+        actor.join();
+        assert(!q.workerRunning() && releases == 1 && processCalls == 1 && bgScopes == 0 && wakes > 0);
+        puts("PASS concurrent stop waits for single-actor stepUpload retirement and lease release");
+    }
 
- reset();UploadQueue fourth;lease(fourth);spawnFails=true;
- assert(!fourth.startWorker()&&!fourth.workerRunning()&&releases==1);
- spawnFails=false;now=6000;assert(fourth.startWorker());run(fourth);assert(releases==2);
- puts("PASS spawn failure releases once and permits later retry");
+    // 2. Stop during Starting with zero timeout times out honestly and preserves resume policy.
+    {
+        resetGlobals();
+        UploadQueue q; attachLease(q);
+        bool stopped = true;
+        q.m_networkAcquire = [&](uint32_t) {
+            assert(q.workerRunning());
+            stopped = q.stopWorkerForVoice(0);
+            return UploadQueue::NetworkAdmission::Acquired;
+        };
+        assert(q.stepUpload());
+        assert(!stopped && !q.workerRunning() && !q.m_uploadPaused && releases == 1 && processCalls == 1);
+        puts("PASS stop during Starting times out honestly and preserves resume policy");
+    }
 
- reset();UploadQueue fifth;lease(fifth);
- fifth.m_networkAcquire=[](uint32_t){return UploadQueue::NetworkAdmission::Busy;};
- assert(!fifth.startWorker()&&!fifth.workerRunning()&&releases==0);
- assert(fifth.stopWorkerForVoice(0)&&fifth.m_uploadPaused);
- assert(!fifth.startWorker());
- puts("PASS rejected network admission and idle pause leave no worker");
+    // 3. Pause requested while acquiring network aborts before processOnePending and releases once.
+    {
+        resetGlobals();
+        UploadQueue q; attachLease(q);
+        q.m_networkAcquire = [&](uint32_t) {
+            q.requestStopForVoice();
+            return UploadQueue::NetworkAdmission::Acquired;
+        };
+        assert(!q.stepUpload());
+        assert(!q.workerRunning() && q.m_uploadPaused && releases == 1 && processCalls == 0 && bgScopes == 0);
+        puts("PASS pause during admission skips upload and releases lease once");
+    }
 
- reset();UploadQueue sixth;lease(sixth);
- duringSpawn=nullptr;
- // Check admission before task creation, while network acquisition still owns it.
- static UploadQueue* admitting=nullptr;admitting=&sixth;
- sixth.m_networkAcquire=[](uint32_t){assert(admitting->workerRunning());assert(!admitting->stopWorkerForVoice(0));return UploadQueue::NetworkAdmission::Acquired;};
- assert(sixth.startWorker());run(sixth);assert(releases==1);
- puts("PASS network acquisition is visible to stop before a task exists");
+    // 4. Busy and LowMemory admission rejections defer cleanly without releasing unheld lease.
+    {
+        resetGlobals();
+        UploadQueue q; attachLease(q);
+        q.m_networkAcquire = [](uint32_t) { return UploadQueue::NetworkAdmission::Busy; };
+        assert(!q.stepUpload());
+        assert(!q.workerRunning() && releases == 0 && q.m_nextWorkerStartAt == 3000u && q.m_lowMemoryDeferrals == 0);
 
- reset();UploadQueue seventh;lease(seventh);
- seventh.m_networkAcquire=[](uint32_t){return UploadQueue::NetworkAdmission::LowMemory;};
- const unsigned expected[]={2000,4000,8000,16000,32000,60000,60000};
- for(unsigned delay:expected){
-  assert(!seventh.startWorker()&&!seventh.workerRunning()&&releases==0);
-  assert(seventh.m_nextWorkerStartAt==now+delay);
-  assert(!seventh.startWorker());  // Deadline still pending; no admission attempt.
-  now=now+delay;
- }
- lease(seventh);assert(seventh.startWorker()&&seventh.m_lowMemoryDeferrals==0);run(seventh);assert(releases==1);
- puts("PASS low-memory admission backs off 2-32 s then 60 s, leaves no worker, resets after admission");
+        q.m_networkAcquire = [](uint32_t) { return UploadQueue::NetworkAdmission::LowMemory; };
+        assert(!q.stepUpload());
+        assert(!q.workerRunning() && releases == 0 && q.m_nextWorkerStartAt == 3000u && q.m_lowMemoryDeferrals == 1);
+        assert(!q.stepUpload());
+        assert(q.m_nextWorkerStartAt == 5000u && q.m_lowMemoryDeferrals == 2);
+        puts("PASS Busy/LowMemory admission deferral backoff and zero spurious release");
+    }
+
+    // 5. Idle stop pauses future steps; resumeWorker clears pause and wakes actor.
+    {
+        resetGlobals();
+        UploadQueue q; attachLease(q);
+        assert(q.stopWorkerForVoice(0) && q.m_uploadPaused);
+        assert(!q.stepUpload() && processCalls == 0);
+        assert(q.resumeWorker() && !q.m_uploadPaused && !q.m_workerStop);
+        assert(q.stepUpload() && processCalls == 1 && releases == 1);
+        puts("PASS idle pause blocks stepUpload and resumeWorker restores execution");
+    }
+
+    // 6. Calling stopWorkerForVoice from the actor task itself never deadlocks.
+    {
+        resetGlobals();
+        UploadQueue q; attachLease(q);
+        bool selfStopResult = true;
+        q.onProcess = [&]() {
+            selfStopResult = q.stopWorkerForVoice(500);
+            return true;
+        };
+        isActor = true;
+        assert(q.stepUpload());
+        isActor = false;
+        assert(!selfStopResult && !q.workerRunning() && releases == 1);
+        puts("PASS actor self-stop returns without deadlock and retires cleanly");
+    }
 }
 '''
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory)
     (path / 'probe.cpp').write_text(code)
-    subprocess.run(['c++', '-std=c++14', '-pthread', '-I', str(ROOT / 'include'), '-fsanitize='+('thread' if args.thread_sanitizer else 'address,undefined'),
+    subprocess.run(['c++', '-std=c++14', '-pthread', '-fsanitize='+('thread' if args.thread_sanitizer else 'address,undefined'),
                     str(path / 'probe.cpp'), '-o', str(path / 'probe')], check=True)
     subprocess.run([str(path / 'probe')], check=True, timeout=30)

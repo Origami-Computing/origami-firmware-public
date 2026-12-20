@@ -54,8 +54,15 @@ int l_log(lua_State *L) {
     Serial.printf("[widget] %s\n", text);
     return 0;
 }
+int l_millis(lua_State *L) {
+    checkKamiExecution(L);
+    lua_pushinteger(L, (lua_Integer)millis());
+    return 1;
+}
+
 const luaL_Reg kRootFns[] = {
     {"log", l_log},
+    {"millis", l_millis},
     {nullptr, nullptr},
 };
 const api::Namespace kRootNamespace{"", kRootFns, nullptr, nullptr};

@@ -16,6 +16,9 @@ struct Preferences {
  void end(){}
 };
 namespace core {namespace store {
+ bool namespaceExists(const char*){return readOk;}
+ unsigned getU32Ro(const char*,const char* key,unsigned fallback){if(!readOk)return fallback;auto i=values.find(key);return i==values.end()?fallback:i->second;}
+ bool getBoolRo(const char* ns,const char* key,bool fallback){return getU32Ro(ns,key,fallback);}
  bool putU32(const char*,const char* key,unsigned value){++writes;if(!writeOk)return false;values[key]=value;return true;}
  bool putBool(const char* ns,const char* key,bool value){return putU32(ns,key,value);}
 }}
@@ -33,6 +36,7 @@ int main(){
   if(page==19||page==20)expected=18;
   if(page==23)expected=22;if(page==27)expected=25;
   if(page==30||page==31||page==43||page==143)expected=40;
+  if(page>=50&&page<=52)expected=0;
   if(page==142)expected=120;
   if(page>=129&&page<=134)expected=128;if(page==124)expected=123;
   assert(p.page==expected&&p.completed==done&&p.interest==interest&&p.account==account&&p.joinWifi==wifi);
@@ -56,6 +60,7 @@ int main(){
  assert(!save(44,false)&&!save(0,false,3));
 }
 '''
+(ROOT/'.cache').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=ROOT/'.cache') as d:
  p=Path(d);(p/'test.cpp').write_text(code);(p/'Preferences.h').write_text('#pragma once\n')
  compiler=shlex.split(os.environ.get('CXX','c++'))

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app.h"
+#include "services/phone_link.h"
 
 namespace apps { namespace tutorial {
 extern App app;
@@ -28,6 +29,10 @@ bool phoneFinish();                  // play the outro, then home; completes onb
 bool phoneSetupDone();
 bool phoneSetupVisible();            // setup is on screen (not its agent/camera child)
 bool phoneSetupActive();             // onboarding (not Settings Wi-Fi reuse) is mounted
+const char* phoneSetupPhase();       // "waiting_phone" | "leap_idle" | "controls" | "photo" | "done"
+const char* phoneCoveredBy();        // "none" | "menu" | "camera" | "agent"
+const char* phoneLesson();           // current lesson name | "done" | "none"
+services::phone_link::SyncOutcome phoneSync(const char* phase, bool completed, const char* lesson = nullptr);
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 // Developer-only controls for repeatable first-boot and persistence checks.
 bool restartForTesting();

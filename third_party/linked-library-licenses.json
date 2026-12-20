@@ -1,5 +1,5 @@
 {
- "scope": "ESP32-S3 n16r8 production link-map archive inventory (includes linker inputs whose sections may be discarded)",
+ "scope": "ESP32-S3 n16r8 production link-map archive inventory (Hybrid ESP-IDF 5.4.2 + Arduino 3.2.1 via pioarduino 54.03.21-2)",
  "idf_commit": "38eeba213aa695aabfd6d89aa9f5078dbe5a94c3",
  "libraries": [
   {
@@ -263,6 +263,16 @@
    ]
   },
   {
+   "archive": "libc_speech_features.a",
+   "component": "ESP-SR c_speech_features",
+   "license_classification": "MIT",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libcoexist.a",
    "component": "Wi-Fi binary libraries",
    "license_classification": "Apache-2.0; source not supplied for vendor radio implementation",
@@ -323,6 +333,26 @@
    ]
   },
   {
+   "archive": "libesp_app_format.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_coex.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libesp_common.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
@@ -340,6 +370,95 @@
    "additional_notices": [
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
     "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_gpio.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_i2c.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_i2s.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_rmt.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_spi.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_tsens.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_uart.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_driver_usb_serial_jtag.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_elf_loader.a",
+   "component": "Espressif esp-iot-solution elf_loader 2.1.0 (cc06c1c3)",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "lib/esp_elf_loader/license.txt",
+   "additional_notices": [
+    "lib/esp_elf_loader/UPSTREAM.md"
    ]
   },
   {
@@ -393,9 +512,36 @@
    ]
   },
   {
+   "archive": "libesp_mm.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libesp_netif.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_new_jpeg.a",
+   "component": "esp_new_jpeg 1.0.2",
+   "license_classification": "ESPRESSIF MIT; use on Espressif products",
+   "primary_notice": "lib/esp_new_jpeg/LICENSE",
+   "additional_notices": []
+  },
+  {
+   "archive": "libesp_partition.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
    "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
    "additional_notices": [
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
@@ -423,6 +569,16 @@
    ]
   },
   {
+   "archive": "libesp_psram.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libesp_ringbuf.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
@@ -436,6 +592,16 @@
    "archive": "libesp_rom.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libesp_security.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
    "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
    "additional_notices": [
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
@@ -463,6 +629,16 @@
    ]
   },
   {
+   "archive": "libesp_vfs_console.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libesp_wifi.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
@@ -483,10 +659,60 @@
    ]
   },
   {
+   "archive": "libespressif__esp32-camera.a",
+   "component": "ESP-IDF Managed Component",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libespressif__esp_diagnostics.a",
+   "component": "ESP-IDF Managed Component",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libespressif__network_provisioning.a",
+   "component": "ESP-IDF Managed Component",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libfatfs.a",
    "component": "FatFS",
    "license_classification": "ChaN permissive notice",
    "primary_notice": "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libframework-arduinoespressif32-src.a",
+   "component": "Arduino-ESP32 3.2.1",
+   "license_classification": "LGPL-2.1-or-later with per-file permissive exceptions",
+   "primary_notice": "third_party/licenses/Arduino-ESP32/LICENSE.md",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libframework-arduinoespressif32.a",
+   "component": "Arduino-ESP32 3.2.1",
+   "license_classification": "LGPL-2.1-or-later with per-file permissive exceptions",
+   "primary_notice": "third_party/licenses/Arduino-ESP32/LICENSE.md",
    "additional_notices": [
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
     "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
@@ -513,6 +739,16 @@
    ]
   },
   {
+   "archive": "libggwave.a",
+   "component": "ggwave 0.4.3 (060aec73), with bundled Reed-Solomon codec",
+   "license_classification": "MIT",
+   "primary_notice": "lib/ggwave/LICENSE",
+   "additional_notices": [
+    "lib/ggwave/src/reed-solomon/LICENSE",
+    "lib/ggwave/README.origami.md"
+   ]
+  },
+  {
    "archive": "libhal.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
@@ -528,6 +764,27 @@
    "license_classification": "Apache-2.0; source/header exceptions retained",
    "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
    "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libhttp_parser.a",
+   "component": "ESP-IDF http_parser",
+   "license_classification": "MIT",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libjoltwallet__littlefs.a",
+   "component": "ESP-IDF Managed Component (LittleFS)",
+   "license_classification": "Apache-2.0 / BSD-3-Clause",
+   "primary_notice": "third_party/licenses/LittleFS-core/LICENSE.md",
+   "additional_notices": [
+    "third_party/licenses/LittleFS-port/LICENSE",
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
     "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
    ]
@@ -593,6 +850,16 @@
    ]
   },
   {
+   "archive": "libmbedtls.a",
+   "component": "Mbed TLS 3.6.x (ESP-IDF 5.4.2)",
+   "license_classification": "Apache-2.0",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libmbedtls_2.a",
    "component": "MbedTLS",
    "license_classification": "Apache-2.0 (selected dual-license option)",
@@ -646,6 +913,16 @@
    "archive": "libnvs_flash.a",
    "component": "ESP-IDF platform",
    "license_classification": "Apache-2.0; source/header exceptions retained",
+   "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
+   "archive": "libnvs_sec_provider.a",
+   "component": "ESP-IDF",
+   "license_classification": "Apache-2.0",
    "primary_notice": "third_party/licenses/ESP-IDF/LICENSE",
    "additional_notices": [
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
@@ -831,32 +1108,7 @@
     "third_party/licenses/SDK-HEADER-NOTICES.txt",
     "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
    ]
-  },
-  {
-   "archive": "libesp_new_jpeg.a",
-   "component": "esp_new_jpeg 1.0.2",
-   "license_classification": "ESPRESSIF MIT; use on Espressif products",
-   "primary_notice": "lib/esp_new_jpeg/LICENSE",
-   "additional_notices": []
-  },
-  {
-   "archive": "libesp_elf_loader.a",
-   "component": "Espressif esp-iot-solution elf_loader 2.1.0 (cc06c1c3)",
-   "license_classification": "Apache-2.0",
-   "primary_notice": "lib/esp_elf_loader/license.txt",
-   "additional_notices": [
-    "lib/esp_elf_loader/UPSTREAM.md"
-   ]
-  },
-  {
-   "archive": "libggwave.a",
-   "component": "ggwave 0.4.3 (060aec73), with bundled Reed-Solomon codec",
-   "license_classification": "MIT",
-   "primary_notice": "lib/ggwave/LICENSE",
-   "additional_notices": [
-    "lib/ggwave/src/reed-solomon/LICENSE",
-    "lib/ggwave/README.origami.md"
-   ]
   }
- ]
+ ],
+ "idf_version": "5.4.2"
 }

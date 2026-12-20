@@ -1,6 +1,6 @@
 #include "services/ggwave_receiver.h"
 #include "hal/hal_encoder_trace.h"
-#if defined(KAMI_GAMES) && KAMI_GAMES
+#if defined(KAMI_GAMES) && KAMI_GAMES && !defined(KAMI_KAPP_GAMES_ONLY)
 #include "apps/tennis_app.h"
 #include "apps/bowling_app.h"
 #include "apps/golf_app.h"
@@ -12,6 +12,7 @@
 #include "hal/audio_retirement.h"
 #include "tooling/dev_serial_input.h"
 #include "tooling/custom_app_commands.h"
+#include "services/kapp_abi.h"
 #include "hal/app_storage.h"
 
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -46,6 +47,7 @@
 #include "apps/factory_test_app.h"
 #include "services/manufacturing_access.h"
 #include "core/release_policy.h"
+#include "core/device_agent_text.h"
 #include "services/factory_test.h"
 #include "services/manufacturing.h"
 #include "services/device_handoff.h"
@@ -56,16 +58,21 @@
 #include "services/alarms.h"
 #include "core/store.h"
 #include "core/board_time.h"
+#include "core/board_bringup.h"
 #ifdef MENU_APP
 #include "apps/cine_camera_app.h"
 #include "apps/media_adoption_app.h"
+#if !defined(KAMI_KAPP_GAMES_ONLY)
 #include "apps/doodle_jump_app.h"
 #include "apps/trex_app.h"
 #include "apps/dumb_flappy_bird_app.h"
+#endif
 #include "apps/hardware_test_app.h"
 #include "services/doodle_controls.h"
 #include "apps/morning_routine_app.h"
 #include "apps/pomodoro_app.h"
+#include "apps/stopwatch_app.h"
+#include "services/stopwatch.h"
 #include "apps/agent_app.h"
 #include "apps/voice_recorder_app.h"
 #include "core/recording_waveform.h"
@@ -101,8 +108,14 @@
 #include "services/device_fs.h"
 #include "services/media_delete.h"
 #include "services/net_poll.h"
+#include "services/net_actor.h"
+#include "services/outbox.h"
+#include "services/storage_actor.h"
+#include "services/sys_hw.h"
+#include "core/store.h"
 #include "core/telemetry.h"
 #include "apps/agent/agent_flow.h"
+#include "apps/agent/agent_render.h"
 #include "services/agent_transport.h"
 #include "core/power_button.h"
 #include "ui/automation_alert.h"
@@ -123,6 +136,7 @@
 #include "hal/hal_imu.h"
 #include "services/motion.h"
 #include "hal/hal_power.h"
+#include "hal/sleep_pins.h"
 #include "hal/fuel_gauge_workaround.h"
 #include "hal/hal_sd.h"
 #include "hal/hal_tasks.h"
@@ -130,6 +144,8 @@
 #include "services/wifi_qr_session.h"
 #include "hal/hal_wifi.h"
 #include "hal/hal_ble.h"
+#include "services/phone_link.h"
+#include "services/video_hotspot.h"
 #include "nav_handler.h"
 #include "config/ui_layout.h"
 #include "services/account_info.h"
@@ -185,6 +201,9 @@ struct SdUploadState {
   uint32_t expectedCrc = 0;
   uint32_t crc = 0xFFFFFFFFu;
   File file;
+  bool generate = false;     // sdgen: bytes come from a seeded generator, not Serial
+  uint32_t seed = 0;
+  uint32_t startedMs = 0;
 };
 
 static SdUploadState s_sdUpload;
@@ -248,6 +267,11 @@ static void printHelp() {
   Serial.println("  menu               scroll once from Eyes into menu");
   Serial.println("  morning open|test|status  open settings / preview wake-up / inspect state");
   Serial.println("  phone connect      open Settings > Connect to app (phone pairing visit)");
+  Serial.println("  ble status|start|stop|clear-bonds|visit-test  inspect/cycle/unbond permanent BT/NimBLE controller");
+  Serial.println("  ble tune on|off    Kami Link 2M PHY/DLE/15 ms request for the next connection");
+  Serial.println("  ble link           print negotiated Kami Link PHY/data length/interval/MTU");
+  Serial.println("  coex [ble-wifi on|off|keep-ble on|off|adv qa1931|default]  BLE+Wi-Fi switches/status");
+  Serial.println("  net probe on|off|now  backend /health usability probe");
 #ifdef MENU_APP
   Serial.println("  morning routine     open the quote/reflection flow directly");
   Serial.println("  morning quote retry|seed|status  fetch, seed, or inspect today's quote");
@@ -290,73 +314,85 @@ static void printHelp() {
   Serial.println("  battery soc 100          anchor host estimate to a KNOWN charge, 0..100%");
   Serial.println("  battery reset            re-seed HOST estimate from voltage; no gauge writes");
   Serial.println("  battery watch on|off     print raw/corrected telemetry at 1 Hz");
-  Serial.println("  battery history          dump last 10 minutes (RAM; lost on reset)");
-  Serial.println("  mic test           capture and measure two seconds of raw microphone audio");
-  Serial.println("  mic settings       show live WAV-recorder microphone tuning");
-  Serial.println("  mic gain X         set digital gain 0.00..4.00x");
-  Serial.println("  mic hpf off|HZ     set high-pass filter off or 20..500 Hz");
-  Serial.println("  mic limiter off|DB set hard limiter ceiling -20..0 dBFS");
-  Serial.println("  mic defaults|save  restore defaults or persist live settings");
-  Serial.println("  mic record SEC [LABEL]  record a 1..30 second tuning WAV");
-  Serial.println("  mic status|cancel  show or stop command-driven recording");
-  Serial.println("  imu test           sample accelerometer and gyroscope ranges");
-  Serial.println("  imu int test       verify IMU INT1 through the IO expander");
-  Serial.println("  imu cal            capture this still orientation, solve + save sensor calibration");
-  Serial.println("  imu cal pose|save|reset  multi-orientation capture (up to 6 faces), then save");
-  Serial.println("  imu cal status|clear|cancel  show / delete stored calibration / abort");
-  Serial.println("  imu stream [S] [raw]  corrected (or raw) samples for S seconds + mean/sd");
-  Serial.println("  vibration test     run vibration motor for one second");
-  Serial.println("  input status       show physical buttons and rotary GPIO state");
-  Serial.println("  ee inputs          sample all EE checklist inputs for 8 seconds");
-  Serial.println("  ee outputs         exercise safe expander-controlled outputs");
-  Serial.println("  io status|reinit   dump TCA registers or simulate I2C-bus recovery");
-  Serial.println("  tasks              dump live task stack high-water marks");
-  Serial.println("  audio test         play a 440 Hz speaker tone for two seconds");
-  Serial.println("  headphone audio    play a 440 Hz headphone-only tone for two seconds");
-  Serial.println("  headphone test     detect jack insertion/removal for 8 seconds");
-  Serial.println("  audio output [auto|speaker|aux|both]  show or save the output mode");
-  Serial.println("  music status       inspect production playback state without changing it");
+  Serial.print(
+      "  battery history          dump last 10 minutes (RAM; lost on reset)\n"
+      "  mic test           capture and measure two seconds of raw microphone audio\n"
+      "  mic settings       show live WAV-recorder microphone tuning\n"
+      "  mic gain X         set digital gain 0.00..4.00x\n"
+      "  mic hpf off|HZ     set high-pass filter off or 20..500 Hz\n"
+      "  mic limiter off|DB set hard limiter ceiling -20..0 dBFS\n"
+      "  mic defaults|save  restore defaults or persist live settings\n"
+      "  mic record SEC [LABEL]  record a 1..30 second tuning WAV\n"
+      "  mic status|cancel  show or stop command-driven recording\n"
+      "  imu test           sample accelerometer and gyroscope ranges\n"
+      "  imu int test       verify IMU INT1 through the IO expander\n"
+      "  imu cal            capture this still orientation, solve + save sensor calibration\n"
+      "  imu cal pose|save|reset  multi-orientation capture (up to 6 faces), then save\n"
+      "  imu cal status|clear|cancel  show / delete stored calibration / abort\n"
+      "  imu stream [S] [raw]  corrected (or raw) samples for S seconds + mean/sd\n"
+      "  vibration test     run vibration motor for one second\n"
+      "  input status       show physical buttons and rotary GPIO state\n"
+      "  ee inputs          sample all EE checklist inputs for 8 seconds\n"
+      "  ee outputs         exercise safe expander-controlled outputs\n"
+      "  io status|reinit   dump TCA registers or simulate I2C-bus recovery\n"
+      "  tasks              dump live task stack high-water marks\n"
+      "  ui stats [reset]   dump ui_task loop rate (Hz) and frame-budget jitter (us)\n"
+      "  mem                log internal DRAM/DMA/PSRAM heap snapshot\n"
+      "  mem profile        machine-parseable heap and per-task stack HWM report\n"
+      "  audio test         play a 440 Hz speaker tone for two seconds\n"
+      "  headphone audio    play a 440 Hz headphone-only tone for two seconds\n"
+      "  headphone test     detect jack insertion/removal for 8 seconds\n"
+      "  audio output [auto|speaker|aux|both]  show or save the output mode\n"
+      "  audio guard [reset]  show/clear [audio-tx-guard]\n"
+      "  audio probe [MS] [SR]  1000+2500 Hz dual-tone probe\n"
+      "  music status       inspect production playback state without changing it\n");
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   Serial.println("  playback delay MS  one-shot worker acknowledgment delay (0..5000; 0 cancels)");
-  Serial.println("  playback status    inspect delayed acknowledgment, cleanup and audio generations");
-  Serial.println("  sd status          read-only card, mount and upload readiness");
-  Serial.println("  sd test            detect, mount, list, and verify SD read/write/delete");
-  Serial.println("  music test         play the first MP3 on SD through the speaker");
-  Serial.println("  mp3 gain PCT       set Music + recordings PCM gain 0..100; 'mp3 gain off' restores profile");
-  Serial.println("  mp3 volume         show shared media speaker/headphone volume profiles");
-  Serial.println("  mp3 volume ROUTE MIN MAX STEPS  set media equal-dB profile live; ROUTE=speaker|headphone");
-  Serial.println("  mp3 volume save    persist media profiles used by Music + Audio Recordings");
-  Serial.println("  sfx volume [0..100] show or set device sound-effect volume");
-  Serial.println("  sfx volume save    persist current device sound-effect volume");
-  Serial.println("  sfx shutter        play the embedded photo shutter recording");
-  Serial.println("  sfx recording-start | sfx recording-stop  play embedded video cues");
-  Serial.println("  sfx reference      play the normal menu tick for level comparison");
-  Serial.println("  morning sound N    play one installed alarm motif (N=0..3)");
-  Serial.println("  morning test N     repeat one installed alarm with the real wake screen");
-  Serial.println("  morning stop       stop a Studio alarm preview");
-  Serial.println("  doodle tune        show live Doodle Jump IMU control tuning");
-  Serial.println("  doodle speed PX    set max Doodle horizontal speed live");
-  Serial.println("  doodle dz ZERO SOFT  set dead zones in degrees");
-  Serial.println("  doodle soft FRAC   set soft-zone speed fraction");
-  Serial.println("  doodle sign +/-1   flip Doodle roll steering direction");
-  Serial.println("  doodle save        persist current Doodle tuning across reboot");
-  Serial.println("  doodle defaults    restore default Doodle controls");
-  Serial.println("  doodle test tilt DEG  offset measured roll -40..40 until exit");
-  Serial.println("  display red|green|blue|white|black  direct panel fill");
-  Serial.println("  tls probe HOST PORT verify a TLS handshake without application data");
-  Serial.println("  widget stats       observe Lua draws and framebuffer transfers");
-  Serial.println("  scene              dump current scene nodes");
-  Serial.println("  power boot         report deep-sleep reset and RTC timer wake");
-  Serial.println("  power shutdown-test [S]  REAL accessory shutdown/deep sleep; USB timer wake in S (1..3600, default 8) seconds");
-  Serial.println("  power restart      software reset (esp_restart) to check retained state");
-  Serial.println("  power shallow-test MS battery sleep on USB; deep sleep after MS (1000..3600000)");
-  Serial.println("  alarm slot H M | alarm slot-off H M  dev: add or disable a saved test alarm");
-  Serial.println("  power alarm-test S real shutdown with the staged alarm wake aimed S (1..86400) seconds ahead");
-  Serial.println("  time status        wall clock, source (unset/retained/network), last sync, SNTP hold");
-  Serial.println("  time lightsleep-test S  dev: S (5..1800) s of 150 ms light-sleep cycles like battery sleep");
-  Serial.println("  time sntp hold|release  dev: keep SNTP off across sleep/soft reset to measure RTC-only time");
-  Serial.println("  power self-test    check C click/hold and wake policy");
-  Serial.println("  pomodoro open|status|test N  inspect / shorten running interval to 1..10s");
-  Serial.println("  power test-wake MS arm a temporary USB sleep test wake (3000..15000)");
+#endif
+  Serial.print(
+      "  playback status    inspect delayed acknowledgment, cleanup and audio generations\n"
+      "  sd status          read-only card, mount and upload readiness\n"
+      "  sd test            detect, mount, list, and verify SD read/write/delete\n"
+      "  music test         play the first MP3 on SD through the speaker\n"
+      "  mp3 gain PCT       set Music + recordings PCM gain 0..100; 'mp3 gain off' restores profile\n"
+      "  mp3 volume         show shared media speaker/headphone volume profiles\n"
+      "  mp3 volume ROUTE MIN MAX STEPS  set media equal-dB profile live; ROUTE=speaker|headphone\n"
+      "  mp3 volume save    persist media profiles used by Music + Audio Recordings\n"
+      "  sfx volume [0..100] show or set device sound-effect volume\n"
+      "  sfx volume save    persist current device sound-effect volume\n"
+      "  sfx shutter        play the embedded photo shutter recording\n"
+      "  sfx recording-start | sfx recording-stop  play embedded video cues\n"
+      "  sfx reference      play the normal menu tick for level comparison\n");
+  Serial.print(
+      "  morning sound N    play one installed alarm motif (N=0..3)\n"
+      "  morning test N     repeat one installed alarm with the real wake screen\n"
+      "  morning stop       stop a Studio alarm preview\n"
+      "  doodle tune        show live Doodle Jump IMU control tuning\n"
+      "  doodle speed PX    set max Doodle horizontal speed live\n"
+      "  doodle dz ZERO SOFT  set dead zones in degrees\n"
+      "  doodle soft FRAC   set soft-zone speed fraction\n"
+      "  doodle sign +/-1   flip Doodle roll steering direction\n"
+      "  doodle save        persist current Doodle tuning across reboot\n"
+      "  doodle defaults    restore default Doodle controls\n"
+      "  doodle test tilt DEG  offset measured roll -40..40 until exit\n"
+      "  display red|green|blue|white|black  direct panel fill\n"
+      "  tls probe HOST PORT verify a TLS handshake without application data\n"
+      "  widget stats       observe Lua draws and framebuffer transfers\n"
+      "  scene              dump current scene nodes\n"
+      "  power boot         report deep-sleep reset and RTC timer wake\n"
+      "  power shutdown-test [S]  REAL accessory shutdown/deep sleep; USB timer wake in S (1..3600, default 8) seconds\n"
+      "  power restart      software reset (esp_restart) to check retained state\n"
+      "  power shallow-test MS battery sleep on USB; deep sleep after MS (1000..3600000)\n"
+      "  alarm slot H M | alarm slot-off H M  dev: add or disable a saved test alarm\n"
+      "  power alarm-test S real shutdown with the staged alarm wake aimed S (1..86400) seconds ahead\n"
+"  power sleep-drift PPM dev: next deep sleep's first interval runs as an RC PPM off calibration (0=off)\n"
+"  sleep trace        print the RTC-retained trace of the last deep sleep\n"
+      "  time status        wall clock, source (unset/retained/network), last sync, SNTP hold\n"
+      "  time lightsleep-test S  dev: S (5..1800) s of 150 ms light-sleep cycles like battery sleep\n"
+      "  time sntp hold|release  dev: keep SNTP off across sleep/soft reset to measure RTC-only time\n"
+      "  power self-test    check C click/hold and wake policy\n"
+      "  pomodoro open|status|test N  inspect / shorten running interval to 1..10s\n"
+      "  power test-wake MS arm a temporary USB sleep test wake (3000..15000)\n");
   Serial.println("  scene set ID PROP VALUE  override node property");
   Serial.println("  scene clear        clear scene overrides");
   Serial.println("  preview apps       list previewable apps");
@@ -372,12 +408,17 @@ static void printHelp() {
 #ifdef MENU_APP
   Serial.println("  wifi qrtest saved|account|missing  test active scanner's post-decode join");
   Serial.println("  wifi qropen|qrstatus|qrguardtest  scanner bench diagnostics");
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   Serial.println("  wifi qrstopdelay MS  one-shot idle shutdown delay (0..10000)");
   Serial.println("  wifi qrfail jobqueue|resultqueue|task|off  one-shot idle startup fault");
 #endif
-  Serial.println("  backend status     show backend URL");
+#endif
+  Serial.println("  backend status     show backend mode, URL, and onboarding URL");
   Serial.println("  backend set URL    set URL (persistent only in dev mode)");
-  Serial.println("  backend mode dev|prod  same as Settings > Server");
+  Serial.println("  backend mode prod|staging|dev  same as Settings > Server");
+#if defined(MENU_APP) && !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+  Serial.println("  setup soft-reset [URL]  dev: wipe wifi/auth & restart onboarding (no sleep)");
+#endif
   Serial.println("  api status         show API key state");
   Serial.println("  api set KEY        persist API key");
   Serial.println("  api clear          clear account key and device token");
@@ -395,7 +436,12 @@ static void printHelp() {
   Serial.println("  provision begin    enter boot-time provisioning mode");
   Serial.println("  provision done     leave boot-time provisioning mode");
   Serial.println("  apps ACTION SESSION ... persistent Lua package installer (tools/custom_apps.py)");
+  Serial.println("  kapp status             inspect active .kapp session and synthetic IMU state");
+  Serial.println("  kapp imu mode real|sim  toggle synthetic 104 Hz GyroFifo stream for .kapp games");
+  Serial.println("  kapp imu swing forehand|backhand|serve [DPS] [MS]  inject a synthetic swing");
+  Serial.println("  kapp imu clear          clear queued synthetic IMU samples");
   Serial.println("  sdput SIZE CRC PATH  upload one binary file to SD");
+  Serial.println("  sdgen SIZE /videos/test-NAME.avi   write a seeded RIFF/AVI size fixture (dev)");
   Serial.println("  sdget PATH           download a file as CRC-checked base64 chunks");
   Serial.println("  sddelete PATH        delete one file through guarded media deletion");
   Serial.println("  sdclear PATH         delete and recreate one SD directory");
@@ -508,6 +554,8 @@ static void runAudioTest(hal::audio::OutputRoute route =
     return;
   }
 
+  hal::audio::setFixedProbeScaleBasisPoints(
+      headphones ? 5000u : services::audio::media_volume::kSpeakerMaxGainBasisPoints);
   int16_t samples[256];
   float phase = 0.0f;
   size_t totalBytes = 0;
@@ -525,6 +573,7 @@ static void runAudioTest(hal::audio::OutputRoute route =
       break;
     }
   }
+  hal::audio::setFixedProbeScaleBasisPoints(0);
   hal::audio::txEnd();
   Serial.printf("[audio-dev] tone complete bytes=%u\n", (unsigned)totalBytes);
 }
@@ -707,18 +756,23 @@ static const char* outputRouteName(hal::audio::OutputRoute route) {
 }
 
 static void printOutputRoute() {
-  uint8_t hp = 0, spk = 0, hpl = 0, hpr = 0;
+  uint8_t hp = 0, spk = 0, hpl = 0, hpr = 0, dacl = 0, dacr = 0, spkpga = 0;
   const bool regsOk = hal::audio::readRegister(1, 31, &hp) &&
                       hal::audio::readRegister(1, 32, &spk) &&
                       hal::audio::readRegister(1, 40, &hpl) &&
-                      hal::audio::readRegister(1, 41, &hpr);
+                      hal::audio::readRegister(1, 41, &hpr) &&
+                      hal::audio::readRegister(0, 65, &dacl) &&
+                      hal::audio::readRegister(0, 66, &dacr) &&
+                      hal::audio::readRegister(1, 42, &spkpga);
   const hal::audio::HeadphoneMuteStats m = hal::audio::headphoneMuteStats();
   // HP=P1R31 (bits 7/6 = HPL/HPR powered); HPL/HPR=P1R40/41 (bit 2 = unmuted).
+  // DACL/DACR=P0R65/66 (0x00 = 0.0 dB); SPKPGA=P1R42 (bits 4:3 = gain, bit 2 = unmuted).
   Serial.printf("[audio-output] mode=%s effective=%s jack=%u regsOk=%d HP=0x%02X SPK=0x%02X "
-                "HPL=0x%02X HPR=0x%02X hpAmp=%s unmutes=%lu mutes=%lu\n",
+                "HPL=0x%02X HPR=0x%02X DACL=0x%02X DACR=0x%02X SPKPGA=0x%02X hpAmp=%s unmutes=%lu mutes=%lu\n",
                 outputRouteName(hal::audio::getOutputRoute()),
                 outputRouteName(hal::audio::getEffectiveOutputRoute()),
                 hal::audio::headsetStatus(), regsOk ? 1 : 0, hp, spk, hpl, hpr,
+                dacl, dacr, spkpga,
                 ((hp & 0xC0) && ((hpl & 0x04) || (hpr & 0x04))) ? "LIVE" : "off",
                 (unsigned long)m.unmutes, (unsigned long)m.mutes);
 }
@@ -832,12 +886,22 @@ static bool runSdTest() {
 
   static constexpr int kMaxMp3 = 24;
   static constexpr int kPathLen = 192;
-  char paths[kMaxMp3 * kPathLen] = {};
-  const int mp3Count = findMp3Files(paths, kMaxMp3, kPathLen);
-  Serial.printf("[sd-dev] mp3_files=%d%s\n", mp3Count,
-                mp3Count == kMaxMp3 ? " (listing capped)" : "");
-  for (int i = 0; i < mp3Count; ++i) {
-    Serial.printf("[sd-dev] mp3[%d]=%s\n", i, paths + i * kPathLen);
+  const size_t pathsBytes = size_t(kMaxMp3) * size_t(kPathLen);
+  char* paths = static_cast<char*>(
+      heap_caps_calloc(1, pathsBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!paths) {
+    paths = static_cast<char*>(calloc(1, pathsBytes));
+  }
+  if (paths) {
+    const int mp3Count = findMp3Files(paths, kMaxMp3, kPathLen);
+    Serial.printf("[sd-dev] mp3_files=%d%s\n", mp3Count,
+                  mp3Count == kMaxMp3 ? " (listing capped)" : "");
+    for (int i = 0; i < mp3Count; ++i) {
+      Serial.printf("[sd-dev] mp3[%d]=%s\n", i, paths + i * kPathLen);
+    }
+    free(paths);
+  } else {
+    Serial.println("[sd-dev] mp3_files=skipped (alloc)");
   }
 
   static const char kTestPath[] = "/origami_n16r8_sd_test.tmp";
@@ -1653,6 +1717,7 @@ static void runMusicTest() {
   Serial.printf("[music-dev] format=%dHz channels=%d bitrate=%lukbps estimated_ms=%lu title=\"%s\" artist=\"%s\"\n",
                 info.hz, info.channels, (unsigned long)info.bitrateKbps,
                 (unsigned long)info.durationMs, info.title, info.artist);
+  const int prevMasterVol = services::audio::media_volume::volume();
   s_devMp3->setVolume(80);
   const uint32_t startMs = millis();
   uint32_t nextLogMs = 1000;
@@ -1673,12 +1738,14 @@ static void runMusicTest() {
   const uint32_t decodedMs = s_devMp3->elapsedMs();
   Serial.println("[music-dev] teardown decoder task");
   if (!s_devMp3->stopTask()) {
+    services::audio::media_volume::setVolume(prevMasterVol);
     hal::display::exitOptimizedRender();
     Serial.println("[music-dev] RESULT=FAIL reason=stop_pending");
     return;
   }
   Serial.println("[music-dev] teardown I2S/file");
   s_devMp3->stopTrack();
+  services::audio::media_volume::setVolume(prevMasterVol);
   Serial.println("[music-dev] teardown display mode");
   hal::display::exitOptimizedRender();
   Serial.println("[music-dev] teardown complete");
@@ -2090,6 +2157,44 @@ static void finishSdUpload() {
   s_sdUpload = SdUploadState();
 }
 
+// sdgen: a RIFF/AVI container holding one JUNK chunk of seeded pseudo-random
+// bytes. Not playable; a size fixture for transfer tests.
+static void pumpSdGenerate() {
+  if (!s_sdUpload.active || !s_sdUpload.generate) return;
+  for (int pass = 0; pass < 64 && s_sdUpload.received < s_sdUpload.expectedSize; ++pass) {   // <= 32 KB
+    const uint32_t remaining = s_sdUpload.expectedSize - s_sdUpload.received;
+    const size_t n = remaining < sizeof(s_sdRxBuf) ? (size_t)remaining : sizeof(s_sdRxBuf);
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t at = s_sdUpload.received + (uint32_t)i;
+      uint8_t byte;
+      if (at < 20) {
+        static const char kTag[] = "RIFF....AVI JUNK....";
+        const uint32_t riff = s_sdUpload.expectedSize - 8u, junk = s_sdUpload.expectedSize - 20u;
+        if (at >= 4 && at < 8) byte = (uint8_t)(riff >> (8 * (at - 4)));
+        else if (at >= 16) byte = (uint8_t)(junk >> (8 * (at - 16)));
+        else byte = (uint8_t)kTag[at];
+      } else {
+        uint32_t x = s_sdUpload.seed ^ (at / 4u) * 2654435761u;   // per-word hash, deterministic
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        byte = (uint8_t)(x >> (8 * (at % 4u)));
+      }
+      s_sdRxBuf[i] = byte;
+    }
+    hal::bus::lockSpi();
+    const size_t written = s_sdUpload.file.write(s_sdRxBuf, n);
+    hal::bus::unlockSpi();
+    if (written != n) { abortSdUpload("write"); return; }
+    s_sdUpload.crc = crc32UpdateRaw(s_sdUpload.crc, s_sdRxBuf, n);
+    s_sdUpload.received += (uint32_t)n;
+  }
+  if (s_sdUpload.received >= s_sdUpload.expectedSize) {
+    s_sdUpload.expectedCrc = ~s_sdUpload.crc;
+    Serial.printf("SDGEN OK %s %lu crc=%08lx ms=%lu\n", s_sdUpload.path, (unsigned long)s_sdUpload.received,
+                  (unsigned long)s_sdUpload.expectedCrc, (unsigned long)(millis() - s_sdUpload.startedMs));
+    finishSdUpload();
+  }
+}
+
 static void pumpSdUpload() {
   uint16_t budget = kSdRxBudgetPerService;
   while (s_sdUpload.active && budget > 0 && Serial.available() > 0) {
@@ -2195,6 +2300,29 @@ static bool handleSdCommand(const char* rawLine) {
       return true;
     }
     return startSdDownload(line);
+  }
+
+  if (startsWithWord(line, "sdgen")) {
+    // Dev transfer fixture: sdgen SIZE /videos/test-NAME.avi (even SIZE, 1 KB..16 MB).
+    line = trimInPlace(line + 5);
+    char sizeText[16];
+    if (!nextToken(line, sizeText, sizeof(sizeText))) { Serial.println("SDGEN ERR usage"); return true; }
+    line = trimInPlace(line);
+    const unsigned long size = strtoul(sizeText, nullptr, 10);
+    const size_t len = strlen(line);
+    if (size < 1024 || size > 16UL * 1024UL * 1024UL || (size & 1u) || strncmp(line, "/videos/test-", 13) ||
+        len < 18 || strcasecmp(line + len - 4, ".avi")) {
+      Serial.println("SDGEN ERR args (SIZE even 1024..16777216, PATH /videos/test-*.avi)");
+      return true;
+    }
+    if (s_sdUpload.active) { Serial.println("SDGEN ERR busy"); return true; }
+    startSdUpload(line, (uint32_t)size, 0);
+    if (s_sdUpload.active) {
+      s_sdUpload.generate = true;
+      s_sdUpload.seed = (uint32_t)size * 2246822519u + 0x9E3779B9u;
+      s_sdUpload.startedMs = millis();
+    }
+    return true;
   }
 
   if (!startsWithWord(line, "sdput")) return false;
@@ -2332,6 +2460,7 @@ static bool handleWifiCommand(const char* rawLine) {
     Serial.printf("[wifi-dev] qrselftest pass=%u\n",services::qr::testWorkerDecodeForDevelopment());
     return true;
   }
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   if (strcasecmp(cmd, "qrfail") == 0) {
     char which[16];
     unsigned stage = 4;
@@ -2355,6 +2484,7 @@ static bool handleWifiCommand(const char* rawLine) {
     Serial.printf("[wifi-dev] qrstopdelay accepted=%u\n", accepted);
     return true;
   }
+#endif
   if (strcasecmp(cmd, "qrstatus") == 0) {
     apps::wifi_setup::printStatus();
     auto& session = services::wifi_qr::Session::instance();
@@ -2434,8 +2564,39 @@ static bool handleWifiCommand(const char* rawLine) {
 }
 
 static void printBackendUsage() {
-  Serial.println("[backend-dev] usage: backend status | set URL | mode dev|prod");
+  Serial.println("[backend-dev] usage: backend status | set URL | mode prod|staging|dev");
 }
+
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+// Bench: "agent ask TEXT" sends one typed agent turn over Kami's own socket
+// (Wi-Fi or the phone relay) through the existing text request slot, so the
+// agent and its tools can be checked without the microphone. The result is
+// printed once by service(). Refused while another text request is pending.
+static bool s_agentAskPending = false;
+static bool handleAgentAskCommand(const char* line) {
+  if (strncmp(line, "agent ask ", 10)) return false;
+  const char* text = line + 10;
+  if (!*text) { Serial.println("[agent-ask] usage: agent ask TEXT"); return true; }
+  if (s_agentAskPending || core::device_agent_text::hasPendingRequest()) { Serial.println("[agent-ask] busy"); return true; }
+  char id[32];
+  snprintf(id, sizeof(id), "dev-ask-%lu", (unsigned long)millis());
+  s_agentAskPending = core::device_agent_text::submit(id, text);
+  Serial.printf("[agent-ask] submitted=%u id=%s\n", s_agentAskPending ? 1u : 0u, id);
+  return true;
+}
+static void serviceAgentAsk() {
+  if (!s_agentAskPending) return;
+  core::device_agent_text::Result r;
+  if (!core::device_agent_text::take(r)) return;
+  s_agentAskPending = false;
+  Serial.printf("[agent-ask] outcome=%s text=%s error=%s\n",
+                r.outcome == core::device_agent_text::Outcome::Ready ? "ready" : r.outcome == core::device_agent_text::Outcome::Unsupported ? "unsupported" : "error",
+                r.text, r.error);
+}
+#else
+static bool handleAgentAskCommand(const char*) { return false; }
+static void serviceAgentAsk() {}
+#endif
 
 static bool handleBackendCommand(const char* rawLine) {
   char raw[kLineCap];
@@ -2446,12 +2607,31 @@ static bool handleBackendCommand(const char* rawLine) {
   line = trimInPlace(line + 7);
   char cmd[20];
   if (!nextToken(line, cmd, sizeof(cmd)) || strcasecmp(cmd, "status") == 0) {
-    Serial.printf("[backend-dev] url=%s dev=%u\n",
+    Serial.printf("[backend-dev] mode=%s url=%s onboarding=%s store=%s dev=%u\n",
+                  core::secrets::serverModeName(core::secrets::serverMode()),
                   core::secrets::backendConfig().url,
+                  core::secrets::phoneSetupUrl(),
+                  core::secrets::appStoreUrl(),
                   core::secrets::isDevMode() ? 1 : 0);
     return true;
   }
 
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+  // RAM-only test backend: "backend override URL KEY" / "backend override off".
+  // The key is never echoed; nothing is persisted.
+  if (strcasecmp(cmd, "override") == 0) {
+    char url[192], key[192];
+    bool ok;
+    if (!nextToken(line, url, sizeof(url))) { printBackendUsage(); return true; }
+    if (!strcasecmp(url, "off")) ok = core::secrets::setDevBackendOverride(nullptr, nullptr);
+    else ok = nextToken(line, key, sizeof(key)) && core::secrets::setDevBackendOverride(url, key);
+    memset(key, 0, sizeof(key));
+    memset(raw, 0, sizeof(raw));
+    Serial.printf("[backend-dev] override ok=%u active=%u url=%s\n", ok ? 1u : 0u,
+                  core::secrets::devBackendOverrideActive() ? 1u : 0u, core::secrets::backendConfig().url);
+    return true;
+  }
+#endif
   if (strcasecmp(cmd, "set") == 0) {
     char url[192];
     if (!nextToken(line, url, sizeof(url))) {
@@ -2466,21 +2646,113 @@ static bool handleBackendCommand(const char* rawLine) {
   }
 
   if (strcasecmp(cmd, "mode") == 0) {
-    char mode[8];
-    if (!nextToken(line, mode, sizeof(mode)) || (strcasecmp(mode, "dev") && strcasecmp(mode, "prod"))) {
+    char mode[12];
+    if (!nextToken(line, mode, sizeof(mode)) ||
+        (strcasecmp(mode, "dev") && strcasecmp(mode, "prod") && strcasecmp(mode, "staging"))) {
       printBackendUsage();
       return true;
     }
-    services::agent_transport::selectBackendMode(strcasecmp(mode, "dev") == 0);
-    Serial.printf("[backend-dev] mode dev=%u url=%s\n",
+    using M = core::secrets::ServerMode;
+    const M target = !strcasecmp(mode, "staging") ? M::Staging
+                   : !strcasecmp(mode, "dev") ? M::Dev : M::Prod;
+    const bool ok = services::agent_transport::selectServerMode(target);
+    Serial.printf("[backend-dev] ok=%u mode=%s dev=%u url=%s onboarding=%s\n",
+                  ok ? 1 : 0,
+                  core::secrets::serverModeName(core::secrets::serverMode()),
                   core::secrets::isDevMode() ? 1 : 0,
-                  core::secrets::backendConfig().url);
+                  core::secrets::backendConfig().url,
+                  core::secrets::phoneSetupUrl());
     return true;
   }
 
   printBackendUsage();
   return true;
 }
+
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+#ifdef MENU_APP
+static bool handleSetupCommand(const char* rawLine) {
+  char raw[kLineCap];
+  copyLine(raw, sizeof(raw), rawLine);
+  char* line = trimInPlace(raw);
+  if (!startsWithWord(line, "setup")) return false;
+
+  line = trimInPlace(line + 5);
+  char cmd[20];
+  if (!nextToken(line, cmd, sizeof(cmd)) || strcasecmp(cmd, "soft-reset") != 0) {
+    Serial.println("[setup-soft-reset] ERR usage: setup soft-reset [BACKEND_URL]");
+    return true;
+  }
+
+  char urlArg[192] = {};
+  const bool hasUrlArg = nextToken(line, urlArg, sizeof(urlArg));
+  if (trimInPlace(line)[0] != '\0') {
+    Serial.println("[setup-soft-reset] ERR usage: setup soft-reset [BACKEND_URL]");
+    return true;
+  }
+
+  services::notifyUserActivity();
+
+  // 1. Forget all saved Wi-Fi networks and pump wifi_provision::service() until
+  //    Core 0 finishes reconciling credentialsChangePending() and releases RadioPause.
+  const uint32_t wifiDeadline = millis() + 6000u;
+  while ((core::secrets::wifiNetworkCount() > 0 || hal::wifi::credentialsChangePending()) &&
+         (int32_t)(millis() - wifiDeadline) < 0) {
+    services::wifi_provision::service();
+    if (core::secrets::wifiNetworkCount() > 0) {
+      (void)services::wifi_provision::forgetAll();
+    }
+    services::wifi_provision::service();
+    if (core::secrets::wifiNetworkCount() == 0 && !hal::wifi::credentialsChangePending()) {
+      break;
+    }
+    core::watchdog::feed();
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  services::wifi_provision::service();
+  if (core::secrets::wifiNetworkCount() == 0 && core::secrets::lastConnectedWifi()[0] != '\0') {
+    (void)core::secrets::setLastConnectedWifi("");
+  }
+  const bool wifiCleared =
+      core::secrets::wifiNetworkCount() == 0 && !hal::wifi::credentialsChangePending();
+
+  // 2. Clear API key and device token, bumping backend revision so cached
+  //    account/owner snapshots immediately invalidate, without erasing backend_dev.
+  const bool unlinked = core::secrets::setApiKey("") &&
+                        core::secrets::setDeviceToken("") &&
+                        core::secrets::signOut();
+  // Drop persisted BLE bonds and active peers so a previously paired phone
+  // cannot auto-reconnect and occupy the single NimBLE slot during onboarding.
+  (void)hal::ble::clearBonds();
+
+  // 3. Preserve/re-apply ServerMode::Dev and backend_dev URL.
+  const bool modeOk = services::agent_transport::selectServerMode(core::secrets::ServerMode::Dev);
+  const bool urlOk = !hasUrlArg || services::agent_transport::setBackendUrl(urlArg);
+
+  // 4. Flush secrets, reset onboarding progress & re-enter tutorial (NO deep sleep),
+  //    then flush onboarding NVS writes synchronously.
+  const bool flushedPre = core::store::flushSync(3000u);
+  const bool tutorialOk = apps::tutorial::restartForTesting();
+  const bool flushedPost = core::store::flushSync(3000u);
+  services::notifyUserActivity();
+
+  const auto cfg = core::secrets::backendConfig();
+  const auto progress = services::onboarding_progress::load();
+  const bool ok = wifiCleared && unlinked && modeOk && urlOk &&
+                  flushedPre && tutorialOk && flushedPost && !progress.completed;
+  Serial.printf("[setup-soft-reset] ok=%u wifi_saved=%d wifi_pending=%u api=%u dev_token=%u dev=%u url=%s tutorial_done=%u\n",
+                ok ? 1u : 0u,
+                core::secrets::wifiNetworkCount(),
+                hal::wifi::credentialsChangePending() ? 1u : 0u,
+                cfg.apiKey[0] ? 1u : 0u,
+                core::secrets::hasDeviceToken() ? 1u : 0u,
+                core::secrets::isDevMode() ? 1u : 0u,
+                cfg.url,
+                progress.completed ? 1u : 0u);
+  return true;
+}
+#endif
+#endif
 
 static void printApiUsage() {
   Serial.println("[api-dev] usage: api status | fingerprint | set KEY | clear | suspend | resume");
@@ -2528,7 +2800,7 @@ static bool handleApiCommand(const char* rawLine) {
   if (strcasecmp(cmd, "fingerprint") == 0) {
     const auto config=core::secrets::backendConfig();const char* key=config.apiKey;
     uint8_t digest[32];
-    if(!key||!key[0]||mbedtls_sha256_ret(reinterpret_cast<const uint8_t*>(key),strlen(key),digest,0)){
+    if(!key||!key[0]||mbedtls_sha256(reinterpret_cast<const uint8_t*>(key),strlen(key),digest,0)){
       Serial.println("[api-dev] fingerprint unavailable");return true;
     }
     Serial.print("[api-dev] sha256=");for(uint8_t byte:digest)Serial.printf("%02x",byte);Serial.println();return true;
@@ -2623,7 +2895,7 @@ static bool handleManufacturingCommand(const char* rawLine) {
   }
   if(!strcmp(line,"tutorial-reset CONFIRM")||!strcmp(line,"tutorial-reset confirm")){
     bool ok=services::manufacturing::resetTutorial();Serial.println(ok?"MFG OK tutorial-reset":"MFG ERR tutorial-reset");
-    if(ok){Serial.flush();ESP.restart();}return true;
+    if(ok){(void)core::store::flushSync(3000u);Serial.flush();ESP.restart();}return true;
   }
   if(!strcmp(line,"bench-image CONFIRM")){
     Serial.println(services::manufacturing::markBench()?"MFG OK bench-image":"MFG ERR image-required");return true;
@@ -2716,6 +2988,7 @@ static bool handleOtaAuthCommand(const char* rawLine) {
     else if (!strcmp(name, "private")) requested = ReleaseChannel::Private;
     else if (!strcmp(name, "staging")) requested = ReleaseChannel::Staging;
     else { Serial.println("OTA CHANNEL ERR use public|private|staging"); return true; }
+    (void)services::firmware_update::cancelPendingNotice();
     if (s_otaProbeState || services::firmware_update::noticeBusy()) {
       Serial.println("OTA CHANNEL ERR update-busy"); return true;
     }
@@ -3023,6 +3296,7 @@ static bool handleDoodleCommand(char* line) {
   (void)line;
   return false;
 #else
+#if !defined(KAMI_KAPP_GAMES_ONLY)
   if (strcmp(line,"trex status")==0) {apps::trex::printStatus(Serial);return true;}
   if (strcmp(line,"trex test physics")==0) {apps::trex::testPhysics(Serial);return true;}
   if (strcmp(line, "doodle status") == 0) {
@@ -3055,6 +3329,64 @@ static bool handleDoodleCommand(char* line) {
     apps::doodle_jump::testClipping();
     return true;
   }
+#endif
+  if (strcmp(line, "kapp status") == 0) {
+    Serial.printf("[kapp] active=%d id=%s alloc=%u/%u gyro=%d sim_imu=%d sim_q=%u\n",
+                  services::kapp_abi::sessionActive() ? 1 : 0,
+                  services::kapp_abi::activeAppId()[0] ? services::kapp_abi::activeAppId() : "-",
+                  static_cast<unsigned>(services::kapp_abi::trackedAllocBytes()),
+                  static_cast<unsigned>(services::kapp_abi::trackedAllocCount()),
+                  services::kapp_abi::isGyroFifoOpen() ? 1 : 0,
+                  services::kapp_abi::simImuEnabled() ? 1 : 0,
+                  static_cast<unsigned>(services::kapp_abi::simImuQueued()));
+    return true;
+  }
+  if (strcmp(line, "kapp imu mode sim") == 0) {
+    services::kapp_abi::simImuSetMode(true);
+    Serial.println("[kapp] imu mode=sim");
+    return true;
+  }
+  if (strcmp(line, "kapp imu mode real") == 0) {
+    services::kapp_abi::simImuSetMode(false);
+    Serial.println("[kapp] imu mode=real");
+    return true;
+  }
+  if (strcmp(line, "kapp imu clear") == 0) {
+    services::kapp_abi::simImuClear();
+    Serial.println("[kapp] imu cleared");
+    return true;
+  }
+  if (strncmp(line, "kapp imu swing ", 15) == 0) {
+    char kindStr[16] = {};
+    float peakDps = 420.0f;
+    unsigned durMs = 140u;
+    const int parsed = sscanf(line + 15, "%15s %f %u", kindStr, &peakDps, &durMs);
+    if (parsed < 1) {
+      Serial.println("[kapp] ERR usage: kapp imu swing forehand|backhand|serve [DPS] [MS]");
+      return true;
+    }
+    services::kapp_abi::SimSwingKind kind = services::kapp_abi::SimSwingKind::Forehand;
+    if (strcmp(kindStr, "forehand") == 0 || strcmp(kindStr, "fh") == 0) {
+      kind = services::kapp_abi::SimSwingKind::Forehand;
+    } else if (strcmp(kindStr, "backhand") == 0 || strcmp(kindStr, "bh") == 0) {
+      kind = services::kapp_abi::SimSwingKind::Backhand;
+    } else if (strcmp(kindStr, "serve") == 0) {
+      kind = services::kapp_abi::SimSwingKind::Serve;
+    } else {
+      Serial.println("[kapp] ERR unknown swing kind (use forehand|backhand|serve)");
+      return true;
+    }
+    if (!services::kapp_abi::simImuEnabled()) {
+      services::kapp_abi::simImuSetMode(true);
+    }
+    const bool ok = services::kapp_abi::simImuEnqueueSwing(
+        kind, peakDps, static_cast<uint16_t>(durMs));
+    Serial.printf("[kapp] imu swing kind=%s peak=%.0f dur=%u ok=%d q=%u\n",
+                  kindStr, peakDps, durMs, ok ? 1 : 0,
+                  static_cast<unsigned>(services::kapp_abi::simImuQueued()));
+    return true;
+  }
+
   if (strcmp(line, "doodle tune") == 0 || strcmp(line, "doodle controls") == 0 ||
       strcmp(line, "doodle") == 0) {
     printDoodleTuning();
@@ -3143,6 +3475,135 @@ static bool handleDoodleCommand(char* line) {
 #endif
 }
 
+static char taskStateChar(eTaskState state) {
+  switch (state) {
+    case eRunning:   return 'X';
+    case eReady:     return 'R';
+    case eBlocked:   return 'B';
+    case eSuspended: return 'S';
+    case eDeleted:   return 'D';
+    default:         return '?';
+  }
+}
+
+static void sanitizeTaskName(const char* src, char* dst, size_t dstCap) {
+  if (!dst || dstCap == 0) return;
+  if (!src || !*src) {
+    snprintf(dst, dstCap, "?");
+    return;
+  }
+  size_t out = 0;
+  for (size_t i = 0; src[i] != '\0' && out + 1 < dstCap; ++i) {
+    const unsigned char ch = (unsigned char)src[i];
+    dst[out++] = (isspace(ch) || ch < 0x20 || ch > 0x7E) ? '_' : (char)ch;
+  }
+  dst[out] = '\0';
+}
+
+static void dumpMemProfile() {
+#if defined(ARDUINO_USB_CDC_ON_BOOT)
+  Serial.setTxTimeoutMs(50);
+#endif
+  const unsigned long uptimeMs = (unsigned long)millis();
+  const size_t dramFree     = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  const size_t dramMin      = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  const size_t dramLargest  = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  const size_t dmaFree      = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  const size_t dmaMin       = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  const size_t dmaLargest   = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  const size_t psramFree    = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  const size_t psramMin     = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+  const size_t psramLargest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+
+  Serial.printf(
+      "MEM_PROFILE_BEGIN uptime_ms=%lu dram_free=%u dram_min=%u dram_largest=%u "
+      "dma_free=%u dma_min=%u dma_largest=%u psram_free=%u psram_min=%u psram_largest=%u\n",
+      uptimeMs,
+      (unsigned)dramFree, (unsigned)dramMin, (unsigned)dramLargest,
+      (unsigned)dmaFree, (unsigned)dmaMin, (unsigned)dmaLargest,
+      (unsigned)psramFree, (unsigned)psramMin, (unsigned)psramLargest);
+
+  const UBaseType_t totalTasks = uxTaskGetNumberOfTasks();
+  unsigned emitted = 0;
+
+#if defined(configUSE_TRACE_FACILITY) && configUSE_TRACE_FACILITY
+  static constexpr size_t kMaxStatuses = 32;
+  TaskStatus_t statuses[kMaxStatuses];
+  const UBaseType_t count = uxTaskGetSystemState(statuses, kMaxStatuses, nullptr);
+  for (UBaseType_t i = 0; i < count; ++i) {
+    char cleanName[configMAX_TASK_NAME_LEN + 1];
+    sanitizeTaskName(statuses[i].pcTaskName, cleanName, sizeof(cleanName));
+    const BaseType_t aff = xTaskGetAffinity(statuses[i].xHandle);
+    const int core = (aff == tskNO_AFFINITY) ? -1 : (int)aff;
+    const unsigned hwmBytes = (unsigned)(statuses[i].usStackHighWaterMark * sizeof(StackType_t));
+    Serial.printf("TASK_STACK name=%s prio=%u core=%d hwm_bytes=%u state=%c\n",
+                  cleanName, (unsigned)statuses[i].uxCurrentPriority, core,
+                  hwmBytes, taskStateChar(statuses[i].eCurrentState));
+    ++emitted;
+  }
+#else
+  // configUSE_TRACE_FACILITY is disabled in Arduino ESP32-S3 SDK; probe all
+  // registered hal::tasks specs plus known ESP-IDF/Arduino system tasks with
+  // zero heap allocation.
+  static constexpr size_t kMaxSeen = 40;
+  TaskHandle_t seen[kMaxSeen] = {};
+  size_t seenCount = 0;
+
+  auto emitHandle = [&](TaskHandle_t h, const char* fallbackName, uint32_t stackBytes) {
+    if (!h) return;
+    for (size_t i = 0; i < seenCount; ++i) {
+      if (seen[i] == h) return;
+    }
+    const eTaskState state = eTaskGetState(h);
+    if (state == eDeleted || state == eInvalid) return;
+    if (seenCount < kMaxSeen) seen[seenCount++] = h;
+
+    char cleanName[configMAX_TASK_NAME_LEN + 1];
+    const char* rawName = pcTaskGetName(h);
+    sanitizeTaskName((rawName && *rawName) ? rawName : fallbackName, cleanName, sizeof(cleanName));
+    const unsigned prio = (unsigned)uxTaskPriorityGet(h);
+    const BaseType_t aff = xTaskGetAffinity(h);
+    const int core = (aff == tskNO_AFFINITY) ? -1 : (int)aff;
+    const unsigned hwmBytes = (unsigned)(uxTaskGetStackHighWaterMark(h) * sizeof(StackType_t));
+    if (stackBytes > 0) {
+      Serial.printf("TASK_STACK name=%s prio=%u core=%d hwm_bytes=%u state=%c stack_bytes=%u\n",
+                    cleanName, prio, core, hwmBytes, taskStateChar(state), (unsigned)stackBytes);
+    } else {
+      Serial.printf("TASK_STACK name=%s prio=%u core=%d hwm_bytes=%u state=%c\n",
+                    cleanName, prio, core, hwmBytes, taskStateChar(state));
+    }
+    ++emitted;
+  };
+
+  for (size_t i = 0; i < (size_t)hal::tasks::Id::_Count; ++i) {
+    const hal::tasks::Spec& sp = hal::tasks::spec((hal::tasks::Id)i);
+    emitHandle(xTaskGetHandle(sp.name), sp.name, sp.stackBytes);
+  }
+
+  for (UBaseType_t cpu = 0; cpu < (UBaseType_t)configNUM_CORES; ++cpu) {
+    emitHandle(xTaskGetIdleTaskHandleForCPU(cpu), cpu == 0 ? "IDLE0" : "IDLE1", 0);
+  }
+
+  static constexpr const char* kSystemTaskNames[] = {
+      "Tmr Svc", "esp_timer", "ipc0", "ipc1", "sys_evt", "tiT", "wifi",
+      "loopTask", "arduino_events", "cam_task", "btController",
+      "nimble_host", "hciT", "usbd", "usb_events", "main", "async_tcp", "mdns",
+  };
+  for (const char* name : kSystemTaskNames) {
+    emitHandle(xTaskGetHandle(name), name, 0);
+  }
+#endif
+
+  const auto uiStats = hal::tasks::uiLoopStats();
+  Serial.printf("MEM_PROFILE_END task_count=%u total_tasks=%u ui_hz=%u ui_loop_us_avg=%u ui_loop_us_max=%u ui_loop_us_peak=%u\n",
+                emitted, (unsigned)totalTasks,
+                (unsigned)uiStats.hz, (unsigned)uiStats.avgUs,
+                (unsigned)uiStats.windowMaxUs, (unsigned)uiStats.peakUs);
+#if defined(ARDUINO_USB_CDC_ON_BOOT)
+  Serial.setTxTimeoutMs(5);
+#endif
+}
+
 static void handleLine(char* line, uint32_t nowMs) {
   // Admit before the generic device API: it also exposes mutations and input
   // injection, neither of which may bypass the explicit USB service session.
@@ -3188,7 +3649,7 @@ static void handleLine(char* line, uint32_t nowMs) {
 
   if(!strcmp(line,"net confirm-onboarding")){services::net_poll::requestOnboardingRegistration();Serial.println("[net-dev] onboarding confirmation queued");return;}
   if(!strcmp(line,"net retry-test")){services::net_poll::printRegistrationRetryCheck(Serial);return;}
-  if(!strcmp(line,"net status")){services::net_poll::printStatus(Serial);services::background_network::printPeriodicBlockers();return;}
+  if(!strcmp(line,"net status")){services::net_actor::printStatus(Serial);services::net_poll::printStatus(Serial);services::background_network::printPeriodicBlockers();return;}
 #ifdef MENU_APP
   if (!strncmp(line,"store code ",11)) {
     Serial.printf("[store] code=%s\n",apps::app_store::submitStoreCode(line+11)?"accepted":"rejected");return;
@@ -3229,6 +3690,7 @@ static void handleLine(char* line, uint32_t nowMs) {
   }
   if (strcmp(line, "tutorial reboot") == 0) {
     Serial.println("[tutorial] rebooting; saved progress unchanged");
+    (void)core::store::flushSync(3000u);
     Serial.flush();
     ESP.restart();
     return;
@@ -3279,6 +3741,12 @@ static void handleLine(char* line, uint32_t nowMs) {
   if (handleFactoryCommand(raw)) return;
   if (handleManufacturingCommand(raw)) return;
   if (handleBackendCommand(raw)) return;
+  if (handleAgentAskCommand(raw)) return;
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
+#ifdef MENU_APP
+  if (handleSetupCommand(raw)) return;
+#endif
+#endif
   if (handleApiCommand(raw)) return;
   if (handleOtaAuthCommand(raw)) return;
   // Kami Link over USB for desktop QA (hal::ble::serialLink*): "plink open",
@@ -3349,6 +3817,168 @@ static void handleLine(char* line, uint32_t nowMs) {
         NavHandler::instance().push(&apps::connect_phone::app);
     }
     Serial.println("[phone-link] dev: connect visit requested");
+    return;
+  }
+  if (strcmp(line, "ble status") == 0) {
+    Serial.printf("[ble-cli] started=%u controller=%u connected=%u adv=%u bonds=%d suspended=%u visit=%u uptime_ms=%lu dram_free=%u dram_largest=%u dma_free=%u dma_largest=%u\n",
+                  hal::ble::started() ? 1u : 0u,
+                  hal::ble::controllerActive() ? 1u : 0u,
+                  hal::ble::clientConnected() ? 1u : 0u,
+                  hal::ble::advertising() ? 1u : 0u,
+                  hal::ble::bondCount(),
+                  hal::ble::suspended() ? 1u : 0u,
+                  (unsigned)services::phone_link::visitState(),
+                  (unsigned long)millis(),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return;
+  }
+  // Kami Link radio tuning A/B (applies to the next connection) and the
+  // negotiated parameters of the current one.
+  if (!strncmp(line, "ap battery ", 11)) {   // hotspot guard test: pretend battery %, -1 = real
+    services::video_hotspot::setBatteryOverrideForTest(atoi(line + 11));
+    Serial.printf("[hotspot] battery override=%d\n", atoi(line + 11));
+    return;
+  }
+  if (!strcmp(line, "ap cancel")) { services::video_hotspot::cancel("serial"); return; }
+  if (!strncmp(line, "ap join ", 8)) {
+    const int seconds = atoi(line + 8);
+    if (seconds >= 5 && seconds <= 120) services::video_hotspot::setJoinTimeoutForTest(uint32_t(seconds) * 1000u);
+    Serial.printf("[hotspot] join timeout=%d s%s\n", seconds, seconds >= 5 && seconds <= 120 ? "" : " (ignored: 5..120)");
+    return;
+  }
+  if (!strcmp(line, "ap pass stable") || !strcmp(line, "ap pass rotate")) {
+    // stable = the production per-pairing password (NVS); rotate = fresh per session (dev).
+    services::video_hotspot::setStablePasswordForTest(!strcmp(line, "ap pass stable"));
+    Serial.printf("[hotspot] password mode=%s\n",
+                  services::video_hotspot::stablePasswordForTest() ? "stable (per pairing, NVS)" : "rotate (per session)");
+    return;
+  }
+  if (!strcmp(line, "ap auth wpa2") || !strcmp(line, "ap auth mixed")) {
+    services::video_hotspot::setWpa3ForTest(!strcmp(line, "ap auth mixed"));
+    Serial.printf("[hotspot] next session auth=%s\n", line + 8);
+    return;
+  }
+  if (!strncmp(line, "uplink offer ", 13)) {   // stand-in until the upload queue offers items
+    const uint32_t photo = (uint32_t)strtoul(line + 13, nullptr, 10);
+    Serial.printf("[uplink] offer photo=%lu sent=%u\n", (unsigned long)photo,
+                  services::phone_link::offerUplink(photo) ? 1u : 0u);
+    return;
+  }
+  if (strcmp(line, "ble tune on") == 0 || strcmp(line, "ble tune off") == 0) {
+    hal::ble::setLinkTuning(strcmp(line, "ble tune on") == 0);
+    return;
+  }
+  // BLE + Wi-Fi coexistence switches (A/B) and the network usability probe.
+  if (strncmp(line, "coex", 4) == 0 && (line[4] == 0 || line[4] == ' ')) {
+    if (!strcmp(line, "coex ble-wifi on")) hal::wifi::setBleWithWifi(true);
+    else if (!strcmp(line, "coex ble-wifi off")) hal::wifi::setBleWithWifi(false);
+    else if (!strcmp(line, "coex keep-ble on")) hal::wifi::setKeepBleForWork(true);
+    else if (!strcmp(line, "coex keep-ble off")) hal::wifi::setKeepBleForWork(false);
+    else if (!strcmp(line, "coex adv qa1931")) hal::ble::setAdvertisingPolicy(true);
+    else if (!strcmp(line, "coex adv default")) hal::ble::setAdvertisingPolicy(false);
+    const auto net = services::net_poll::networkState();
+    Serial.printf("[coex] ble_with_wifi=%u keep_ble_for_work=%u adv=%s tuning=%u probe=%u net=%s\n",
+                  hal::wifi::bleWithWifi() ? 1u : 0u, hal::wifi::keepBleForWork() ? 1u : 0u,
+                  hal::ble::advertisingPolicy() ? "qa1931" : "default", hal::ble::linkTuning() ? 1u : 0u,
+                  services::net_poll::healthProbe() ? 1u : 0u,
+                  net == services::net_poll::NetState::Usable ? "usable"
+                  : net == services::net_poll::NetState::Degraded ? "degraded" : "unknown");
+    hal::wifi::logCoexHeap("coex status");
+    return;
+  }
+  if (!strcmp(line, "net probe on") || !strcmp(line, "net probe off")) {
+    services::net_poll::setHealthProbe(!strcmp(line, "net probe on"));
+    return;
+  }
+  if (!strncmp(line, "net probe url ", 14)) {
+    services::net_poll::setHealthProbeUrlForTest(strcmp(line + 14, "reset") ? line + 14 : "");
+    services::net_poll::requestHealthProbe();
+    return;
+  }
+  // Bench fixture: Wi-Fi radio off with Kami Link kept advertising ("sta on"
+  // restores Wi-Fi through the normal owner). Peers reconnect after this.
+  if (!strcmp(line, "sta off")) {
+    hal::wifi::stop();
+    const bool ble = hal::ble::init(BLE_DEVICE_NAME);
+    Serial.printf("[wifi-dev] sta off ble=%u\n", ble ? 1u : 0u);
+    return;
+  }
+  if (!strcmp(line, "sta on")) {
+    hal::wifi::scheduleRestore();
+    Serial.println("[wifi-dev] sta on (restore scheduled)");
+    return;
+  }
+  if (!strcmp(line, "sta drop")) {   // fault injection: STA disconnect; normal rejoin follows
+    hal::wifi::disconnect();
+    Serial.println("[wifi-dev] STA disconnect requested");
+    return;
+  }
+  if (!strcmp(line, "net probe now")) {
+    services::net_poll::requestHealthProbe();
+    Serial.println("[net-probe] requested");
+    return;
+  }
+  if (strcmp(line, "ble link") == 0 || strcmp(line, "ble tune") == 0) {
+    hal::ble::logLinkParams("query");
+    return;
+  }
+  if (strcmp(line, "ble clear-bonds") == 0) {
+    const bool ok = hal::ble::clearBonds();
+    Serial.printf("[ble-cli] clear-bonds ok=%u started=%u connected=%u adv=%u bonds=%d\n",
+                  ok ? 1u : 0u,
+                  hal::ble::started() ? 1u : 0u,
+                  hal::ble::clientConnected() ? 1u : 0u,
+                  hal::ble::advertising() ? 1u : 0u,
+                  hal::ble::bondCount());
+    return;
+  }
+  if (strcmp(line, "ble start") == 0) {
+    const bool ok = hal::ble::init(BLE_DEVICE_NAME);
+    if (ok) hal::wifi::applyModemSleepPolicy();
+    Serial.printf("[ble-cli] start=%u started=%u controller=%u uptime_ms=%lu dram_free=%u dram_largest=%u dma_free=%u dma_largest=%u\n",
+                  ok ? 1u : 0u, hal::ble::started() ? 1u : 0u, hal::ble::controllerActive() ? 1u : 0u,
+                  (unsigned long)millis(),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return;
+  }
+  if (strcmp(line, "ble stop") == 0) {
+    hal::ble::suspend();
+    hal::wifi::applyModemSleepPolicy();
+    Serial.printf("[ble-cli] stop=1 started=%u controller=%u uptime_ms=%lu dram_free=%u dram_largest=%u dma_free=%u dma_largest=%u\n",
+                  hal::ble::started() ? 1u : 0u, hal::ble::controllerActive() ? 1u : 0u,
+                  (unsigned long)millis(),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return;
+  }
+  if (strcmp(line, "ble visit-test") == 0) {
+    const uint32_t t0 = millis();
+    services::phone_link::openVisit(services::phone_link::Visit::Connect);
+    services::phone_link::service(millis());
+    const bool ready = services::phone_link::visitState() == services::phone_link::VisitState::Ready && hal::ble::started();
+    const uint32_t dramDuring = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const uint32_t dmaDuring = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_DMA);
+    services::phone_link::closeVisit();
+    hal::ble::suspend();
+    hal::wifi::applyModemSleepPolicy();
+    const bool stopped = !hal::ble::started() && hal::ble::controllerActive();
+    Serial.printf("[ble-visit-test] result=%s ready=%u stopped=%u controller=%u elapsed_ms=%lu uptime_ms=%lu dram_during=%lu dma_during=%lu dram_after=%u dram_largest=%u dma_after=%u dma_largest=%u\n",
+                  (ready && stopped) ? "PASS" : "FAIL",
+                  ready ? 1u : 0u, stopped ? 1u : 0u, hal::ble::controllerActive() ? 1u : 0u,
+                  (unsigned long)(millis() - t0), (unsigned long)millis(),
+                  (unsigned long)dramDuring, (unsigned long)dmaDuring,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     return;
   }
   if (strcmp(line, "morning open") == 0) {
@@ -3585,7 +4215,15 @@ static void handleLine(char* line, uint32_t nowMs) {
   }
   if (strcmp(line, "shipping enter confirm") == 0) {
     Serial.println("[shipping] request=enter");
-    if(!control::enterShipping()) Serial.println("[shipping] refused=busy-or-storage");
+    // Shipping always hands the next user a fresh tutorial, like station arm.
+    // Phone-led setup is offered only with no saved Wi-Fi and no account key;
+    // this command does not erase them (use station scrub), so report it.
+    const int wifi = core::secrets::wifiNetworkCount();
+    const bool account = core::secrets::backendConfig().apiKey[0] != 0;
+    if (wifi || account)
+      Serial.printf("[shipping] warning=phone-setup-blocked wifi=%d account=%u (station scrub clears them)\n",
+                    wifi, account ? 1u : 0u);
+    if(!control::enterShipping(true)) Serial.println("[shipping] refused=busy-or-storage");
     return;
   }
   if (strcmp(line, "ota prompt-test") == 0) {
@@ -3765,6 +4403,24 @@ static void handleLine(char* line, uint32_t nowMs) {
     return;
   }
   if(strcmp(line,"pomodoro status")==0) { apps::pomodoro::printStatus(); return; }
+  if(strcmp(line,"stopwatch open")==0) {
+    if(NavHandler::instance().top()!=&apps::stopwatch::app)
+      NavHandler::instance().push(&apps::stopwatch::app);
+    return;
+  }
+  if(strcmp(line,"stopwatch status")==0) { apps::stopwatch::printStatus(); return; }
+  // Drive the shared measurement while the app is not shown (Home readout
+  // checks). The app view re-reads it on its next entry.
+  if(strcmp(line,"stopwatch toggle")==0||strcmp(line,"stopwatch lap")==0||strcmp(line,"stopwatch reset")==0) {
+    const uint32_t now=millis();
+    const char* verb=line+10;
+    const bool ok=verb[0]=='t'?(services::stopwatch::toggle(now),true):verb[0]=='l'?services::stopwatch::lap(now)
+                                                                                      :services::stopwatch::reset(now);
+    Serial.printf("[stopwatch] dev %s ok=%u\n",verb,ok);
+    apps::stopwatch::printStatus();
+    return;
+  }
+  if(strcmp(line,"home readout")==0) { apps::agent::render::printHomeReadout(); return; }
   if(strncmp(line,"pomodoro test ",14)==0) {
     const uint32_t seconds=strtoul(line+14,nullptr,10);
     Serial.printf("[pomodoro-test] accepted=%u seconds=%lu\n",
@@ -3794,8 +4450,35 @@ static void handleLine(char* line, uint32_t nowMs) {
     services::testScheduledDeepSleep((uint32_t)seconds);
     return;
   }
+  if (strncmp(line, "power sleep-drift ", 18) == 0) {
+    const long ppm = strtol(line + 18, nullptr, 10);
+    Serial.printf("[sleep-drift] armed=%u ppm=%ld (next deep sleep, first interval only)\n",
+                  core::board::armDevSleepDrift((int32_t)ppm) ? 1u : 0u, ppm);
+    return;
+  }
+  if (strcmp(line, "sleep trace") == 0) {
+    core::board::printSleepTrace(false);
+    return;
+  }
+  if (strcmp(line, "storage status") == 0 || strcmp(line, "outbox status") == 0) {
+    const auto st = services::storage_actor::stats();
+    const auto sh = core::store::shadowStats();
+    Serial.printf("STORAGE STATUS running=%u cmds=%lu nvsDrains=%lu telDrains=%lu sdOps=%lu drops=%lu qDepth=%lu\n",
+                  services::storage_actor::running() ? 1u : 0u,
+                  (unsigned long)st.commandsProcessed, (unsigned long)st.nvsDrains,
+                  (unsigned long)st.telemetryDrains, (unsigned long)st.sdOps,
+                  (unsigned long)st.queueDrops, (unsigned long)st.queueDepth);
+    Serial.printf("NVS SHADOW hits=%lu misses=%lu enqueued=%lu committed=%lu errors=%lu cached=%lu dirty=%lu\n",
+                  (unsigned long)sh.hits, (unsigned long)sh.misses,
+                  (unsigned long)sh.asyncEnqueued, (unsigned long)sh.asyncCommitted,
+                  (unsigned long)sh.asyncErrors, (unsigned long)sh.cachedEntries,
+                  (unsigned long)sh.dirtyEntries);
+    services::outbox::dumpDebugState();
+    return;
+  }
   if (strcmp(line, "power restart") == 0) {
     Serial.printf("[power-restart] esp_restart epoch=%ld\n", (long)time(nullptr));
+    (void)core::store::flushSync(3000u);
     Serial.flush();
     delay(50);
     esp_restart();
@@ -3821,26 +4504,62 @@ static void handleLine(char* line, uint32_t nowMs) {
     return;
   }
   if (strncmp(line, "time lightsleep-test ", 21) == 0) {
-    // Same radio teardown and 150 ms timer cycle as battery sleep, so the RC
-    // compensation of system time in light sleep can be compared with the host.
+    // Same actor quiescence, radio teardown ordering, and 150 ms timer cycle as
+    // battery sleep, so RC compensation of system time in light sleep can be
+    // compared with the host without racing Wi-Fi/BLE/I2C/storage tasks.
     const unsigned long seconds = strtoul(line + 21, nullptr, 10);
     if (seconds < 5 || seconds > 1800) { Serial.println("[time-lightsleep] usage 5..1800"); return; }
+    if (!services::setupComplete() || !hal::wifi::taskBooted()) {
+      const uint32_t waitStart = millis();
+      while ((!services::setupComplete() || !hal::wifi::taskBooted()) &&
+             (uint32_t)(millis() - waitStart) < 10000u) {
+        core::watchdog::feed();
+        vTaskDelay(pdMS_TO_TICKS(50));
+      }
+      if (!services::setupComplete()) {
+        Serial.println("[time-lightsleep] deferred: setup() not complete");
+        return;
+      }
+    }
+    services::background_network::RadioPause network;
+    const auto paused = network.acquire();
+    if (paused != services::background_network::RadioPause::Result::Acquired) {
+      Serial.printf("[time-lightsleep] deferred: background %s busy\n",
+                    services::background_network::resultName(paused));
+      return;
+    }
     Serial.printf("[time-lightsleep] start s=%lu epoch=%ld\n", seconds, (long)time(nullptr));
-    Serial.flush();
-    hal::ble::deinit();
+    services::sys_hw::pauseForSleep();
+    services::automation::prepareForBatterySleep();
+    (void)services::storage_actor::flush(3000u);
+    // Stop Wi-Fi FIRST so internal DRAM is unfragmented when shutting down the
+    // BT controller and reserving s_controllerHold.
     hal::wifi::stop();
+    vTaskDelay(pdMS_TO_TICKS(20));
+    hal::ble::shutdownForSleep(true);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    Serial.flush();
+    delay(20);
     core::watchdog::unsubscribe();
     const int64_t until = esp_timer_get_time() + (int64_t)seconds * 1000000LL;
     uint32_t cycles = 0;
     while (esp_timer_get_time() < until) {
       esp_sleep_enable_timer_wakeup(150ULL * 1000ULL);
+      hal::sleep_pins::holdForLightSleep();
       esp_light_sleep_start();
+      hal::sleep_pins::releaseAfterLightSleep();
       ++cycles;
+      if ((cycles & 15u) == 0u) vTaskDelay(1);
     }
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     core::watchdog::subscribe();
     core::watchdog::feed();
-    hal::wifi::restore();
+    // Restore BT controller BEFORE Wi-Fi so s_controllerHold reclaims cleanly
+    // with controller=1 before Wi-Fi allocates runtime pools.
     hal::ble::restoreAfterSleep();
+    hal::wifi::restore();
+    services::sys_hw::resumeAfterSleep();
+    network.release();
     Serial.printf("[time-lightsleep] done cycles=%lu epoch=%ld\n", (unsigned long)cycles,
                   (long)time(nullptr));
     return;
@@ -3849,6 +4568,10 @@ static void handleLine(char* line, uint32_t nowMs) {
     const long ppm = strtol(line + 15, nullptr, 10);
     Serial.printf("[time-status] sleep_ppm set=%u value=%ld (RTC record + NVS)\n",
                   core::time::setSleepDriftPpmForTest((int32_t)ppm) ? 1u : 0u, ppm);
+    return;
+  }
+  if (strcmp(line, "time unset") == 0) {   // fault injection: unsynced clock
+    core::time::devForceUnset();
     return;
   }
   if (strcmp(line, "time sntp hold") == 0 || strcmp(line, "time sntp release") == 0) {
@@ -3882,6 +4605,26 @@ static void handleLine(char* line, uint32_t nowMs) {
     for(unsigned mask=0;mask<8;++mask)
       check(core::power_button::wakeRequested(mask&1,mask&2,mask&4)==(mask!=0));
     Serial.printf("[power-test] pass=%u fail=%u hold_ms=%lu wake=ABC\n",pass,fail,(unsigned long)core::power_button::kHoldMs);
+    return;
+  }
+  if(!strncmp(line,"power soak ",11)) {
+    services::startSleepSoak((uint32_t)strtoul(line+11,nullptr,10));
+    return;
+  }
+  if(!strcmp(line,"power ble-keep off")||!strcmp(line,"power ble-keep on")) {
+    hal::ble::setKeepAcrossSleep(!strcmp(line,"power ble-keep on"));
+    Serial.printf("[power-test] BLE controller kept across light sleep: %s\n", line+15);
+    return;
+  }
+  if(!strcmp(line,"power ble-reserve off")||!strcmp(line,"power ble-reserve on")) {
+    services::setSleepBleReserveForTest(!strcmp(line,"power ble-reserve on"));
+    Serial.printf("[power-test] sleep BLE controller reserve %s\n", line+18);
+    return;
+  }
+  if(!strcmp(line,"power drain off")||!strcmp(line,"power drain on")) {
+    // Dev: off = sleep skips the dark upload drain (queue untouched).
+    services::setSleepUploadDrainForTest(!strcmp(line,"power drain on"));
+    Serial.printf("[power-test] sleep upload drain %s\n", line+12);
     return;
   }
   if(strncmp(line,"power test-wake ",16)==0) {
@@ -4145,6 +4888,7 @@ static void handleLine(char* line, uint32_t nowMs) {
     Serial.println("[media-receipt] end");
     return;
   }
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   if (strncmp(line, "media read-errors ", 18) == 0) {
     // Bench: the next N receipt reads fail like an SD/bus error (then discovery rescans).
     const int n = atoi(line + 18);
@@ -4160,6 +4904,7 @@ static void handleLine(char* line, uint32_t nowMs) {
     Serial.printf("[media-foreign] %s ok=%u\n", line + 14, ok ? 1u : 0u);
     return;
   }
+#endif
   if (strcmp(line, "media adoption offer") == 0) {
     // Same call as Settings > Uploads > Search for unsynced photos.
     services::notifyUserActivity();
@@ -4274,28 +5019,33 @@ static void handleLine(char* line, uint32_t nowMs) {
   }
   if (strncmp(line, "sync rule", 9) == 0) {
     // Display-only: feeds these inputs through the live appearance rule.
-    // "sync rule off" | "sync rule linked=1 wifi=1 pending=N active=N stalled=N failed=N progress=P"
+    // "sync rule off" | "sync rule linked=1 wifi=1 pending=N active=N stalled=N failed=N progress=P
+    //  videos=N phone=0|1 charger=0|1" (videos: pending items that are videos)
     const char* args = line + 9;
     while (*args == ' ') ++args;
     if (!strcmp(args, "off")) {
       ui::SystemStatusBar::setSyncRuleFixture(false, true, true, 0, 0, 0, 0, 0xFF);
     } else {
       int linked = 1, wifi = 1, pending = 0, active = 0, stalled = 0, failed = 0, progress = 255;
+      int videos = 0, phone = 0, charger = 0;  // videos: the pending items that are videos
       for (const char* p = args; *p;) {
         char key[12] = {}; int value = 0, used = 0;
         if (sscanf(p, "%11[a-z]=%d%n", key, &value, &used) != 2) {
-          Serial.println("[sync-rule] usage: sync rule off | linked= wifi= pending= active= stalled= failed= progress=");
+          Serial.println("[sync-rule] usage: sync rule off | linked= wifi= pending= active= stalled= failed= progress= videos= phone= charger=");
           return;
         }
         if (!strcmp(key, "linked")) linked = value; else if (!strcmp(key, "wifi")) wifi = value;
         else if (!strcmp(key, "pending")) pending = value; else if (!strcmp(key, "active")) active = value;
         else if (!strcmp(key, "stalled")) stalled = value; else if (!strcmp(key, "failed")) failed = value;
         else if (!strcmp(key, "progress")) progress = value;
+        else if (!strcmp(key, "videos")) videos = value; else if (!strcmp(key, "phone")) phone = value;
+        else if (!strcmp(key, "charger")) charger = value;
         else { Serial.printf("[sync-rule] unknown key %s\n", key); return; }
         p += used; while (*p == ' ') ++p;
       }
       ui::SystemStatusBar::setSyncRuleFixture(true, linked != 0, wifi != 0, pending, active, stalled,
-                                              failed, uint8_t(progress < 0 || progress > 255 ? 255 : progress));
+                                              failed, uint8_t(progress < 0 || progress > 255 ? 255 : progress),
+                                              videos, phone != 0, charger != 0);
     }
     NavHandler::instance().chrome().invalidate();
     services::notifyUserActivity();
@@ -4360,7 +5110,7 @@ static void handleLine(char* line, uint32_t nowMs) {
     return;
   }
   if (handleBatteryCommand(line)) return;
-#if defined(KAMI_GAMES) && KAMI_GAMES
+#if defined(KAMI_GAMES) && KAMI_GAMES && !defined(KAMI_KAPP_GAMES_ONLY)
   if (strcmp(line, "tennis") == 0 || strncmp(line, "tennis ", 7) == 0) { apps::tennis::devCommand(line + 6, Serial); return; }
   if (strcmp(line, "bowl") == 0 || strncmp(line, "bowl ", 5) == 0) { apps::bowling::devCommand(line + 4, Serial); return; }
   if (strcmp(line, "golf") == 0 || strncmp(line, "golf ", 5) == 0) { apps::golf::devCommand(line + 4, Serial); return; }
@@ -4418,8 +5168,80 @@ static void handleLine(char* line, uint32_t nowMs) {
     hal::tasks::dumpStackWatermarks();
     return;
   }
+  if (strcmp(line, "ui stats reset") == 0) {
+    hal::tasks::resetUiLoopPeak();
+    Serial.println("[ui-stats] peak reset");
+    return;
+  }
+  if (strcmp(line, "ui stats") == 0) {
+    const auto st = hal::tasks::uiLoopStats();
+    Serial.printf("[ui-stats] hz=%u loop_us_last=%u loop_us_avg=%u loop_us_max=%u loop_us_peak=%u over_19ms=%lu iters=%lu\n",
+                  (unsigned)st.hz, (unsigned)st.lastUs, (unsigned)st.avgUs,
+                  (unsigned)st.windowMaxUs, (unsigned)st.peakUs,
+                  (unsigned long)st.overBudgetCount, (unsigned long)st.iterations);
+    return;
+  }
   if (strcmp(line, "audio test") == 0 || strcmp(line, "speaker test") == 0) {
     runAudioTest();
+    return;
+  }
+  if (strcmp(line, "audio guard") == 0) {
+    hal::audio::guardDumpSerial("manual");
+    return;
+  }
+  if (strcmp(line, "audio guard reset") == 0) {
+    hal::audio::guardReset();
+    Serial.println("[audio-tx-guard] reset ok");
+    return;
+  }
+  if (strcmp(line, "audio probe") == 0 || strncmp(line, "audio probe ", 12) == 0) {
+    unsigned long ms = 450;
+    unsigned long sr = 44100;
+    if (line[11] == ' ') {
+      unsigned long argMs = 0, argSr = 0;
+      const int parsed = sscanf(line + 12, "%lu %lu", &argMs, &argSr);
+      if (parsed >= 1 && argMs >= 100 && argMs <= 2000) ms = argMs;
+      if (parsed >= 2 && argSr >= 16000 && argSr <= 48000) sr = argSr;
+    }
+    const int uiVol = services::audio::media_volume::volume();
+    const int gainBp = services::audio::media_volume::scaledVolumeBasisPoints();
+    const bool ready = hal::audio::ensurePlaybackReady();
+    const bool begun = ready && hal::audio::txBegin((uint32_t)sr);
+    bool wroteOk = begun;
+    if (begun) {
+      const size_t totalFrames = ((size_t)sr * (size_t)ms) / 1000u;
+      int16_t buf[512]; // 256 stereo frames
+      const float amp = 0.5f * ((float)gainBp / 10000.0f);
+      const float twoPi = 6.2831853f;
+      const float w1 = twoPi * 1000.0f / (float)sr;
+      const float w2 = twoPi * 2500.0f / (float)sr;
+      float p1 = 0.0f, p2 = 0.0f;
+      size_t pos = 0;
+      while (pos < totalFrames) {
+        const size_t n = (totalFrames - pos < 256u) ? (totalFrames - pos) : 256u;
+        for (size_t i = 0; i < n; ++i) {
+          const int16_t s16 = (int16_t)((sinf(p1) + sinf(p2)) * amp * 32767.0f);
+          buf[i * 2] = s16;
+          buf[i * 2 + 1] = s16;
+          p1 += w1;
+          if (p1 >= twoPi) p1 -= twoPi;
+          p2 += w2;
+          if (p2 >= twoPi) p2 -= twoPi;
+        }
+        size_t bw = 0;
+        if (hal::audio::txWrite(buf, n * 2, &bw, pdMS_TO_TICKS(100)) != ESP_OK ||
+            bw != n * 2 * sizeof(int16_t)) {
+          wroteOk = false;
+          break;
+        }
+        pos += n;
+      }
+      hal::audio::txFinishBuffer(pdMS_TO_TICKS(100));
+      hal::audio::txEnd();
+    }
+    Serial.printf("[audio-probe] ok=%u ms=%lu sr=%lu sfxVol=%d mediaVol=%d gain_bp=%d\n",
+                  (ready && begun && wroteOk) ? 1u : 0u, ms, sr,
+                  sfx::volume(), uiVol, gainBp);
     return;
   }
   if (strcmp(line, "audio output") == 0) {
@@ -4488,6 +5310,30 @@ static void handleLine(char* line, uint32_t nowMs) {
       NavHandler::instance().chrome().displayedClock());
     return;
   }
+  if (strcmp(line, "fb dump") == 0) {
+    // Development: the full-screen canvas as RGB565 hex rows (Lua artifacts,
+    // menus; not direct-panel paths). Host: tools/fb_dump_to_png.py.
+    TFT_eSprite& fb = hal::display::canvas();
+    uint16_t* px = static_cast<uint16_t*>(fb.getPointer());
+    const int w = fb.width(), h = fb.height();
+    if (!px || w <= 0 || h <= 0) { Serial.println("FB ERR no canvas"); return; }
+    Serial.printf("FB BEGIN %d %d\n", w, h);
+    static const char digits[] = "0123456789abcdef";
+    char row[4 * 280 + 16];
+    for (int y = 0; y < h; ++y) {
+      int n = snprintf(row, sizeof(row), "FB %03d ", y);
+      for (int x = 0; x < w && n + 4 < int(sizeof(row)); ++x) {
+        const uint16_t v = px[y * w + x];
+        row[n++] = digits[(v >> 12) & 15]; row[n++] = digits[(v >> 8) & 15];
+        row[n++] = digits[(v >> 4) & 15]; row[n++] = digits[v & 15];
+      }
+      row[n] = 0;
+      Serial.println(row);
+      if ((y & 15) == 15) { Serial.flush(); vTaskDelay(1); }
+    }
+    Serial.println("FB END");
+    return;
+  }
   if (strcmp(line, "widget stats") == 0) {
     const auto draw = widgets::drawStats();
     const auto flush = hal::display::flushStats();
@@ -4511,6 +5357,7 @@ static void handleLine(char* line, uint32_t nowMs) {
     apps::mp3_menu::dumpStatus(Serial);
     return;
   }
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
   if (strncmp(line, "playback delay ", 15) == 0) {
     char* end = nullptr;
     const unsigned long ms = strtoul(line + 15, &end, 10);
@@ -4519,9 +5366,14 @@ static void handleLine(char* line, uint32_t nowMs) {
     Serial.printf("[playback-delay] accepted=%u ms=%lu\n", armed, ms);
     return;
   }
+#endif
   if (strcmp(line, "playback status") == 0) {
     Serial.printf("[playback-status] delayed=%u pending=%u retirement=%u codec_generation=%u tx_generation=%u\n",
+#if !(defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN)
         services::audio::PlaybackWorker::finishDelayActiveForTest(),
+#else
+        0u,
+#endif
         services::audio::PlaybackWorker::hasPendingCleanup(), hal::audio::retirementPending(),
         (unsigned)hal::audio::codecConfigGeneration(), (unsigned)hal::audio::txGeneration());
     return;
@@ -4548,6 +5400,10 @@ static void handleLine(char* line, uint32_t nowMs) {
     Serial.printf("[display-dev] direct fill 0x%04X\n", directColor);
     return;
   }
+  if (strcmp(line, "mem profile") == 0) {
+    dumpMemProfile();
+    return;
+  }
   if (strcmp(line, "mem") == 0 || strcmp(line, "heap") == 0) {
     // Internal DRAM (incl. DMA-capable largest block) is what hardware AES /
     // TLS needs; PSRAM figures are for the large app buffers.
@@ -4563,7 +5419,7 @@ static void handleLine(char* line, uint32_t nowMs) {
 
 static void readSerial(uint32_t nowMs) {
   while (Serial.available() > 0) {
-    if (s_sdUpload.active) {
+    if (s_sdUpload.active && !s_sdUpload.generate) {
       pumpSdUpload();
       if (s_sdUpload.active) return;
       continue;
@@ -4611,6 +5467,7 @@ void begin() {
 
 void service(uint32_t nowMs) {
   tooling::serviceCustomAppCommands(nowMs);
+  serviceAgentAsk();
   auto& access=services::manufacturing_access::session();
   if(access.active()&&!hal::power::externalPowerPresent(hal::power::read())){
     access.close();s_tail=s_head;
@@ -4621,6 +5478,7 @@ void service(uint32_t nowMs) {
   pumpMicTuneRecording(nowMs);
   tooling::imu_calibration_commands::service(nowMs);
   pumpSdDownload();
+  pumpSdGenerate();
   readSerial(nowMs);
   // Repeat cumulative progress while waiting for the host. A lost USB status
   // line must not deadlock an otherwise intact stop-and-wait file transfer.

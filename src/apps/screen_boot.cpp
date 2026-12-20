@@ -15,6 +15,7 @@
 #include "assets/boot_double_blink_logo.h"
 #include "assets/boot_double_blink_kami.h"
 #include "ui/eye_rig.h"
+#include "ui/kami_eye_renderer.h"
 #include "config/boot_config.h"
 #include "config/app_config.h"
 #include "config/ui_layout.h"
@@ -52,6 +53,7 @@ struct BootState {
     bool     logoReady    = false;
     bool     eyesReady    = false;
     bool     fastWake = false;  // Deep-sleep wake: straight to Home, no animation.
+    bool     bootSoundPlayed = false;
     bool     bodySoundPlayed = false;
     bool     logoSoundPlayed = false;
     uint32_t signalLastFrameMs = 0;
@@ -682,11 +684,22 @@ static void drawSignalBody(TFT_eSprite& canvas, float timelineProgress,
 }
 
 static void drawSignalEyes(TFT_eSprite& canvas, float scaleY, uint8_t opacity) {
-    ui::eye_rig::draw(canvas, 140-assets::kBootKamiEyesW/2,
-                     116-assets::kBootKamiEyesH/2,
-                     assets::kBootKamiEyesW, assets::kBootKamiEyesH,
-                     ui::eye_rig::kPresets[0].pose, scaleY, kSignalPaper,
-                     0, 0, 0, true, opacity);
+    if (opacity == 0) return;
+    ui::EyeRenderState st{};
+    st.mode           = ui::EyeMode::Boot;
+    st.renderPath     = ui::EyeRenderPath::Framebuffer;
+    st.flags          = ui::kEyeFlagComposite;
+    st.blinkProgress  = 1.0f - scaleY;
+    st.listeningLevel = (float)opacity / 255.0f;
+    st.bgColor        = kSignalPaper;
+    st.screenW        = canvas.width();
+    st.screenH        = canvas.height();
+    st.regionX        = (int16_t)(140 - assets::kBootKamiEyesW / 2);
+    st.regionY        = (int16_t)(116 - assets::kBootKamiEyesH / 2);
+    st.regionW        = (int16_t)assets::kBootKamiEyesW;
+    st.regionH        = (int16_t)assets::kBootKamiEyesH;
+    st.surface        = &canvas;
+    (void)ui::eyeRenderer()->render(st);
 }
 
 static void drawSignalRigidKami(TFT_eSprite& canvas, int centerX, int centerY,
@@ -701,10 +714,21 @@ static void drawSignalRigidKami(TFT_eSprite& canvas, int centerX, int centerY,
     drawSignalMask(canvas, assets::kBootKamiBodyAlpha4,
                    assets::kBootKamiBodyW, assets::kBootKamiBodyH,
                    centerX, centerY, width, bodyHeight, kSignalRed, opacity);
-    ui::eye_rig::draw(canvas, centerX+eyeShiftX-eyeWidth/2,
-                     centerY-1-eyeHeight/2, eyeWidth, eyeHeight,
-                     ui::eye_rig::kPresets[0].pose, eyeScaleY, kSignalPaper,
-                     0, 0, 0, true, opacity);
+    ui::EyeRenderState st{};
+    st.mode           = ui::EyeMode::Boot;
+    st.renderPath     = ui::EyeRenderPath::Framebuffer;
+    st.flags          = ui::kEyeFlagComposite;
+    st.blinkProgress  = 1.0f - eyeScaleY;
+    st.listeningLevel = (float)opacity / 255.0f;
+    st.bgColor        = kSignalPaper;
+    st.screenW        = canvas.width();
+    st.screenH        = canvas.height();
+    st.regionX        = (int16_t)(centerX + eyeShiftX - eyeWidth / 2);
+    st.regionY        = (int16_t)(centerY - 1 - eyeHeight / 2);
+    st.regionW        = (int16_t)eyeWidth;
+    st.regionH        = (int16_t)eyeHeight;
+    st.surface        = &canvas;
+    (void)ui::eyeRenderer()->render(st);
 }
 
 static void drawSignalCircle(TFT_eSprite& canvas, int centerX, int centerY,
@@ -820,6 +844,7 @@ static void signalBootOnEnter() {
     s = BootState{};
     s.phaseStartMs = millis();
     s.signalLastFrameMs = s.phaseStartMs;
+    ui::eyeRenderer()->enterMode(ui::EyeMode::Boot);
     if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
         s.fastWake = true;
         ui::home_eyes::skipAnimationCaches();
@@ -828,7 +853,6 @@ static void signalBootOnEnter() {
     }
     s.externalAnimation = kSignalUseSdOverride && core::boot_animation::begin();
     bindBootAudio();
-    soundBoot.playFromDef(sfx::kSfxBoot, s.phaseStartMs);
     hal::display::markAllDirty();
     if (s.externalAnimation) {
         Serial.println("[boot] SD animation selected; embedded clean-pull is fallback");
@@ -858,6 +882,15 @@ static void signalBootOnTick(uint32_t now) {
             ui::kami_motion::trigger(ui::kami_expression::Action::Wake, now);
         }
         return;
+    }
+    if (!s.bootSoundPlayed) {
+        s.bootSoundPlayed = true;
+        soundBoot.playFromDef(sfx::kSfxBoot, now);
+        // Re-anchor both `now` and animation start after one-time boot codec/I2S
+        // init so `now - s.phaseStartMs` never underflows.
+        now = millis();
+        s.phaseStartMs = now;
+        s.signalLastFrameMs = now;
     }
     const uint32_t elapsed = now - s.phaseStartMs;
     const uint32_t duration = s.externalAnimation

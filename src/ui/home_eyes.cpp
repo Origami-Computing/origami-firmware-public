@@ -1,4 +1,5 @@
 #include "ui/home_eyes.h"
+#include "ui/kami_eye_renderer.h"
 #include "ui/greeting_hand.h"
 #include "ui/outro_greeting.h"
 #include "core/pixel_rle.h"
@@ -6,12 +7,14 @@
 #include "ui/kami_motion.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <SD.h>
 #include <esp_random.h>
 #include <esp_heap_caps.h>
 #include "config/ui_layout.h"
+#include "hal/hal_bus.h"
 #include "hal/hal_display.h"
 #include "hal/hal_imu.h"
+#include "services/sys_hw.h"
+#include "hal/hal_sd.h"
 #include "core/watchdog.h"
 
 namespace ui { namespace home_eyes {
@@ -32,6 +35,11 @@ static bool hearts=false;
 static constexpr int kWidth=252,kHeight=170,kTop=42;
 static int previousTop=-1,previousBottom=-1;
 static int paintFloor=0;  // 0: none; else the first row the open-eye paint leaves alone
+// Home's timekeeping readout keeps its own floor beside the sheet/conversation
+// floor above; every eye paint stops at the higher of the two.
+static int readoutFloor=0;
+static int floorRow(){return !paintFloor?readoutFloor:!readoutFloor?paintFloor:min(paintFloor,readoutFloor);}
+static float travelMin=-23.25f,travelMax=23.25f;
 static bool previousExpression=false;
 static kami_expression::Frame blinkFrame;
 
@@ -144,7 +152,8 @@ static void sample(uint32_t now) {
   current=rig::interpolate(from,target,rig::bezier(t,.37f,0,.63f,1));
   if(t>=1){current=target;transitioning=false;}
 }
-void drawOutroWave(TFT_eSPI& t,uint32_t age){
+namespace detail {
+void drawOutroWaveDirect(TFT_eSPI& t,uint32_t age){
  const auto f=outro_greeting::sample(age);
  const int cx=t.width()/2,cy=kTop+kHeight/2;
  t.fillRect(0,0,t.width(),t.height(),TFT_WHITE);
@@ -154,12 +163,23 @@ void drawOutroWave(TFT_eSPI& t,uint32_t age){
  else rig::drawWakeFace(t,cx+int(lroundf(f.x))-kWakeW/2,cy-kWakeH/2,kWakeW,kWakeH,index/40.f);
  greeting_hand::draw(t,f,cx,cy);
 }
+}  // namespace detail
+void drawOutroWave(TFT_eSPI& t,uint32_t age){
+ EyeRenderState st{};
+ st.mode=EyeMode::Boot;st.renderPath=EyeRenderPath::Framebuffer;st.flags=kEyeFlagWakeOutro;
+ st.elapsedMs=age;st.screenW=t.width();st.screenH=t.height();st.regionW=t.width();st.regionH=t.height();
+ st.surface=&t;
+ (void)eyeRenderer()->render(st);
+}
 static void transition(const rig::Pose& pose,float speed) {
   sample(millis());from=current;target=pose;transitionStart=millis();
   transitionMs=(uint32_t)(350.f/rig::clamp(speed,.1f,3.f));transitioning=true;
 }
 bool setEmotion(const char* name,bool immediate) {
   const auto* p=rig::preset(name);if(!p)return false;
+  // Asking again for the current target keeps its transition running, so a
+  // painter may state the emotion it wants every frame.
+  if(!immediate&&!strcmp(emotion,p->name))return true;
   emotion=p->name;
   if(immediate){current=target=from=p->pose;transitioning=false;}
   else transition(p->pose,p->speed);
@@ -195,6 +215,7 @@ bool beginSession(TFT_eSPI& t){
   prepareMotionCache(t);prepareWakeCache(t);
   if(!loaded){loaded=true;frozen=false;offsetX=offsetY=0;setEmotion("neutral",true);resetShellBlink();
     Serial.printf("[eye-rig] ready presets=%u renderer=coverage-v1 sd=0\n",rig::kPresetCount);}
+  eyeRenderer()->enterMode(EyeMode::Home);
   return true;
 }
 bool beginSessionSingleFrame(TFT_eSPI& t){return beginSession(t);}
@@ -229,13 +250,29 @@ static void drawHearts(TFT_eSPI& t,uint32_t now,int top,int bottom){
     t.fillTriangle(x-5,y-1,x+5,y-1,x,y+5,TFT_RED);
   }
 }
+// The rows the eyes own: from the status bar down to the paint floor (a sheet
+// or a conversation's text owns the rows below it).
+static int contentBottom(TFT_eSPI& t){const int f=floorRow();return f>0?min(f,(int)t.height()):(int)t.height();}
+// Clips drawing to the eye rows for raster paths that draw a whole rect (emotion
+// shapes, blinks while posed, expression marks). Intersects with, and restores,
+// any viewport the caller set (the framebuffer path draws inside one).
+struct FloorClip {
+  TFT_eSPI& t;int x,y,w,h;bool datum,on;
+  FloorClip(TFT_eSPI& target,int floorY):t(target),x(target.getViewportX()),y(target.getViewportY()),
+      w(target.getViewportWidth()),h(target.getViewportHeight()),datum(target.getViewportDatum()),on(floorY<y+h){
+    if(on)t.setViewport(x,y,w,max(0,floorY-y),datum);
+  }
+  ~FloorClip(){if(on)t.setViewport(x,y,w,h,datum);}
+};
 static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
   if(!loaded)return false;sample(now);int x,y,w,h;bounds(t,yOff,x,y,w,h);
+  // Every raster path below (wake, expressions, cache) stays above the floor.
+  const int paintFloor=floorRow();FloorClip clip(t,paintFloor>0?paintFloor:(int)t.height());
   float nominal=min(88.f,w/2.8f);
   if(!kami_motion::active(now)&&!strcmp(emotion,"neutral")){
-    float ox=rig::clamp(offsetX,-26.5f,26.5f),oy=rig::clamp(offsetY,-23.25f,23.25f);
+    float ox=rig::clamp(offsetX,-26.5f,26.5f),oy=rig::clamp(offsetY,travelMin,travelMax);
     uint32_t start=micros();
-    if(previousExpression){t.fillRect(0,kSystemStatusBarH,t.width(),t.height()-kSystemStatusBarH,TFT_WHITE);hal::display::markDirty(kSystemStatusBarH,t.height()-kSystemStatusBarH);}
+    if(previousExpression){const int bottom=contentBottom(t);t.fillRect(0,kSystemStatusBarH,t.width(),bottom-kSystemStatusBarH,TFT_WHITE);hal::display::markDirty(kSystemStatusBarH,bottom-kSystemStatusBarH);}
     int top=max(kSystemStatusBarH,(int)floorf(y+h*.5f+oy-kCacheH*.5f)-1);
     int bottom=min((int)t.height(),(int)ceilf(y+h*.5f+oy+kCacheH*.5f)+1);
     int first=previousTop<0?y:min(top,previousTop),last=previousBottom<0?y+h:max(bottom,previousBottom);
@@ -253,8 +290,10 @@ static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
       const bool swap=t.getSwapBytes();t.setSwapBytes(false);
       const uint16_t* pixels=framePixels(motionCache,motionOffsets,index,kCacheFrames,kCacheW*kCacheH);
       const int px=(int)lroundf(x+w*.5f+ox-kCacheW*.5f),py=(int)lroundf(y+h*.5f+oy-kCacheH*.5f);
-      const int rows=min(kCacheH,floorY-py);  // cache rows are contiguous: keep the top ones
-      if(pixels){if(rows>0)t.pushImage(px,py,kCacheW,rows,pixels);}
+      // Cache rows are contiguous: drop the white margin above the status bar
+      // (the eyes may rise to -30 while a readout shows) and rows past the floor.
+      const int skip=max(0,kSystemStatusBarH-py),rows=min(kCacheH,floorY-py)-skip;
+      if(pixels){if(rows>0)t.pushImage(px,py+skip,kCacheW,rows,pixels+skip*kCacheW);}
       else if(homeSqueeze>0||!blinking)rig::drawHomeMorph(t,x,y,w,h,homeSqueeze,homeSqueeze>0?1:blink,nominal,ox,oy,first-y,last-y);
       else rig::drawExpression(t,x,y,w,h,current,blinkFrame,TFT_WHITE,nominal,rig::kHomeSpacing,ox,oy);
       t.setSwapBytes(swap);
@@ -279,18 +318,21 @@ static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
     const uint32_t expressionStart=micros();
     // Decorative marks reach beyond the ordinary eye backing rectangle. Restore
     // their complete region on every event frame, including the recovery frame.
-    t.fillRect(0,kSystemStatusBarH,t.width(),t.height()-kSystemStatusBarH,TFT_WHITE);
+    const int bottom=contentBottom(t);
+    t.fillRect(0,kSystemStatusBarH,t.width(),bottom-kSystemStatusBarH,TFT_WHITE);
+    {FloorClip clip(t,bottom);
     if(expression.startleMix>=0)
       rig::drawExpression(t,0,kSystemStatusBarH,t.width(),t.height()-kSystemStatusBarH,current,expression,TFT_WHITE,nominal,rig::kHomeSpacing,0,-12);
     else rig::drawExpression(t,x,y,w,h,current,expression,TFT_WHITE,nominal,rig::kHomeSpacing);
     rig::drawExpressionMarks(t,0,kSystemStatusBarH,t.width(),t.height()-kSystemStatusBarH,
                             x+w*.5f,y+h*.5f,nominal,expression);
+    }
     previousExpression=true;previousTop=y;previousBottom=y+h;++frames;
     lastRenderUs=micros()-expressionStart;maxRenderUs=max(lastRenderUs,maxRenderUs);
-    hal::display::markDirty(kSystemStatusBarH,t.height()-kSystemStatusBarH);return true;
+    hal::display::markDirty(kSystemStatusBarH,bottom-kSystemStatusBarH);return true;
   }
-  if(previousExpression){t.fillRect(0,kSystemStatusBarH,t.width(),t.height()-kSystemStatusBarH,TFT_WHITE);
-    hal::display::markDirty(kSystemStatusBarH,t.height()-kSystemStatusBarH);previousTop=-1;previousBottom=-1;previousExpression=false;}
+  if(previousExpression){const int bottom=contentBottom(t);t.fillRect(0,kSystemStatusBarH,t.width(),bottom-kSystemStatusBarH,TFT_WHITE);
+    hal::display::markDirty(kSystemStatusBarH,bottom-kSystemStatusBarH);previousTop=-1;previousBottom=-1;previousExpression=false;}
   float ew=nominal*(1+(current.scale-1)*.4f);
   float eh=nominal*91.f/67.f*current.scale*blink;
   float pair=rig::centerSeparation(nominal,rig::kHomeSpacing)+ew;
@@ -315,7 +357,9 @@ static bool paint(TFT_eSPI& t,float blink,int yOff,uint32_t now){
   lastRenderUs=micros()-start;maxRenderUs=max(lastRenderUs,maxRenderUs);++frames;
   hal::display::markDirty(dirtyTop,dirtyBottom-dirtyTop);return true;
 }
-bool drawTravelEyes(TFT_eSPI& t,float avatar,float offsetX,float offsetY){
+namespace detail {
+bool paintFrame(TFT_eSPI& t,float blink,int yOff,uint32_t now){return paint(t,blink,yOff,now);}
+bool drawTravelEyesDirect(TFT_eSPI& t,float avatar,float ox,float oy){
   if(!motionCache)return false;
   const float a=rig::clamp(avatar,0,1);
   const int frame=(int)lroundf(a*30);
@@ -323,7 +367,7 @@ bool drawTravelEyes(TFT_eSPI& t,float avatar,float offsetX,float offsetY){
   const float pair=rig::centerSeparation(nominal,.9f+.1f*sampled)+nominal;
   const int w=min(kCacheW,2*((int)ceilf(pair*.5f)+1));
   const int h=min(kCacheH,2*((int)ceilf(nominal*91.f/134.f)+1));
-  const int x=(int)lroundf(140-102*a+offsetX-w*.5f),y=(int)lroundf(127-75*a+offsetY-h*.5f);
+  const int x=(int)lroundf(140-102*a+ox-w*.5f),y=(int)lroundf(127-75*a+oy-h*.5f);
   const uint16_t* pixels=framePixels(motionCache,motionOffsets,47+frame,kCacheFrames,kCacheW*kCacheH);
   if(!pixels)return false;
   const uint16_t* src=pixels+(kCacheH-h)/2*kCacheW+(kCacheW-w)/2;
@@ -331,56 +375,242 @@ bool drawTravelEyes(TFT_eSPI& t,float avatar,float offsetX,float offsetY){
   for(int row=0;row<h;++row)t.pushImage(x,y+row,w,1,src+row*kCacheW);
   t.setSwapBytes(swap);return true;
 }
-bool drawThinkingEyes(TFT_eSPI& t,float settle,uint32_t now,bool onlyChanged){
+// While Kami reads, the lids step up to ~30 times a second but each step
+// changes only the rows around the lid edges. Remember each row's hash and
+// ink extent, push only the rows that changed and flush just that span, so a
+// lid step and the light sweep fit one panel refresh. A full repaint (or a
+// blink, drawn by the expression path) starts the record again.
+namespace {
+constexpr int kThinkX=14,kThinkY=42,kThinkW=252,kThinkH=170,kThinkFirst=18,kThinkLast=152;
+struct ThinkingRows {
+  uint32_t hash[kThinkH];int16_t left[kThinkH],right[kThinkH];bool valid=false;
+};
+ThinkingRows thinkingRows;
+struct ChangedRowSurface {
+  TFT_eSPI& t;ThinkingRows& rows;bool reset;
+  int top=kThinkH,bottom=-1,x0=kThinkW,x1=0;
+  bool getSwapBytes(){return t.getSwapBytes();}
+  void setSwapBytes(bool v){t.setSwapBytes(v);}
+  uint16_t readPixel(int x,int y){return t.readPixel(x,y);}
+  void pushImage(int x,int y,int w,int h,const uint16_t* data){
+    const int row=y-kThinkY;
+    if(h!=1||w!=kThinkW||row<0||row>=kThinkH){t.pushImage(x,y,w,h,data);reset=true;top=0;bottom=kThinkH-1;x0=0;x1=kThinkW;return;}
+    uint32_t hash=2166136261u;int l=w,r=0;
+    for(int i=0;i<w;++i){hash=(hash^data[i])*16777619u;if(data[i]!=0xffff){if(i<l)l=i;r=i+1;}}
+    if(!reset&&rows.hash[row]==hash)return;
+    t.pushImage(x,y,w,1,data);
+    // Flush the old and the new ink; a reset flushes the whole row.
+    const int dl=reset?0:min(l,(int)rows.left[row]),dr=reset?w:max(r,(int)rows.right[row]);
+    rows.hash[row]=hash;rows.left[row]=(int16_t)l;rows.right[row]=(int16_t)r;
+    if(dl<dr){top=min(top,row);bottom=max(bottom,row);x0=min(x0,dl);x1=max(x1,dr);}
+  }
+};
+}  // namespace
+bool drawThinkingEyesDirect(TFT_eSPI& t,float lidMix,uint32_t now,bool onlyChanged){
   static int lastPose=-1,lastPhase=-1000;
   const float blink=closure(now);
-  const int poseStep=(int)lroundf(rig::clamp(settle,0,1)*24);
+  const int poseStep=(int)lroundf(rig::clamp(lidMix,0,1)*120);  // a quarter pixel of lid travel
   const int phase=blinking?(int)(kami_expression::blinkCacheMs(now-blinkStart,hold)/10):-1;
   if(onlyChanged && poseStep==lastPose && phase==lastPhase)return false;
   lastPose=poseStep;lastPhase=phase;
-  const auto pose=rig::quietThinkingPose(settle);
-  if(blinking && blinkFrame.shape!=kami_expression::Shape::Open)
-    rig::drawExpression(t,14,42,252,170,pose,blinkFrame,TFT_WHITE,88,rig::kHomeSpacing);
-  else rig::draw(t,14,42,252,170,pose,blink,TFT_WHITE,88,0,0,false,255,18,152,rig::kHomeSpacing);
-  hal::display::markDirty(60,134);
+  const auto pose=rig::thinkingPose(lidMix);
+  if(blinking && blinkFrame.shape!=kami_expression::Shape::Open){
+    rig::drawExpression(t,kThinkX,kThinkY,kThinkW,kThinkH,pose,blinkFrame,TFT_WHITE,88,rig::kHomeSpacing);
+    thinkingRows.valid=false;
+    hal::display::markDirty(kThinkY+kThinkFirst,kThinkLast-kThinkFirst);
+    return true;
+  }
+  ChangedRowSurface surface{t,thinkingRows,!onlyChanged||!thinkingRows.valid};
+  rig::drawRaster(surface,kThinkX,kThinkY,kThinkW,kThinkH,pose,blink,TFT_WHITE,88,0,0,false,255,
+                  kThinkFirst,kThinkLast,rig::kHomeSpacing,1);
+  thinkingRows.valid=true;
+  if(surface.bottom>=surface.top)
+    hal::display::markDirtyRect(kThinkX+surface.x0,kThinkY+surface.top,surface.x1-surface.x0,
+                                surface.bottom-surface.top+1);
   return true;
 }
-bool drawConversationEyes(TFT_eSPI& t,float x,float y,uint32_t now,bool onlyChanged){
+bool drawConversationEyesDirect(TFT_eSPI& t,float x,float y,uint32_t now,bool onlyChanged,int floorY){
   static int lastX=-1000,lastY=-1000,lastBlink=-1000;
   homeSqueeze=0;offsetX=x;offsetY=y;
   const float blink=closure(now);
   const int bx=(int)lroundf(48+x),by=(int)lroundf(61+y);
   const int phase=blinking?(int)(kami_expression::blinkCacheMs(now-blinkStart,hold)/10):-1;
-  if(onlyChanged && motionCache && bx==lastX && by==lastY && phase==lastBlink)return false;
+  // An emotion transition repaints every frame even when nothing else moved.
+  if(onlyChanged && motionCache && !transitioning && bx==lastX && by==lastY && phase==lastBlink)return false;
   lastX=bx;lastY=by;lastBlink=phase;
-  return paint(t,blink,0,now);
+  // The caller's text owns the rows from floorY down for this paint only
+  // (Home keeps its own floor for sheets).
+  const int savedFloor=paintFloor;
+  if(floorY>0)paintFloor=savedFloor>0?min(savedFloor,floorY):floorY;
+  const bool painted=paint(t,blink,0,now);
+  paintFloor=savedFloor;
+  return painted;
 }
-float sharedBlink(uint32_t now){return closure(now);}
-void invalidatePaint(){previousTop=previousBottom=-1;previousExpression=false;}
-void setPaintFloor(int y){paintFloor=y>0?y:0;}
-bool drawFrame(TFT_eSPI& t,int frame,int yOff){
-  if(frame<0||frame>=3)return false;
-  return paint(t,frame==0?1:frame==1?.5f:.05f,yOff,millis());
-}
-bool serviceEyesShell(TFT_eSPI& t,int yOff){
+bool serviceEyesShellDirect(TFT_eSPI& t,int yOff){
   if(!loaded||frozen)return false;
   uint32_t now=millis();
-  if(tapEnabled&&hal::imu::isReady()&&hal::imu::pollTap(now)){
+  static bool s_tapSynced=false;
+  static uint32_t s_lastTapSeq=0;
+  if(services::sys_hw::running()){
+    if(!s_tapSynced||!tapEnabled){
+      s_lastTapSeq=services::sys_hw::imuSnapshot().tapSeq;
+      s_tapSynced=true;
+    }else if(services::sys_hw::consumeTap(s_lastTapSeq)){
+      heartStart=now;hearts=true;requestShellBlinkHold(700);
+    }
+  }else if(tapEnabled&&hal::imu::isReady()&&hal::imu::pollTap(now)){
     heartStart=now;hearts=true;requestShellBlinkHold(700);
   }
   return paint(t,closure(now),yOff,now);
 }
-bool serviceShellBlink(TFT_eSPI& t){return serviceEyesShell(t);}
-bool advanceOpenEyeOverlay(TFT_eSPI& t,int yOff,uint32_t now){return paint(t,1,yOff,now);}
-bool drawFrameToPanel(TFT_eSPI& t,int frame,int x,int y,int w,int h,uint16_t bg){
+bool drawFrameToPanelDirect(TFT_eSPI& t,int frame,int x,int y,int w,int h,uint16_t bg){
   if(!loaded||frame<0||frame>=3)return false;sample(millis());
   rig::draw(t,x,y,w,h,current,frame==0?1:frame==1?.5f:.05f,bg,88.f*w/kWidth,
             offsetX*w/kWidth,offsetY*h/kHeight,false,255,0,-1,rig::kHomeSpacing);
   hal::display::markDirty(y,h);return true;
 }
-bool drawMiniFrameToPanel(TFT_eSPI& t,int frame,int x,int y,int w,int h,uint16_t bg){
+bool drawMiniFrameToPanelDirect(TFT_eSPI& t,int frame,int x,int y,int w,int h,uint16_t bg){
   if(frame<0||frame>=3)return false;
   rig::draw(t,x,y,w,h,current,frame==0?1:frame==1?.5f:.05f,bg);hal::display::markDirty(y,h);return true;
+}
+bool paintSleepFrameDirect(TFT_eSPI& t,uint32_t now,int yOff){
+  return paint(t,1,yOff,now);
+}
+void drawSleepingPoseDirect(TFT_eSPI& t){
+  skipAnimationCaches();
+  beginSession(t);offsetX=offsetY=0;frozen=false;blinking=false;setEmotion("neutral",true);
+  kami_motion::hold(kami_expression::Action::Sleep,
+                    kami_expression::kSleepCloseMs+kami_expression::kSleepPoseHoldMs-1);
+  paint(t,1,0,millis());hal::display::flush();
+  kami_motion::reset();  // Boot decides whether to greet; nothing stays held.
+}
+}  // namespace detail
+bool drawTravelEyes(TFT_eSPI& t,float avatar,float ox,float oy){
+  EyeRenderState st{};
+  st.mode=EyeMode::Leap;st.renderPath=EyeRenderPath::DirectBand;st.flags=kEyeFlagTravel;
+  st.squeeze=avatar;st.gazeX=ox;st.gazeY=oy;st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+bool drawThinkingEyes(TFT_eSPI& t,float lidMix,uint32_t now,bool onlyChanged){
+  EyeRenderState st{};
+  st.mode=EyeMode::Agent;st.renderPath=EyeRenderPath::DirectBand;
+  st.flags=kEyeFlagThinking|(onlyChanged?kEyeFlagOnlyChanged:0);
+  st.squeeze=lidMix;st.elapsedMs=now;st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+bool drawConversationEyes(TFT_eSPI& t,float x,float y,uint32_t now,bool onlyChanged,int floorY){
+  EyeRenderState st{};st.paintFloorY=(int16_t)floorY;
+  st.mode=EyeMode::Agent;st.renderPath=EyeRenderPath::DirectBand;
+  st.flags=onlyChanged?kEyeFlagOnlyChanged:0;
+  st.gazeX=x;st.gazeY=y;st.elapsedMs=now;st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+namespace {
+// One preset, bounded PSRAM, shared Home decode surface. The live rig remains
+// available for cold frames, low memory, blinks and interrupted reactions.
+constexpr int kReactionSteps=16,kReactionH=144,kReactionTop=2;
+constexpr int kReactionX=(280-kCacheW)/2;
+constexpr size_t kReactionWords=48*1024;
+static_assert(kCacheW*kReactionH<=kWakeW*kWakeH,"Home decode surface");
+uint16_t* reactionCache=nullptr;
+size_t reactionOffsets[kReactionSteps+2]{};
+const rig::Preset* cachedReaction=nullptr;
+int reactionFrames=0;
+bool reactionFull=false;
+struct ReactionSurface {
+  bool getSwapBytes(){return false;}
+  void setSwapBytes(bool){}
+  uint16_t readPixel(int,int){return TFT_WHITE;}
+  void pushImage(int,int y,int w,int,const uint16_t* row){
+    memcpy(decodedFrame+(y-kTop-kReactionTop)*kCacheW,row,w*sizeof(uint16_t));
+  }
+};
+template<class Surface>
+void reactionRig(Surface& surface,int x,int y,const rig::Preset& targetPose,float amount,float open){
+  auto face=rig::interpolate(rig::kPresets[0].pose,targetPose.pose,amount);
+  // Keep Home spacing and size. Only the lids and gaze change.
+  face.scale=rig::kPresets[0].pose.scale;
+  rig::drawRaster(surface,x,y,kCacheW,kHeight,face,open,TFT_WHITE,88,0,-21.f*amount,
+                  false,255,kReactionTop,kReactionTop+kReactionH,rig::kHomeSpacing,1);
+}
+}
+void prepareReactionFrame(const char* name){
+  const auto* p=rig::preset(name);
+  if(!decodedFrame||!p)return;
+  if(cachedReaction!=p){
+    cachedReaction=p;reactionFrames=0;reactionFull=false;
+    if(!reactionCache)reactionCache=(uint16_t*)heap_caps_malloc(kReactionWords*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  }
+  if(!reactionCache||reactionFull||reactionFrames>kReactionSteps)return;
+  decodedOwner=nullptr;
+  ReactionSurface surface;
+  reactionRig(surface,kReactionX,kTop,*p,reactionFrames/float(kReactionSteps),1);
+  const size_t offset=reactionOffsets[reactionFrames];
+  const size_t words=core::pixel_rle::encode(decodedFrame,kCacheW*kReactionH);
+  if(offset+words>kReactionWords){reactionFull=true;return;}
+  core::pixel_rle::encode(decodedFrame,kCacheW*kReactionH,reactionCache+offset);
+  reactionOffsets[++reactionFrames]=offset+words;
+}
+void drawReactionEyes(TFT_eSPI& t,const char* name,float amount,uint32_t now){
+  const auto* p=rig::preset(name);
+  if(!p){drawConversationEyes(t,0,0,now,false);return;}
+  const float open=closure(now);
+  const int index=lroundf(rig::clamp(amount,0,1)*kReactionSteps);
+  const int x=(t.width()-kCacheW)/2;
+  const auto* pixels=(p==cachedReaction && open>=.999f && index<reactionFrames)
+      ?framePixels(reactionCache,reactionOffsets,index,reactionFrames,kCacheW*kReactionH):nullptr;
+  if(pixels){
+    const bool swap=t.getSwapBytes();t.setSwapBytes(false);
+    t.pushImage(x,kTop+kReactionTop,kCacheW,kReactionH,pixels);
+    t.setSwapBytes(swap);
+  }else reactionRig(t,x,kTop,*p,amount,open);
+  hal::display::markDirtyRect(x,kTop+kReactionTop,kCacheW,kReactionH);
+}
+float sharedBlink(uint32_t now){return closure(now);}
+void invalidatePaint(){previousTop=previousBottom=-1;previousExpression=false;}
+void setPaintFloor(int y){paintFloor=y>0?y:0;}
+void setReadoutFloor(int y){readoutFloor=y>0?y:0;}
+void setVerticalTravel(float minY,float maxY){travelMin=minY;travelMax=maxY<minY?minY:maxY;}
+bool drawFrame(TFT_eSPI& t,int frame,int yOff){
+  if(frame<0||frame>=3)return false;
+  EyeRenderState st{};
+  st.mode=EyeMode::Home;st.renderPath=EyeRenderPath::DirectBand;st.flags=kEyeFlagStaticFrame;
+  st.blinkProgress=frame==0?0.f:frame==1?.5f:.95f;
+  st.regionY=(int16_t)yOff;st.elapsedMs=millis();st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+bool serviceEyesShell(TFT_eSPI& t,int yOff){
+  EyeRenderState st{};
+  st.mode=EyeMode::Home;st.renderPath=EyeRenderPath::DirectBand;
+  st.flags=frozen?kEyeFlagFreezeBlink:0;
+  st.gazeX=offsetX;st.gazeY=offsetY;st.squeeze=homeSqueeze;
+  st.regionY=(int16_t)yOff;st.elapsedMs=millis();st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+bool serviceShellBlink(TFT_eSPI& t){return serviceEyesShell(t);}
+bool advanceOpenEyeOverlay(TFT_eSPI& t,int yOff,uint32_t now){
+  EyeRenderState st{};
+  st.mode=EyeMode::Home;st.renderPath=EyeRenderPath::DirectBand;st.flags=kEyeFlagStaticFrame;
+  st.blinkProgress=0.f;st.regionY=(int16_t)yOff;st.elapsedMs=now;st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+bool drawFrameToPanel(TFT_eSPI& t,int frame,int x,int y,int w,int h,uint16_t bg){
+  if(frame<0||frame>=3)return false;
+  EyeRenderState st{};
+  st.mode=EyeMode::Home;st.renderPath=EyeRenderPath::DirectBand;st.flags=kEyeFlagStaticFrame;
+  st.blinkProgress=frame==0?0.f:frame==1?.5f:.95f;
+  st.bgColor=bg;st.regionX=(int16_t)x;st.regionY=(int16_t)y;st.regionW=(int16_t)w;st.regionH=(int16_t)h;
+  st.elapsedMs=millis();st.surface=&t;
+  return eyeRenderer()->render(st);
+}
+bool drawMiniFrameToPanel(TFT_eSPI& t,int frame,int x,int y,int w,int h,uint16_t bg){
+  if(frame<0||frame>=3)return false;
+  EyeRenderState st{};
+  st.mode=EyeMode::Avatar;st.renderPath=EyeRenderPath::Framebuffer;
+  st.blinkProgress=frame==0?0.f:frame==1?.5f:.95f;
+  st.bgColor=bg;st.regionX=(int16_t)x;st.regionY=(int16_t)y;st.regionW=(int16_t)w;st.regionH=(int16_t)h;
+  st.elapsedMs=millis();st.surface=&t;
+  return eyeRenderer()->render(st);
 }
 bool drawMiniFrame(TFT_eSprite& t,int frame,uint16_t bg){return drawMiniFrameToPanel(t,frame,0,0,t.width(),t.height(),bg);}
 void setKamiEmotionTargets(const KamiEyeOcc& l,const KamiEyeOcc& r,float speed){
@@ -388,8 +618,11 @@ void setKamiEmotionTargets(const KamiEyeOcc& l,const KamiEyeOcc& r,float speed){
   transition(p,speed);emotion="custom";
 }
 bool loadKamiEmotionFromJsonFile(const char* path){
-  if(!path||!path[0])return false;File f=SD.open(path,FILE_READ);if(!f)return false;
-  if(f.size()>6144){f.close();return false;}JsonDocument doc;auto error=deserializeJson(doc,f);f.close();if(error)return false;
+  if(!path||!path[0]||!hal::bus::lockSpi())return false;
+  fs::File f=hal::sd::openLocked(path,FILE_READ);
+  if(!f){hal::bus::unlockSpi();return false;}
+  if(f.size()>6144){f.close();hal::bus::unlockSpi();return false;}
+  JsonDocument doc;auto error=deserializeJson(doc,f);f.close();hal::bus::unlockSpi();if(error)return false;
   rig::Pose p=current;
   auto read=[](JsonObjectConst o,rig::Lid& lid){
     if(!o["topY"].isNull())lid.topY=o["topY"].as<float>();
@@ -418,20 +651,25 @@ void sleepTransition(TFT_eSPI& t){
   beginSession(t);offsetX=offsetY=0;frozen=false;blinking=false;setEmotion("neutral",true);
   uint32_t start=millis();
   kami_motion::trigger(kami_expression::Action::Sleep,start);
+  eyeRenderer()->enterMode(EyeMode::Sleep);
   while(millis()-start<kami_expression::kSleepCloseMs+kami_expression::kSleepPoseHoldMs){
     // One gentle close, then show the sleeping bowl and Zs before lights out.
     uint32_t now=millis();
-    paint(t,1,0,now);hal::display::flush();core::watchdog::feed();delay(10);
+    EyeRenderState st{};
+    st.mode=EyeMode::Sleep;st.renderPath=EyeRenderPath::DirectBand;
+    st.elapsedMs=now;st.surface=&t;
+    eyeRenderer()->update(st,10u);
+    (void)eyeRenderer()->render(st);
+    hal::display::flush();core::watchdog::feed();delay(10);
   }
   Serial.println("[kami-motion] sleep bowl shown before backlight off");
 }
 void drawSleepingPose(TFT_eSPI& t){
-  skipAnimationCaches();
-  beginSession(t);offsetX=offsetY=0;frozen=false;blinking=false;setEmotion("neutral",true);
-  kami_motion::hold(kami_expression::Action::Sleep,
-                    kami_expression::kSleepCloseMs+kami_expression::kSleepPoseHoldMs-1);
-  paint(t,1,0,millis());hal::display::flush();
-  kami_motion::reset();  // Boot decides whether to greet; nothing stays held.
+  eyeRenderer()->enterMode(EyeMode::Sleep);
+  EyeRenderState st{};
+  st.mode=EyeMode::Sleep;st.renderPath=EyeRenderPath::DirectBand;st.flags=kEyeFlagStaticFrame;
+  st.elapsedMs=millis();st.surface=&t;
+  (void)eyeRenderer()->render(st);
 }
 bool handleDebugCommand(const char* line){
   if(strncmp(line,"eyes ",5))return false;

@@ -6,6 +6,7 @@
 #include <WiFiClientSecure.h>
 #include <esp_heap_caps.h>
 #include <cstring>
+#include <new>
 #include <time.h>
 namespace services { namespace muni {
 namespace {
@@ -31,8 +32,15 @@ private:bool (*cancel_)();uint32_t started_;
 bool fetch(const char* path, bool (*cancelled)(),core::muni::Feed& feed,const char* stopCode=nullptr) {
     if(cancelled())return false;
     Body body(cancelled);if(!body.data)return false;
-    WiFiClientSecure client;tls::useRootBundle(client);client.setHandshakeTimeout(8);
-    HTTPClient http;http.useHTTP10(true);http.setConnectTimeout(4000);http.setTimeout(2000);
+    struct FetchIo { WiFiClientSecure client; HTTPClient http; };
+    void* ioMem=heap_caps_malloc(sizeof(FetchIo),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!ioMem)ioMem=malloc(sizeof(FetchIo));
+    if(!ioMem)return false;
+    struct IoGuard { FetchIo* p; ~IoGuard(){p->~FetchIo();heap_caps_free(p);} } ioGuard{new(ioMem)FetchIo()};
+    WiFiClientSecure& client=ioGuard.p->client;
+    HTTPClient& http=ioGuard.p->http;
+    tls::useRootBundle(client);client.setHandshakeTimeout(8);
+    http.useHTTP10(true);http.setConnectTimeout(4000);http.setTimeout(2000);
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     char url[160];snprintf(url,sizeof(url),"https://sfmta.gtfs.media/gtfs/api/v2/rt/%s",path);
     if(!http.begin(client,url))return false;

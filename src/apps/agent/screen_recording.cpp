@@ -1,3 +1,4 @@
+#include "hal/hal_wifi.h"
 #include "services/agent_transport.h"
 #include "config/screen_chrome_layout.h"
 #include "apps/agent/agent_screens.h"
@@ -45,6 +46,7 @@ void onInput(AgentState& s, hal::input::InputEvent ev) {
             services::agent_transport::closeDocument(); return;
         }
         if (ev.type == ET::ButtonA_Tap) flow::leaveAgentMode();
+        else if (ev.type == ET::ButtonB_Tap) render::nextListeningPage(s);
         return;
     }
     if (ev.type != ET::ButtonA_Release && ev.type != ET::ButtonB_Release) return;
@@ -79,7 +81,9 @@ void tickScreen(uint32_t nowMs) {
         flow::state().suppressHeldChord=true;
         flow::finishRecording();return;
     }
-    if(!flow::wifiReady()) { flow::finishRecording(); return; }
+    // No link ends the take (staging behaviour), except a push-to-talk take
+    // while home Wi-Fi is joining: the transport sends it once joined.
+    if(!flow::wifiReady() && (flow::state().handsFree || !hal::wifi::connecting())) { flow::finishRecording(); return; }
     flow::serviceTurnGesture(nowMs);
     flow::serviceAgentSilence(nowMs);
     serviceScreenTick(nowMs);

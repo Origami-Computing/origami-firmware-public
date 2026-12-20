@@ -8,7 +8,7 @@ MIT at the repository root applies to approved Origami-original work only. Retai
 | Lua 5.4.9 | `lib/lua/LICENSE` | MIT notice retained |
 | Espressif elf_loader 2.1.0 | `lib/esp_elf_loader/license.txt`, `lib/esp_elf_loader/UPSTREAM.md` (pinned commit, local atomic-builtin change) | Apache-2.0 notice retained; only signed Kami app packages are loaded |
 | ggwave 0.4.3 | `lib/ggwave/LICENSE`, `lib/ggwave/src/reed-solomon/LICENSE`, `lib/ggwave/README.origami.md` (local PSRAM arena patch) | MIT notices retained |
-| wpa_supplicant SAE (ESP-IDF v4.4.7) | `vendor/wpa3-sae/README`, `vendor/wpa3-sae/upstream-sha256.json`, `vendor/wpa3-sae/ORIGAMI.md` (leak correction) | BSD-3-Clause notice retained |
+| Google Noto Emoji (reaction icons) | `third_party/noto-reactions/LICENSE.txt`, `third_party/noto-reactions/SOURCES` | Apache-2.0 notice retained (scaled 48px RGB565 derivatives) |
 | minimp3 | `lib/minimp3/LICENSE` | CC0 notice retained |
 | qrcodegen | `lib/qrcodegen/LICENSE` | MIT notice retained |
 | quirc 1.2 | License headers in `lib/quirc` | ISC-style permission retained |

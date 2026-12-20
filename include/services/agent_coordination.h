@@ -32,10 +32,31 @@ void setWorkerPhase(WorkerPhase phase);
 // Transport-worker integration. Acknowledge only after all socket calls and
 // disconnect cleanup have completed. Worker lifetime remains persistent.
 void workerStarted();
-// Called inside the persistent transport worker, before any socket work.
+// Called inside the persistent transport worker (net_task), before any socket work.
 void bindCurrentWorker();
-// True only on the registered transport worker; used by TLS diagnostics.
+// True on the task that owns Agent WS (net_task), regardless of active sub-phase.
+bool isOwnerTask();
+// True only while the owning task is executing Agent transport (not suppressed
+// by a background HTTP sub-phase running on the same net_task actor).
 bool isCurrentWorker();
+// Scoped guard used by net_task when executing non-Agent background HTTP
+// (net_poll, uploads, widget sync, OTA notice) so TransportPause held by that
+// background HTTP never triggers Agent's own TLS handshake cancellation hook.
+class BackgroundIoScope {
+public:
+    BackgroundIoScope();
+    ~BackgroundIoScope();
+    BackgroundIoScope(const BackgroundIoScope&) = delete;
+    BackgroundIoScope& operator=(const BackgroundIoScope&) = delete;
+private:
+    bool prev_ = false;
+};
+// Wired by agent_transport: disconnects the socket synchronously when a
+// TransportPause is acquired from within net_task itself.
+using HookFn = void (*)();
+void setInlineSuspendHook(HookFn fn);
+// Wired by net_actor: wakes net_task promptly on cross-task pause/release.
+void setWakeHook(HookFn fn);
 bool cancelHandshakeForCurrentTask();
 bool suspendRequested();
 void acknowledgeSuspended();

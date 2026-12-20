@@ -23,6 +23,8 @@ Adoption adoption();
 void requestAdoption(bool yes, bool includeDeclined);
 // True while a requested answer has not been applied by a full pass yet.
 bool adoptionPending();
+// Service task: UTC capture time stored in one of our photos, 0 if it has none.
+uint32_t capturedAt(const char* path);
 // Any task: request reconciliation after capture/deletion/manual sync.
 void changed();
 // Capture owner, once after a new original is successfully saved. Updates the

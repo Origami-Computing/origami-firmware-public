@@ -11,10 +11,12 @@
 #include <limits.h>
 #include <new>
 #include <algorithm>
+#include <atomic>
 
 namespace services { namespace custom_apps {
 namespace {
 namespace disk=hal::app_storage;
+std::atomic<uint32_t> s_catalogRevision{1};
 struct PsramAllocator : ArduinoJson::Allocator {
     void* allocate(size_t n) override{return heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);}
     void deallocate(void* p) override{heap_caps_free(p);}
@@ -24,7 +26,7 @@ uint32_t get32(const uint8_t* p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_
 void put32(uint8_t* p,uint32_t v){for(unsigned i=0;i<4;++i)p[i]=uint8_t(v>>(i*8));}
 bool hash(const uint8_t* p,size_t n,uint8_t (&out)[32]){
     mbedtls_sha256_context h;mbedtls_sha256_init(&h);
-    const bool ok=mbedtls_sha256_starts_ret(&h,0)==0 && mbedtls_sha256_update_ret(&h,p,n)==0 && mbedtls_sha256_finish_ret(&h,out)==0;
+    const bool ok=mbedtls_sha256_starts(&h,0)==0 && mbedtls_sha256_update(&h,p,n)==0 && mbedtls_sha256_finish(&h,out)==0;
     mbedtls_sha256_free(&h);return ok;
 }
 void hex(const uint8_t (&bytes)[32],char (&out)[65]){const char* digits="0123456789abcdef";
@@ -53,10 +55,35 @@ Result record(const Identity& id,unsigned index,Record& r){uint8_t b[kRecordByte
     memcpy(r.digest,b+16,32);r.valid=true;return Result::Ok;
 }
 Result records(const Identity& id,Record (&r)[2]){auto s=record(id,0,r[0]);if(s!=Result::Ok)return s;return record(id,1,r[1]);}
-Result loadRecord(const Identity& id,const Record& r,Package& p){if(!r.valid)return Result::Corrupt;if(r.slot==3)return Result::Missing;
+Result loadRecord(const Identity& id,const Record& r,Package& p,View* viewOut=nullptr){if(!r.valid)return Result::Corrupt;if(r.slot==3)return Result::Missing;
     auto s=readPackage(id,r.slot,p);if(s!=Result::Ok)return s;uint8_t digest[32];View v;
     if(p.size!=r.bytes || !hash(p.bytes,p.size,digest)||memcmp(digest,r.digest,32))return Result::Corrupt;
-    s=inspect(p.bytes,p.size,v);if(s!=Result::Ok)return s;return strcmp(v.id,id.id)?Result::Corrupt:Result::Ok;}
+    s=inspect(p.bytes,p.size,v);if(s!=Result::Ok)return s;if(strcmp(v.id,id.id))return Result::Corrupt;
+    if(viewOut)*viewOut=v;return Result::Ok;}
+bool parseHeaderForCatalog(const uint8_t* hdr,size_t got,size_t totalBytes,const Identity& id,Entry& out){
+    if(!hdr||got<12||totalBytes<12||memcmp(hdr,"KAPP",4)||get32(hdr+4)!=1)return false;
+    const size_t manifest=get32(hdr+8);
+    if(!manifest||manifest>kManifestBytes||manifest>totalBytes-12||12+manifest>got)return false;
+    PsramAllocator allocator;JsonDocument doc(&allocator);
+    if(deserializeJson(doc,hdr+12,manifest,DeserializationOption::NestingLimit(4))||!doc.is<JsonObject>())return false;
+    const char* docId=doc["id"],*name=doc["name"],*version=doc["version"];
+    const bool native=!strcmp(doc["kind"]|"","native");
+    if(!validId(docId)||strcmp(docId,id.id)||!text(name,sizeof(out.name))||!text(version,32)||
+       (!native&&strcmp(doc["kind"]|"","lua"))||strcmp(doc["entry"]|"",native?"app.elf":"main.lua")||
+       (doc["api"]|0)!=1)return false;
+    out.native=native;out.hasIcon=false;
+    const char* category=doc["category"]|"";
+    out.isGame=(!strcmp(category,"game"))||isBuiltInGameId(docId);
+    if(!doc["icon"].isNull()){
+        const char* icon=doc["icon"];
+        if(!native||!icon||strlen(icon)!=100)return false;
+        auto nibble=[](char c)->int{return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};
+        for(unsigned i=0;i<50;++i){int a=nibble(icon[2*i]),b=nibble(icon[2*i+1]);if(a<0||b<0)return false;out.icon[i]=(a<<4)|b;}
+        out.hasIcon=true;
+    }
+    snprintf(out.name,sizeof(out.name),"%s",name);
+    return true;
+}
 unsigned newest(const Record (&r)[2]){return r[1].valid && (!r[0].valid||r[1].generation>r[0].generation)?1:0;}
 // Preserve both records' referenced slots, including an incompatible complete
 // version. Bounded third slot avoids directory scans or unbounded garbage lists.
@@ -115,16 +142,23 @@ Result publish(const Identity& id,const uint8_t* bytes,size_t size,bool tombston
     snprintf(leaf,sizeof(leaf),"active-%u",destination);path(id,leaf,file);
     // Publication is not cancellable: a short write/readback fault may already
     // have committed. Preserve all package slots on this uncertain outcome.
-    if(disk::write(id.medium,file,b,sizeof(b))!=disk::Result::Ok)return Result::Uncertain;
+    if(disk::write(id.medium,file,b,sizeof(b))!=disk::Result::Ok){
+        s_catalogRevision.fetch_add(1,std::memory_order_release);
+        return Result::Uncertain;
+    }
     Record confirmed;s=record(id,destination,confirmed);
     if(s!=Result::Ok||!confirmed.valid||confirmed.generation!=generation+1||
        confirmed.slot!=(tombstone?3:target)||confirmed.bytes!=(tombstone?0:size)||
-       memcmp(confirmed.digest,b+16,32))return Result::Uncertain;
+       memcmp(confirmed.digest,b+16,32)){
+        s_catalogRevision.fetch_add(1,std::memory_order_release);
+        return Result::Uncertain;
+    }
     // Cleanup only slots unreferenced by the two retained activation records.
     r[destination]=confirmed;
     for(unsigned i=0;i<3;++i)if((!r[0].valid||r[0].slot!=i)&&(!r[1].valid||r[1].slot!=i)){
         snprintf(leaf,sizeof(leaf),"code-%u.kapp",i);path(id,leaf,file);disk::remove(id.medium,file);
     }
+    s_catalogRevision.fetch_add(1,std::memory_order_release);
     return Result::Ok;
 }
 }
@@ -141,6 +175,15 @@ bool validIdentity(const Identity& id){if(id.medium!=Medium::Sd&&id.medium!=Medi
     if(id.legacy)return id.medium==Medium::Sd && !strcmp(id.origin,"local");
     if(!strcmp(id.origin,"local"))return true;if(strnlen(id.origin,65)!=64)return false;
     for(unsigned i=0;i<64;++i)if(!((id.origin[i]>='0'&&id.origin[i]<='9')||(id.origin[i]>='a'&&id.origin[i]<='f')))return false;return true;}
+bool isBuiltInGameId(const char* id){
+    if(!id||!id[0])return false;
+    static const char* const kGames[]={
+        "tennis","bowling","golf","dumb_flappy_bird","dumb-flappy-bird",
+        "doodle_jump","doodle-jump","pong","tetris","trex","t-rex",
+    };
+    for(const char* g:kGames)if(!strcmp(id,g))return true;
+    return false;
+}
 Result inspect(const uint8_t* bytes,size_t size,View& out){out={};if(!bytes||size<12||size>kPackageBytes||memcmp(bytes,"KAPP",4))return Result::Invalid;
     if(get32(bytes+4)!=1)return Result::Incompatible;
     const size_t manifest=get32(bytes+8);if(!manifest||manifest>kManifestBytes||manifest>size-12)return Result::Invalid;
@@ -157,7 +200,15 @@ Result inspect(const uint8_t* bytes,size_t size,View& out){out={};if(!bytes||siz
     if(native){
 #ifdef ORIGAMI_NATIVE_APPS
         maximum=native_apps::kMaxBytes;
-        if(!native_apps::verify(id,name,version,doc["native_abi"]|0,doc["source_sha256"]|"",doc["signature"]|"",doc["icon"].isNull()?nullptr:doc["icon"].as<const char*>()))return Result::Incompatible;
+        const unsigned abi=doc["native_abi"]|0;
+        const char* sig=doc["signature"]|"";
+        const char* icon=doc["icon"].isNull()?nullptr:doc["icon"].as<const char*>();
+#if defined(KAMI_RELEASE_LOCKDOWN) && KAMI_RELEASE_LOCKDOWN
+        if(!native_apps::verify(id,name,version,abi,doc["source_sha256"]|"",sig,icon))return Result::Incompatible;
+#else
+        if(abi!=1u)return Result::Incompatible;
+        if(sig[0] && !native_apps::verify(id,name,version,abi,doc["source_sha256"]|"",sig,icon))return Result::Incompatible;
+#endif
 #else
         return Result::Incompatible;
 #endif
@@ -166,6 +217,8 @@ Result inspect(const uint8_t* bytes,size_t size,View& out){out={};if(!bytes||siz
     const uint8_t* script=bytes+12+manifest;const uint8_t* json=script+source;
     if((!native&&(script[0]==0x1b||memchr(script,0,source)))||!matches(script,source,doc["source_sha256"]|"")||!matches(json,data,doc["data_sha256"]|""))return Result::Invalid;
     out.native=native;
+    const char* category=doc["category"]|"";
+    out.isGame=(!strcmp(category,"game"))||isBuiltInGameId(id);
     if(!doc["icon"].isNull()){
         const char* icon=doc["icon"];
         if(!native||!icon||strlen(icon)!=100)return Result::Invalid;
@@ -192,7 +245,7 @@ Result pack(const char* id,const char* name,const char* version,const char* sour
     memcpy(out.bytes+12+n,source,sourceBytes);if(dataBytes)memcpy(out.bytes+12+n+sourceBytes,data,dataBytes);
     out.size=12+n+sourceBytes+dataBytes;View v;return inspect(out.bytes,out.size,v);
 }
-Result load(const Identity& id,Package& out){out.reset();if(!validIdentity(id))return Result::Invalid;
+Result load(const Identity& id,Package& out,View* viewOut){out.reset();if(!validIdentity(id))return Result::Invalid;
     if(id.legacy){if(!hal::sd::mounted())return Result::Unavailable;
         Package scratch;if(!allocate(scratch,kScriptBytes+kDataBytes+2))return Result::NoMemory;
         char file[80];snprintf(file,sizeof(file),"/widgets/%s/main.lua",id.id);size_t n=0;uint32_t modified=0;
@@ -202,16 +255,46 @@ Result load(const Identity& id,Package& out){out.reset();if(!validIdentity(id))r
         char* data=reinterpret_cast<char*>(scratch.bytes+kScriptBytes+1);
         if(hal::sd::exists(file)){if(!hal::sd::fileInfo(file,dn,modified)||dn>kDataBytes)return Result::Invalid;
             if(dn && hal::sd::readFile(file,data,dn+1)!=dn)return Result::Io;}
-        return pack(id.id,id.id,"legacy",reinterpret_cast<char*>(scratch.bytes),n,data,dn,out);
+        auto s=pack(id.id,id.id,"legacy",reinterpret_cast<char*>(scratch.bytes),n,data,dn,out);
+        if(s==Result::Ok&&viewOut)s=inspect(out.bytes,out.size,*viewOut);
+        return s;
     }
     auto s=fromDisk(disk::mount(id.medium));if(s!=Result::Ok)return s;Record r[2];s=records(id,r);if(s!=Result::Ok)return s;
     if(!r[0].exists&&!r[1].exists)return Result::Missing;
-    unsigned first=newest(r);s=loadRecord(id,r[first],out);
+    unsigned first=newest(r);s=loadRecord(id,r[first],out,viewOut);
     // Never revive an uninstalled app or silently run an older API after a valid
     // incompatible update. Only damaged/missing package bytes permit fallback.
     if(s==Result::Ok||s==Result::Incompatible||s==Result::NoMemory||s==Result::Io||
        (r[first].valid&&r[first].slot==3))return s;
-    return loadRecord(id,r[1-first],out);
+    return loadRecord(id,r[1-first],out,viewOut);
+}
+Result loadById(const char* id,Package& out,View* viewOut){
+    out.reset();
+    if(!validId(id))return Result::Invalid;
+    constexpr size_t scanEntries=kCatalogEntries+1;
+    Package scratch;if(!allocate(scratch,scanEntries*65))return Result::NoMemory;
+    char* origins=reinterpret_cast<char*>(scratch.bytes);
+    Result firstErr=Result::Missing;
+    // Prefer managed Flash entries over managed SD entries without scanning unrelated SD apps.
+    for(Medium medium:{Medium::Flash,Medium::Sd}){
+        if(disk::mount(medium)!=disk::Result::Ok)continue;
+        bool overflow=false;
+        if(disk::listDirs(medium,"",origins,scanEntries,65,overflow)!=disk::Result::Ok)continue;
+        for(unsigned i=0;i<scanEntries && origins[i*65];++i){
+            Identity cand{};
+            cand.medium=medium;
+            snprintf(cand.origin,sizeof(cand.origin),"%s",origins+i*65);
+            snprintf(cand.id,sizeof(cand.id),"%s",id);
+            if(medium==Medium::Sd){
+                for(char* c=cand.origin;*c;++c)if(*c>='A'&&*c<='Z')*c+='a'-'A';
+            }
+            if(!validIdentity(cand))continue;
+            Result r=load(cand,out,viewOut);
+            if(r==Result::Ok)return Result::Ok;
+            if(r!=Result::Missing && firstErr==Result::Missing)firstErr=r;
+        }
+    }
+    return firstErr;
 }
 Result install(const Identity& id,const uint8_t* b,size_t n,Cancel cancel){return publish(id,b,n,false,cancel);}
 Result uninstall(const Identity& id,Cancel cancel){return publish(id,nullptr,0,true,cancel);}
@@ -219,18 +302,29 @@ bool accountOrigin(const char* url,const char* key,char (&out)[65]){
     if(!url||!key||!url[0]||!key[0])return false;
     mbedtls_sha256_context h;uint8_t digest[32];mbedtls_sha256_init(&h);
     static const char domain[]="kami-custom-apps-v1";
-    bool ok=mbedtls_sha256_starts_ret(&h,0)==0&&mbedtls_sha256_update_ret(&h,reinterpret_cast<const uint8_t*>(domain),sizeof(domain))==0&&
-        mbedtls_sha256_update_ret(&h,reinterpret_cast<const uint8_t*>(url),strlen(url)+1)==0&&
-        mbedtls_sha256_update_ret(&h,reinterpret_cast<const uint8_t*>(key),strlen(key)+1)==0&&mbedtls_sha256_finish_ret(&h,digest)==0;
+    bool ok=mbedtls_sha256_starts(&h,0)==0&&mbedtls_sha256_update(&h,reinterpret_cast<const uint8_t*>(domain),sizeof(domain))==0&&
+        mbedtls_sha256_update(&h,reinterpret_cast<const uint8_t*>(url),strlen(url)+1)==0&&
+        mbedtls_sha256_update(&h,reinterpret_cast<const uint8_t*>(key),strlen(key)+1)==0&&mbedtls_sha256_finish(&h,digest)==0;
     mbedtls_sha256_free(&h);if(ok)hex(digest,out);return ok;
 }
-Result catalog(Catalog& out){out={};
+uint32_t catalogRevision(){return s_catalogRevision.load(std::memory_order_acquire);}
+namespace {
+Result catalogMedia(Catalog& out,bool includeSd){
+    // Reset in place: `out = {}` would materialize a ~6.5 KiB Catalog temporary
+    // on net_task's internal stack (overflowing into adjacent .bss globals).
+    memset(&out,0,sizeof(out));
+    out.count=0;out.overflow=false;
     constexpr size_t scanEntries=kCatalogEntries+1;
     // Scan a bounded number per origin and bound origins as well. Overflow is
     // surfaced, not hidden. Heap scratch avoids TLS worker-stack expansion.
-    Package scratch;if(!allocate(scratch,scanEntries*65+scanEntries*32))return Result::NoMemory;
+    constexpr size_t hdrCap=12+kManifestBytes;
+    Package scratch;if(!allocate(scratch,scanEntries*65+scanEntries*32+hdrCap))return Result::NoMemory;
     char* origins=reinterpret_cast<char*>(scratch.bytes);char* ids=origins+scanEntries*65;
-    for(Medium medium:{Medium::Flash,Medium::Sd}){
+    uint8_t* hdrBuf=reinterpret_cast<uint8_t*>(ids+scanEntries*32);
+    const Medium mediaList[2]={Medium::Flash,Medium::Sd};
+    const size_t mediaCount=includeSd?2u:1u;
+    for(size_t mi=0;mi<mediaCount;++mi){
+        const Medium medium=mediaList[mi];
         if(disk::mount(medium)!=disk::Result::Ok)continue;
         bool overflow=false;auto s=disk::listDirs(medium,"",origins,scanEntries,65,overflow);out.overflow|=overflow;
         if(s!=disk::Result::Ok)continue;
@@ -246,13 +340,32 @@ Result catalog(Catalog& out){out={};
                     for(char* c=e.identity.id;*c;++c)if(*c>='A'&&*c<='Z')*c+= 'a'-'A';
                 }
                 if(!validIdentity(e.identity))continue;
-                Package p;auto result=load(e.identity,p);if(result==Result::Missing)continue;
-                View v;if(result==Result::Ok && inspect(p.bytes,p.size,v)==Result::Ok){snprintf(e.name,sizeof(e.name),"%s",v.name);e.native=v.native;e.hasIcon=v.hasIcon;memcpy(e.icon,v.icon,sizeof(e.icon));}else snprintf(e.name,sizeof(e.name),"%s",e.identity.id);
+                Record r[2];if(records(e.identity,r)==Result::Ok){
+                    if(!r[0].exists&&!r[1].exists)continue;
+                    const unsigned first=newest(r);
+                    if(r[first].valid && r[first].slot==3)continue;
+                    bool parsedFast=false;
+                    if(r[first].valid){
+                        char leaf[20],file[180];snprintf(leaf,sizeof(leaf),"code-%u.kapp",r[first].slot);path(e.identity,leaf,file);
+                        size_t got=0,total=0;
+                        if(disk::readPrefix(e.identity.medium,file,hdrBuf,hdrCap,got,total)==disk::Result::Ok &&
+                           total==r[first].bytes && parseHeaderForCatalog(hdrBuf,got,total,e.identity,e)){
+                            parsedFast=true;
+                        }
+                    }
+                    if(!parsedFast){
+                        Package p;View v;auto result=load(e.identity,p,&v);if(result==Result::Missing)continue;
+                        if(result==Result::Ok){snprintf(e.name,sizeof(e.name),"%s",v.name);e.native=v.native;e.isGame=v.isGame;e.hasIcon=v.hasIcon;memcpy(e.icon,v.icon,sizeof(e.icon));}
+                        else {snprintf(e.name,sizeof(e.name),"%s",e.identity.id);e.isGame=isBuiltInGameId(e.identity.id);}
+                    }
+                }else{
+                    snprintf(e.name,sizeof(e.name),"%s",e.identity.id);e.isGame=isBuiltInGameId(e.identity.id);
+                }
                 if(out.count==kCatalogEntries){out.overflow=true;continue;}out.entries[out.count++]=e;
             }
         }
     }
-    if(hal::sd::mounted()){
+    if(includeSd && hal::sd::mounted()){
         int count=hal::sd::listDirs("/widgets",ids,scanEntries,32);
         for(int i=0;i<count;++i){Entry e;strcpy(e.identity.id,ids+i*32);e.identity.legacy=true;
             if(!validIdentity(e.identity))continue;snprintf(e.name,sizeof(e.name),"%s",e.identity.id);
@@ -267,4 +380,7 @@ Result catalog(Catalog& out){out={};
     });
     return Result::Ok;
 }
+}
+Result catalog(Catalog& out){return catalogMedia(out,true);}
+Result catalogFlash(Catalog& out){return catalogMedia(out,!disk::hasFlashStore());}
 } }

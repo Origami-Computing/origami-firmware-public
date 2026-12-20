@@ -18,7 +18,7 @@ inline std::map<std::string,uint32_t> records;
 inline unsigned millis(){return now;}
 struct Esp { unsigned getPsramSize(){return 8*1048576-4096;} unsigned getFlashChipSize(){return 16*1048576;} };inline Esp ESP;
 inline size_t physicalPsram=8*1048576;
-inline size_t esp_spiram_get_size(){return physicalPsram;}
+inline size_t esp_psram_get_size(){return physicalPsram;}
 constexpr int MALLOC_CAP_SPIRAM=1;
 inline void* heap_caps_malloc(size_t n,int){return malloc(n);} inline void heap_caps_free(void*p){free(p);}
 class Preferences {public:bool begin(const char*,bool){return storeOk;}void end(){} size_t putString(const char*,const char*s){savedSsid=s;return strlen(s);}size_t getString(const char*,char*out,size_t n){strncpy(out,savedSsid.c_str(),n);return savedSsid.size();}};
@@ -30,9 +30,9 @@ namespace camera {struct CameraFrame {const uint8_t*buf;size_t len;uint16_t widt
 namespace imu {inline bool acquireGyroscope(){++gyroUsers;return true;}inline void releaseGyroscope(){--gyroUsers;}inline bool readAxes(int32_t*a,int32_t*g){for(int i=0;i<3;++i){a[i]=moved?1000:0;g[i]=moved?30000:0;}return true;}}
 namespace power {struct Status{uint16_t battery_mv=3800;};struct FuelGaugeTelemetry{uint16_t voltage_mv=3800;};inline Status read(){return {};}inline bool readFuelGauge(FuelGaugeTelemetry&){return gaugeOk;}inline bool externalPowerPresent(Status){return usb;}}
 namespace sd {inline bool mounted(){return sdOk;}inline bool exists(const char*){return !sdData.empty();}inline bool writeFile(const char*,const uint8_t*p,size_t n){sdData.assign((const char*)p,n);return sdOk;}inline size_t readFile(const char*,char*b,size_t n){strncpy(b,sdData.c_str(),n);return sdData.size();}inline bool removeFile(const char*){sdData.clear();return sdOk;}}
-namespace wifi {inline bool connected(){return wifiConnected;}struct Ip{unsigned addr;};inline Ip getSTAIP(){return {wifiConnected?1u:0u};}}
+namespace wifi {inline bool connected(){return wifiConnected;}inline int8_t rssi(){return -45;}inline bool currentSsid(char* out,size_t cap){if(!wifiConnected||!out||!cap)return false;strncpy(out,network.c_str(),cap-1);out[cap-1]=0;return out[0]!=0;}struct Ip{unsigned addr;};inline Ip getSTAIP(){return {wifiConnected?1u:0u};}}
 }
-namespace core {namespace secrets {inline bool addWifiNetwork(const char*,const char*){return storeOk;}} namespace store {inline uint32_t getU32(const char*,const char*k,uint32_t def){return records.count(k)?records[k]:def;}inline bool putU32(const char*,const char*k,uint32_t v){if(!storeOk)return false;records[k]=v;return true;}}}
+namespace core {namespace secrets {inline bool addWifiNetwork(const char*,const char*){return storeOk;}} namespace store {inline uint32_t getU32(const char*,const char*k,uint32_t def){return records.count(k)?records[k]:def;}inline bool putU32(const char*,const char*k,uint32_t v){if(!storeOk)return false;records[k]=v;return true;}inline bool putString(const char*,const char*,const char*s){if(!storeOk)return false;savedSsid=s;return true;}inline bool getString(const char*,const char*,char*out,size_t n,bool=true){if(!storeOk||!out||!n)return false;strncpy(out,savedSsid.c_str(),n-1);out[n-1]=0;return true;}}}
 namespace services {
 namespace wifi_provision {inline bool connectSaved(const char*){return true;}}
 namespace background_network {class PeripheralReservation {bool held=false;public:enum class Result{Acquired};Result acquire(bool){if(!held){held=true;++reservations;}return Result::Acquired;}void release(){if(held){held=false;--reservations;}}};}
@@ -100,7 +100,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         d=Path(folder)
         (d/'fake.h').write_text(FAKE)
-        for name in ['services/camera_session.h','services/microphone_stream.h','services/peripheral_reservation.h','services/wifi_provision.h','services/firmware_update.h','services/wav_capture.h','services/wav_player.h','services/ota_client.h','services/ota_access.h','services/tls_trust.h','services/manufacturing.h','core/board_time.h','core/watchdog.h','core/menu_config.h','hal/hal_io.h','HTTPClient.h','WiFiClientSecure.h','core/secrets.h','core/store.h','hal/hal_imu.h','hal/hal_power.h','hal/hal_sd.h','hal/hal_wifi.h','Preferences.h','WiFi.h','esp_heap_caps.h','soc/esp32s3/spiram.h']:
+        for name in ['services/camera_session.h','services/microphone_stream.h','services/peripheral_reservation.h','services/wifi_provision.h','services/firmware_update.h','services/wav_capture.h','services/wav_player.h','services/ota_client.h','services/ota_access.h','services/tls_trust.h','services/manufacturing.h','core/board_time.h','core/watchdog.h','core/menu_config.h','hal/hal_io.h','HTTPClient.h','WiFiClientSecure.h','core/secrets.h','core/store.h','hal/hal_imu.h','hal/hal_power.h','hal/hal_sd.h','hal/hal_wifi.h','Preferences.h','WiFi.h','esp_heap_caps.h','esp_psram.h']:
             p=d/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('#include "fake.h"\n')
         (d/'main.cpp').write_text(MAIN)
         subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-I'+str(d),'-I'+str(ROOT/'include'),str(ROOT/'src/services/factory_test.cpp'),str(d/'main.cpp'),'-o',str(d/'test')],check=True)

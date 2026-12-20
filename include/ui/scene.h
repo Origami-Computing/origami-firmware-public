@@ -22,6 +22,31 @@ enum class NodeKind : uint8_t {
     QrCode,
     TileGrid,
     Bitmap,
+    Polyline,
+    Image,
+    TextBlock,
+};
+
+enum class ImageFormat : uint8_t {
+    Rgb565   = 0,  ///< Little-endian packed RGB565 (2 bytes/pixel, matches kami.draw.rgb).
+    Rgb565Be = 1,  ///< Big-endian packed RGB565 (2 bytes/pixel).
+    Jpeg     = 2,  ///< Baseline JPEG stream (decoded via esp_new_jpeg into PSRAM scratch).
+};
+
+enum class TextFont : uint8_t {
+    Default = 0,   ///< Existing TFT_eSPI bitmap font (font 1/2/4, textSize 1..6).
+    Smooth  = 1,   ///< Anti-aliased proportional font (assets::ui_text, smoothPx 12..60).
+};
+
+struct Point {
+    int16_t x, y;
+};
+
+struct TextMetrics {
+    int16_t  width;
+    int16_t  height;
+    uint16_t lineCount;
+    uint8_t  linePitch;
 };
 
 enum class TextAlign : uint8_t {
@@ -52,6 +77,8 @@ struct EditableProperty {
 };
 
 struct Node {
+    using Type = NodeKind;
+
     char id[32] = {};
     NodeKind kind  = NodeKind::Rect;
     uint8_t z      = 0;
@@ -71,10 +98,14 @@ struct Node {
     uint16_t bgColor = 0xFFFF;
     uint8_t  font    = 1;
     uint8_t  textSize = 1;
+    TextFont textFont = TextFont::Default;
+    uint8_t  smoothPx = 18;
+    uint8_t  linePitch = 0; // 0 = automatic default pitch for font/size.
     TextAlign align  = TextAlign::TopLeft;
     bool clearTextBg = false;
     bool scrollOnFocus = false; // Full menu caption; registered only during actual rendering.
     char text[160]   = {};
+    const char* longText = nullptr; // Scene-owned text for TextBlock exceeding sizeof(text)-1.
 
     uint32_t value = 0;
     uint32_t max   = 1;
@@ -94,11 +125,36 @@ struct Node {
     uint16_t bitmapHeight = 0;
     uint8_t bitmapBpp = 1;
     bool bitmapTransparent = false; // 4-bit masks composite over the canvas.
+
+    // Polyline vertex slice (owned by Scene's lazy PSRAM/heap vertex pool).
+    const Point* polyPoints = nullptr;
+    uint16_t polyCount = 0;
+
+    // Image payload (RGB565 / RGB565BE / JPEG) + optional source tile crop.
+    const uint8_t* imageData = nullptr;
+    uint32_t imageBytes = 0;
+    uint16_t imageWidth = 0;
+    uint16_t imageHeight = 0;
+    Rect imageTile = {0, 0, 0, 0};
+    ImageFormat imageFormat = ImageFormat::Rgb565;
+
+    // Optional viewport clip rectangle (used by VStack/Scroll containers).
+    Rect clipRect = {0, 0, 0, 0};
+    bool hasClip = false;
 };
 
 class Scene {
 public:
-    static constexpr uint8_t kMaxNodes = 48;
+    static constexpr uint8_t  kMaxNodes          = 160;
+    static constexpr uint16_t kMaxPolylinePoints = 1024;
+    static constexpr uint16_t kMaxTextArenaBytes = 4096;
+
+    Scene() = default;
+    ~Scene();
+    Scene(const Scene& other);
+    Scene& operator=(const Scene& other);
+    Scene(Scene&& other) noexcept;
+    Scene& operator=(Scene&& other) noexcept;
 
     void clear();
 
@@ -109,6 +165,11 @@ public:
                    uint8_t textSize = 1,
                    TextAlign align = TextAlign::TopLeft,
                    uint8_t z = 0);
+    Node* addSmoothLabel(const char* id, Rect rect, const char* text,
+                         uint16_t fgColor, uint16_t bgColor,
+                         uint8_t smoothPx = 18,
+                         TextAlign align = TextAlign::TopLeft,
+                         uint8_t z = 0);
     Node* addProgressBar(const char* id, Rect rect, uint32_t value, uint32_t max,
                          uint16_t trackColor, uint16_t fillColor,
                          uint8_t radius = 3, uint8_t z = 0);
@@ -126,12 +187,26 @@ public:
                       uint16_t emptyColor, bool fillEmpty = false,
                       uint8_t z = 0);
 
-    void render(TFT_eSPI& surface) const;
-
     Node* addBitmap(const char* id, Rect rect, const uint8_t* pixels,
                     uint16_t sourceWidth, uint16_t sourceHeight,
                     uint16_t foreground, uint16_t background, uint8_t z = 0,
                     uint8_t bitsPerPixel = 1);
+
+    Node* addPolyline(const char* id, const Point* points, uint16_t pointCount,
+                      uint16_t color, uint8_t strokeWidth = 1, uint8_t z = 0);
+
+    Node* addImage(const char* id, Rect rect, const uint8_t* data, size_t byteLen,
+                   uint16_t sourceWidth, uint16_t sourceHeight,
+                   ImageFormat format = ImageFormat::Rgb565,
+                   Rect sourceTile = {0, 0, 0, 0}, uint8_t z = 0);
+
+    Node* addTextBlock(const char* id, Rect rect, const char* text,
+                       uint16_t fgColor, uint16_t bgColor,
+                       TextFont font = TextFont::Default, uint8_t sizeOrPx = 1,
+                       TextAlign align = TextAlign::TopLeft,
+                       uint8_t linePitch = 0, uint8_t z = 0);
+
+    void render(TFT_eSPI& surface) const;
 
     /** Render with every node shifted by (dx, dy) — used to draw a scene
      *  inside a sub-region (e.g. below the system status bar) without the
@@ -139,6 +214,7 @@ public:
     void render(TFT_eSPI& surface, int16_t dx, int16_t dy) const;
 
     uint8_t count() const { return count_; }
+    uint16_t polylinePointCount() const { return polyPointCount_; }
     /** An add was refused for capacity since clear(); existing nodes remain valid. */
     bool overflowed() const { return overflowed_; }
     const Node* nodes() const { return nodes_; }
@@ -146,12 +222,34 @@ public:
     const Node* find(const char* id) const;
 
 private:
+    bool ensureNodes();
+    bool ensurePolyPoints();
+    bool ensureTextArena();
+    void releaseStorage();
     Node* addNode(const char* id, NodeKind kind, Rect rect, uint8_t z);
 
-    Node nodes_[kMaxNodes];
+    // Storage is lazily allocated in PSRAM on ESP32 (heap on host) so Scene
+    // stays tiny (< 64 B) on task stacks and out of internal RAM.
+    Node* nodes_ = nullptr;
+    Point* polyPoints_ = nullptr;
+    char* textArena_ = nullptr;
+    uint16_t polyPointCount_ = 0;
+    uint16_t textArenaUsed_ = 0;
     uint8_t count_ = 0;
     bool overflowed_ = false;
 };
+
+/** Smooth proportional font sizing and text measurement helpers. */
+bool isSupportedSmoothSize(int px);
+uint8_t normalizeSmoothSize(int px);
+uint8_t defaultLinePitch(TextFont font, uint8_t sizeOrPx);
+TextMetrics measureText(const char* text, TextFont font = TextFont::Smooth,
+                        uint8_t sizeOrPx = 18);
+TextMetrics measureTextBlock(const char* text, int16_t maxWidth,
+                             TextFont font = TextFont::Smooth,
+                             uint8_t sizeOrPx = 18,
+                             uint8_t linePitch = 0,
+                             uint16_t maxLines = 0);
 
 uint8_t editableProperties(Node& node, EditableProperty* out, uint8_t maxProps);
 

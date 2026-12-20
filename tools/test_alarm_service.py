@@ -43,8 +43,11 @@ inline bool ingestScheduledWithSound(Type,time_t t,const char*,uint32_t id,Alert
 ''')
     write('main.cpp','''#include "services/alarms.h"
 #include "core/store.h"
+#include "core/telemetry.h"
 #include <cassert>
 #include <cstdlib>
+// Logging is independent of the alarm behavior under test.
+void core::telemetry::log(core::telemetry::Level,const char*,const char*,...){}
 std::map<std::string,uint32_t> saved={{"alarmclk/en",1},{"alarmclk/h",8},{"alarmclk/m",15}};
 std::map<uint32_t,time_t> pending={{99,500}};
 bool synced=false,accept=true,timezoneReady=false,writable=true,corrupt=false;
@@ -55,6 +58,7 @@ extern "C" time_t time(time_t*p) {if(p)*p=clockValue;return clockValue;}
 using namespace services::alarms;
 int main(){
  setenv("TZ","UTC0",1);tzset();
+ setMorningScheduledHook([](time_t){++quotes;});
  // An isolated read must not migrate the catalog, touch the snapshot or schedule.
  const auto before=snapshot();
  auto fresh=loadMorning();

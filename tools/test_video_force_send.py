@@ -31,9 +31,9 @@ enum QueueItemStatus:uint8_t {QSTATUS_PENDING,QSTATUS_UPLOADING,QSTATUS_COMPLETE
 '''+block(header,'struct QueueItem {')+';\n'+block(source,'static void clearRetryState(')+r'''
 class UploadQueue {public:
 '''+block(header,'    enum class ForceResult')+r''';
- QueueItem m_items[2]{};int m_count=1,m_mutex=0;
+ QueueItem m_items[2]{};uint8_t m_sessionRetries[2]{};int m_count=1,m_mutex=0;
  char m_forcedItemId[32]{},m_inFlightId[32]{},m_lastStatus[64]{};
- uint32_t m_nextWorkerStartAt=100;std::atomic<bool> m_uploadPaused{false};
+ uint32_t m_nextWorkerStartAt=100;std::atomic<bool> m_uploadPaused{false},m_testFixturesOnly{false};
  bool manifestOk=true;
  bool saveManifestUnlocked(){calls.emplace_back("manifest");return manifestOk;}
  void notifyWorker(){calls.emplace_back("notify");}

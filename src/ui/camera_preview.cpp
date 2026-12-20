@@ -2,9 +2,9 @@
 #include "ui/camera_photographer_view.h"
 #include "hal/hal_display.h"
 #include <esp_heap_caps.h>
+#include <esp_jpeg_dec.h>
 #include <string.h>
 #include <limits.h>
-#include <JPEGDecoder.h>
 namespace ui {
 namespace {
 struct CameraCanvas {
@@ -116,23 +116,55 @@ CameraPreview::Presentation CameraPreview::present(unsigned phase, int pulseAgeM
     return presentNativeFrame(composite_);
 }
 bool CameraPreview::presentFallback(const uint8_t* jpeg, size_t length) {
-  if (!JpegDec.decodeArray(const_cast<uint8_t*>(jpeg), length)) return false;
+  if (!jpeg || !length || length > INT32_MAX) return false;
+  jpeg_dec_config_t config{};
+  config.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
+  config.block_enable = true;
+  jpeg_dec_handle_t dec = nullptr;
+  if (jpeg_dec_open(&config, &dec) != JPEG_ERR_OK || !dec) return false;
 
+  jpeg_dec_io_t io{};
+  jpeg_dec_header_info_t header{};
+  io.inbuf = const_cast<uint8_t*>(jpeg);
+  io.inbuf_len = static_cast<int>(length);
+  int bytes = 0, blocks = 0;
+  if (jpeg_dec_parse_header(dec, &io, &header) != JPEG_ERR_OK ||
+      header.width == 0 || header.height == 0 ||
+      jpeg_dec_get_outbuf_len(dec, &bytes) != JPEG_ERR_OK || bytes <= 0 ||
+      bytes % (header.width * 2) != 0 ||
+      jpeg_dec_get_process_count(dec, &blocks) != JPEG_ERR_OK || blocks <= 0) {
+    jpeg_dec_close(dec);
+    return false;
+  }
+
+  auto* strip = static_cast<uint16_t*>(
+      heap_caps_aligned_calloc(16, 1, size_t(bytes), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!strip) {
+    jpeg_dec_close(dec);
+    return false;
+  }
+
+  io.outbuf = reinterpret_cast<uint8_t*>(strip);
+  const int stripRows = bytes / (header.width * 2);
   auto& d = hal::display::directTft();
-  uint16_t mcu_w = JpegDec.MCUWidth;
-  uint16_t mcu_h = JpegDec.MCUHeight;
-  d.setViewport(0,0,d.width(),d.height()-28,false);
-  while (JpegDec.readSwappedBytes()) {
-    uint16_t* pImg = (uint16_t*)JpegDec.pImage;
-    uint32_t dx = JpegDec.MCUx * mcu_w;
-    uint32_t dy = JpegDec.MCUy * mcu_h;
-    if (dx < (uint32_t)d.width() && dy < (uint32_t)d.height()) {
-      d.pushImage(dx, dy, mcu_w, mcu_h, pImg);
+  d.setViewport(0, 0, d.width(), d.height() - 28, false);
+  bool ok = true;
+  int y = 0;
+  for (int b = 0; b < blocks; ++b) {
+    if (jpeg_dec_process(dec, &io) != JPEG_ERR_OK || io.out_size != bytes) {
+      ok = false;
+      break;
     }
+    if (y < d.height()) {
+      d.pushImage(0, y, header.width, stripRows, strip);
+    }
+    y += stripRows;
   }
   d.resetViewport();
-  hal::display::markAllDirty();
-  return true;
+  heap_caps_free(strip);
+  jpeg_dec_close(dec);
+  if (ok) hal::display::markAllDirty();
+  return ok;
 }
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
 bool CameraPreview::copyCompositeForDevelopment(TFT_eSprite& target)const{

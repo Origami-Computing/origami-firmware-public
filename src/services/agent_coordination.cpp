@@ -15,6 +15,9 @@ constexpr uint32_t kOwners = kAcknowledged - 1;
 std::atomic<uint32_t> pauseState{0};
 std::atomic<bool> active{false};
 std::atomic<WorkerPhase> phase{WorkerPhase::NotStarted};
+std::atomic<bool> backgroundIoActive{false};
+std::atomic<HookFn> inlineSuspendHook{nullptr};
+std::atomic<HookFn> wakeHook{nullptr};
 }
 void setWorkerPhase(WorkerPhase value) { phase.store(value); }
 void workerStarted() { started.store(true); }
@@ -22,10 +25,17 @@ void bindCurrentWorker() {
     worker.store(xTaskGetCurrentTaskHandle());
     started.store(true); // Publish before this task performs its first socket call.
 }
-bool isCurrentWorker() {
+bool isOwnerTask() {
     const TaskHandle_t owner = worker.load();
     return owner && owner == xTaskGetCurrentTaskHandle();
 }
+bool isCurrentWorker() {
+    return isOwnerTask() && !backgroundIoActive.load();
+}
+BackgroundIoScope::BackgroundIoScope() : prev_(backgroundIoActive.exchange(true)) {}
+BackgroundIoScope::~BackgroundIoScope() { backgroundIoActive.store(prev_); }
+void setInlineSuspendHook(HookFn fn) { inlineSuspendHook.store(fn); }
+void setWakeHook(HookFn fn) { wakeHook.store(fn); }
 bool cancelHandshakeForCurrentTask() {
     return isCurrentWorker() && suspendRequested();
 }
@@ -47,6 +57,15 @@ bool TransportPause::pollAcquire() {
             if ((state & kOwners) == kOwners) return false;
         } while (!pauseState.compare_exchange_weak(state, state + 1));
         held_ = true;
+        if (isOwnerTask()) {
+            // Same-task acquisition inside net_task (e.g. account_info, uploads,
+            // widgets::sync, device_fs): disconnect idle Agent WS synchronously
+            // and acknowledge immediately so we never wait on ourselves.
+            if (auto fn = inlineSuspendHook.load()) fn();
+            acknowledgeSuspended();
+            return true;
+        }
+        if (auto fn = wakeHook.load()) fn();
     }
     return !started.load() || (pauseState.load() & kAcknowledged) != 0;
 }
@@ -57,6 +76,7 @@ bool TransportPause::acquire(uint32_t timeoutMs) {
     const uint32_t startMs = millis();
     while (!(pauseState.load() & kAcknowledged) &&
            (uint32_t)(millis() - startMs) < timeoutMs) {
+        if (auto fn = wakeHook.load()) fn();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     const bool ok = (pauseState.load() & kAcknowledged) != 0;
@@ -73,7 +93,12 @@ void TransportPause::release() {
     if (!held_) return;
     held_ = false;
     uint32_t state = pauseState.load();
-    while (!pauseState.compare_exchange_weak(state,
-            (state & kOwners) == 1 ? 0 : state - 1)) {}
+    uint32_t next = 0;
+    do {
+        next = (state & kOwners) == 1 ? 0 : state - 1;
+    } while (!pauseState.compare_exchange_weak(state, next));
+    if (next == 0) {
+        if (auto fn = wakeHook.load()) fn();
+    }
 }
 } }

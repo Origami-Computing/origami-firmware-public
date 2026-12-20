@@ -25,17 +25,19 @@ AgentState s_state;
 AgentState& S(){return s_state;}
 std::vector<int> events;
 namespace motion {void prepareHome(){}void startHome(){}void tick(AgentState&,uint32_t){}void beforeStage(Stage,Stage){}}
-namespace ui {namespace home_motion {struct Model {}; } namespace home_eyes {void setHomeMotion(int,bool){} } namespace listening_style {void prepareCache(){}bool prepare(){return true;}}}
+namespace ui {namespace home_motion {struct Model {float y=0,restY=0;}; } namespace home_eyes {void setHomeMotion(int,bool){} } namespace listening_style {void prepareCache(){}bool prepare(){return true;}}}
 AppPresentation presentationPolicy(){return {};}
 
 ui::home_motion::Model character;uint32_t motionAt=0;bool gravityReady=false;
-bool workerReady=false,failFirstStart=false;unsigned ensureCalls=0;
+float readoutStage=0;void applyReadoutStage(float){}
+bool workerReady=false,failFirstStart=false,g_transportAllowed=true;unsigned ensureCalls=0;
+static bool transportAllowed(){return g_transportAllowed;}
 uint32_t sConnHintEnterMs=0,sConnReadyAtMs=0;bool sConnWasReady=false;
 uint32_t millis(){return 100;}
 struct Logger{void println(const char*){}} Serial;
 #define LOGD(...) ((void)0)
 namespace services{namespace agent_latency{void fail(){}void cancel(){}void replyReady(){}}namespace agent_voice{void resetForEntry(){events.push_back(0);}}}
-namespace render{void paintRecordingBorder(AgentState&,uint32_t,bool){}void releaseChatSprites(AgentState&){events.push_back(1);}void paintEyesHomeStatic(AgentState&){events.push_back(5);}}
+namespace render{bool homeReadoutActive(){return false;}void resetHomeReadout(bool){}void paintRecordingBorder(AgentState&,uint32_t,bool){}void releaseChatSprites(AgentState&){events.push_back(1);}void paintEyesHomeStatic(AgentState&){events.push_back(5);}}
 namespace sfx{void loadVolume(){events.push_back(6);}}
 namespace hal{namespace wifi{bool online=true;bool connected(){return online;}bool connect(){events.push_back(3);return true;}}}
 void goTo(Stage);
@@ -114,6 +116,9 @@ int main(){
  assert(!s_state.resumeNotice && s_state.stage==Stage::Error);
  assert(app.currentScreen==&kScreenError);
  assert((events==std::vector<int>{4,5}));
+ // When onboarding has not finished / no Wi-Fi configured, transport is deferred.
+ dirty(Stage::Eyes);g_transportAllowed=false;app.onEnter();kScreenEyes.onEnter();
+ assert(ensureCalls==0 && !workerReady);g_transportAllowed=true;
  // A failed app-level start gets a second attempt after view/volume setup.
  dirty(Stage::Eyes);failFirstStart=true;app.onEnter();assert(ensureCalls==1&&!workerReady);
  kScreenEyes.onEnter();assert(ensureCalls==2&&workerReady);
@@ -127,6 +132,6 @@ with tempfile.TemporaryDirectory() as d:
     (root/'scene/screen.h').write_text('#pragma once\nstruct App;namespace scene{struct Screen{void(*onEnter)();void(*onExit)();};enum class ScreenTransition{Automatic,Forward,Back,Silent};void switchTo(App*,const Screen*);void switchTo(App*,const Screen*,ScreenTransition);}\n')
     (root/'sfx/audio_group.h').write_text('namespace sfx{inline void setActiveAudioGroup(void*){}}\n')
     (root/'test.cpp').write_text(code)
-    subprocess.run(['c++','-std=c++11','-fsanitize=address,undefined','-I'+str(root),'-I'+str(ROOT/'include'),str(root/'test.cpp'),str(ROOT/'src/scene/screen.cpp'),'-o',str(root/'test')],check=True)
+    subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-I'+str(root),'-I'+str(ROOT/'include'),str(root/'test.cpp'),str(ROOT/'src/scene/screen.cpp'),'-o',str(root/'test')],check=True)
     subprocess.run([str(root/'test')],check=True)
 print('PASS activation, offline reconnect, resume by interrupted view, all stage transitions, actual Eyes entry and post-view transport retry')

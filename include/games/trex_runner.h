@@ -91,7 +91,7 @@ struct Runner {
  void advance(uint32_t ms){
    if(ready||paused||dead)return;
    // Bound pathological stalls; all clocks slow together, never just motion.
-   remainder+=std::min(ms,250u);
+   remainder+=std::min<uint32_t>(ms,250u);
    while(remainder>=8&&!dead){remainder-=8;step();}
  }
 };

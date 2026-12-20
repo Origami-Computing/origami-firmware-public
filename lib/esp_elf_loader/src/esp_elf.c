@@ -331,7 +331,12 @@ static int esp_elf_load_section(esp_elf_t *elf, const elf_source_t *src,
 
                 elf->sec[ELF_SEC_TEXT].v_addr  = shdr[i].addr;
                 text_size = shdr[i].size;
-                elf->sec[ELF_SEC_TEXT].size    = ELF_ALIGN(text_size, 4);
+                /* Preserve exact .text section length so an immediately
+                 * following 1-byte-aligned .rodata section cannot be claimed
+                 * by .text in esp_elf_map_sym() and remapped to the word-only
+                 * I-bus alias (0x42xxxxxx). 4-byte allocation rounding is
+                 * performed separately on text_alloc_span below. */
+                elf->sec[ELF_SEC_TEXT].size    = text_size;
                 elf->sec[ELF_SEC_TEXT].offset  = shdr[i].offset;
 
                 ESP_LOGD(TAG, ".text   offset is 0x%lx size is 0x%x",

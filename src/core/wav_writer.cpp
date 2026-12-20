@@ -1,10 +1,10 @@
 #include "core/wav_writer.h"
-#include <SD.h>
 #include <cstring>
 #include <errno.h>
 #include <esp_heap_caps.h>
 
 #include "hal/hal_bus.h"
+#include "hal/hal_sd.h"
 
 namespace core {
 
@@ -28,11 +28,11 @@ bool WavWriter::open(const char* path, uint32_t sampleRate, uint16_t channels) {
         if (dlen < sizeof(dir)) {
             memcpy(dir, path, dlen);
             dir[dlen] = '\0';
-            if (!SD.exists(dir)) SD.mkdir(dir);
+            if (!hal::sd::existsLocked(dir)) hal::sd::mkdirLocked(dir);
         }
     }
 
-    file_ = SD.open(path, FILE_WRITE);
+    file_ = hal::sd::openLocked(path, FILE_WRITE);
     if (!file_) {
         hal::bus::unlockSpi();
         return false;
@@ -160,7 +160,7 @@ bool WavWriter::close() {
     // Arduino File::close/flush cannot report fsync failures. Verify what a
     // newly opened reader can actually see before reporting a saved take.
     if(ok) {
-        File verify=SD.open(path_,FILE_READ);
+        fs::File verify=hal::sd::openLocked(path_,FILE_READ);
         uint8_t header[44];
         ok=verify && verify.size()==dataSize+44u && verify.read(header,44)==44;
         if(ok) {

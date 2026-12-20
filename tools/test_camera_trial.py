@@ -77,7 +77,8 @@ struct Card {bool exists(const char*);File open(const char*,int);};extern Card S
     write('hal/hal_bus.h','namespace hal {namespace bus {void lockSpi();void unlockSpi();}}')
     write('hal/hal_sd.h',r'''#pragma once
 #include <Arduino.h>
-namespace hal {namespace sd {bool mounted();bool ensureDir(const char*);bool exists(const char*);bool writeFile(const char*,const uint8_t*,size_t);bool removeFile(const char*);}}
+#include <SD.h>
+namespace hal {namespace sd {bool mounted();bool ensureDir(const char*);bool exists(const char*);bool writeFile(const char*,const uint8_t*,size_t);bool removeFile(const char*);bool existsLocked(const char*);File openLocked(const char*,int=FILE_APPEND);}}
 ''')
     write('main.cpp',r'''
 #include "services/camera_trial.h"
@@ -108,6 +109,8 @@ bool ensureDir(const char* p){trace+=std::string("dir:")+p+";";return fault!=3;}
 bool exists(const char*){return photo||fault==4;}
 bool writeFile(const char*,const uint8_t* p,size_t n){assert(held&&p==jpeg&&n==6);trace+="write;";clockMs+=40;photo=true;return fault!=11;}
 bool removeFile(const char*){assert(!held);trace+="remove;";photo=false;return true;}
+bool existsLocked(const char* p){return SD.exists(p);}
+File openLocked(const char* p,int mode){return SD.open(p,mode);}
 }namespace bus {void lockSpi(){assert(!held);trace+="lock;";}void unlockSpi(){trace+="unlock;";}}}
 bool Card::exists(const char*){return fault==14;}
 File Card::open(const char*,int mode){assert(mode==FILE_APPEND);trace+="manifest;";return {fault!=12};}

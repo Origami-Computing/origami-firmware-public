@@ -13,6 +13,8 @@ Snapshot snapshot() {
     s.psramLargest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     s.dramFree     = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     s.dramLargest  = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    s.dmaFree      = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    s.dmaLargest   = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     return s;
 }
 

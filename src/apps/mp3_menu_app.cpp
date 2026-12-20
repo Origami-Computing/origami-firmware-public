@@ -30,11 +30,15 @@
 #include "hal/hal_input.h"
 #include "services/audio_library.h"
 #include "scene/screen.h"
+#include "assets/menu_extra_icons.h"
+#include "assets/menu_icons.h"
 #include "ui/draw.h"
 #include "ui/music_kami_view.h"
 #include "core/board_time.h"
 #include "ui/morning_style.h"
 #include "ui/list_view.h"
+#include "ui/menu_confirm.h"
+#include "ui/menu_list.h"
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
 #include "nav_handler.h"
@@ -51,13 +55,18 @@ static services::audio::Library s_library{services::audio::Library::Kind::Music}
 static int s_lastFileCount = 0;  // Keep the last scan in inactive diagnostic status.
 static int  mp3BrowseIdx = 0;
 static int  mp3TrackIdx  = -1;
+static ui::menu_list::State s_menuState;
 static char s_musicDir[services::audio::Library::kPathSize] = "/music";
 static bool hasParent() { return strcmp(s_musicDir, "/music") != 0; }
-static int browserCount() { return s_library.count() + (hasParent() ? 1 : 0); }
+// The top folder ends with a Music settings row (Button B still opens it too).
+// An empty library keeps its "No music or folders" message instead.
+static bool hasSettingsRow() { return !hasParent() && s_library.count() > 0; }
+static int browserCount() { return s_library.count() + (hasParent() ? 1 : 0) + (hasSettingsRow() ? 1 : 0); }
 
 static void loadFolder() {
   s_lastFileCount = s_library.load(s_musicDir);
   mp3BrowseIdx = 0;
+  s_menuState = ui::menu_list::State{};
 }
 static void parentFolder() {
   if (!hasParent()) return;
@@ -160,41 +169,52 @@ static void mp3DrawNowPlaying() {
 // ---------------------------------------------------------------------------
 static ui::ListItem mp3BrowserItemFn(int idx, void*) {
   static char s_name[48];
+  ui::ListItem item;
   if (hasParent() && idx == 0) {
-    ui::ListItem item; item.label = ".. / Back"; item.fg = kUiMuted; return item;
+    item.label = ".. / Back";
+    item.icon = assets::menu_extra_icons::kBack;
+    item.spinColor = ui::icon_motion::color::kWhite;
+    item.iconSize = 20;
+    item.opensScreen = false;
+    item.fg = kUiMuted;
+    return item;
   }
   idx -= hasParent() ? 1 : 0;
+  item.iconSize = 20;
+  item.fg = kUiFg;
+  if (idx == s_library.count()) {
+    item.label = "Music settings";
+    item.icon = assets::menu_icons::kSettings;
+    item.spinColor = ui::icon_motion::color::kWhite;
+    return item;
+  }
   s_library.name(idx, s_name, sizeof(s_name));
-  if (s_library.isDirectory(idx)) strlcat(s_name, "/", sizeof(s_name));
-  ui::ListItem item;
   item.label = s_name;
-  item.fg    = kUiFg;
+  // Folders open another list (folder icon, caret); songs play (no caret).
+  const bool folder = s_library.isDirectory(idx);
+  item.icon = folder ? assets::menu_extra_icons::kFolder : assets::menu_icons::kMusic;
+  item.spinColor = folder ? ui::icon_motion::color::kAmber : ui::icon_motion::color::kPurple;
+  item.opensScreen = folder;
   return item;
 }
 
 static void buildBrowserScene(ui::scene::Scene& scene, int16_t width, int16_t height) {
   scene.clear();
-  ui::scene::Builder b(scene, width, height);
-  b.clearContent(kUiBg);
-  b.statusLine("music.folder", s_musicDir, kUiMuted);
   if (browserCount() == 0) {
-    b.emptyState("mp3.empty", "No music or folders");
+    ui::menu_confirm::Rows rows = {};
+    rows[1] = ui::menu_confirm::Row::helper("No music or folders");
+    ui::menu_confirm::buildScene(scene, "mp3.empty", width, height, rows);
   } else {
+    scene.addRect("mp3.bg", {0, 0, width, height}, kUiBg, 0, 0);
     s_browser.totalItems = browserCount();
     s_browser.selected   = mp3BrowseIdx;
-    s_browser.buildScene(scene, 0, b.curY(), width, height - b.curY(),
+    s_browser.visibleRows = 4;
+    s_browser.clampScroll();
+    s_browser.buildScene(scene, 0, 0, width, height,
                          mp3BrowserItemFn, nullptr,
                          kUiSelBg, kUiSelFg, kUiBg, kUiMuted, kUiFg);
   }
   ui::scene::applySourceLayout(scene, "music", "browser");
-}
-
-static void mp3DrawBrowser(TFT_eSprite& canvas) {
-  ui::scene::Scene& scene = ui::scene::scratchScene();
-  buildBrowserScene(scene, canvas.width(), canvas.height());
-  scene.render(canvas);
-  hal::display::markAllDirty();
-  s_browserNeedsRedraw = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +223,7 @@ static void mp3DrawBrowser(TFT_eSprite& canvas) {
 
 static bool mp3StartTrack(int trackIdx) {
   if (trackIdx < s_library.directoryCount() || trackIdx >= s_library.count()) return false;
-  if (!s_player.ready()) {
+  if (!s_player.ready() && !s_player.ensureReady()) {
     Serial.println("[mp3] Cannot play: decode buffers missing");
     return false;
   }
@@ -353,6 +373,8 @@ void onInput(hal::input::InputEvent ev) {
 
   if (ev.type == ET::Scroll && ev.delta != 0) {
     if (mp3Sub == MP3_BROWSER && browserCount() > 0) {
+      s_browser.totalItems = browserCount();
+      s_browser.visibleRows = 4;
       s_browser.scroll(ev.delta);
       mp3BrowseIdx = s_browser.selected;
       s_browserNeedsRedraw = true;
@@ -372,6 +394,7 @@ void onInput(hal::input::InputEvent ev) {
   if (ui::nav::isEnterTap(ev) && mp3Sub == MP3_BROWSER) {
     const int index = mp3BrowseIdx - (hasParent() ? 1 : 0);
     if (index < 0) parentFolder();
+    else if (hasSettingsRow() && index == s_library.count()) { showSettings(); return; }
     else if (index < s_library.count() && s_library.isDirectory(index)) {
       strlcpy(s_musicDir, s_library[index], sizeof(s_musicDir));
       loadFolder();
@@ -408,8 +431,23 @@ void onInput(hal::input::InputEvent ev) {
 
 void onDraw(TFT_eSprite& canvas) {
   if (mp3Sub != MP3_BROWSER) return;
-  if (!s_browserNeedsRedraw) return;
-  mp3DrawBrowser(canvas);
+  if (browserCount() == 0) {
+    if (!s_browserNeedsRedraw) return;
+    ui::menu_confirm::Rows rows = {};
+    rows[1] = ui::menu_confirm::Row::helper("No music or folders");
+    ui::menu_confirm::draw(canvas, rows);
+    hal::display::markAllDirty();
+    s_browserNeedsRedraw = false;
+    return;
+  }
+  s_browser.totalItems = browserCount();
+  s_browser.selected = mp3BrowseIdx;
+  if (const auto band = s_menuState.draw(canvas, s_browser,
+          [](int i) { return mp3BrowserItemFn(i, nullptr); },
+          millis(), s_browserNeedsRedraw)) {
+    hal::display::markDirtyRect(0, band.y0, 280, band.y1 - band.y0);
+  }
+  s_browserNeedsRedraw = false;
 }
 
 void enter()   { mp3Enter(); }
@@ -436,6 +474,7 @@ bool onChord() {
 static void enterBrowserScreen() {
   s_power.leave();
   mp3SetSubState(MP3_BROWSER);
+  s_menuState = ui::menu_list::State{};
   s_browserNeedsRedraw = true;
   hal::display::markAllDirty();
 }
@@ -491,22 +530,27 @@ static void showNowPlaying() {
   ::scene::switchTo(&app, &kScreenMusicNowPlaying);
 }
 
+static void musicSettingsRows(ui::menu_confirm::Rows& rows) {
+  using Row = ui::menu_confirm::Row;
+  // The explanation sits under the setting it explains; Back is last.
+  rows[0] = Row::toggle("Low power", s_power.enabled(), s_setting == 0);
+  rows[1] = s_saveFailed ? Row::notice("Could not save. Try again.")
+                         : Row::caption("Screen off after 15s");
+  rows[2] = Row::caption("Wi-Fi off when safe");
+  rows[3] = Row::choice("Back", s_setting == 1);
+}
 static void buildSettingsScene(ui::scene::Scene& graph, int16_t width, int16_t height) {
   graph.clear();
-  ui::scene::Builder b(graph, width, height);
-  b.clearContent(kUiBg);
-  b.panelHeader("Music settings");
-  b.onOffRow("music.low-power", "Low power", s_power.enabled(), s_setting == 0);
-  b.settingRow("music.return", "Back", nullptr, s_setting == 1);
-  b.statusLine("music.power-help", s_saveFailed ? "Could not save. Try again." : "Screen off after 15s playing", kUiMuted);
-  b.statusLine("music.wifi-help", "Wi-Fi off when safe", kUiMuted);
+  ui::menu_confirm::Rows rows = {};
+  musicSettingsRows(rows);
+  ui::menu_confirm::buildScene(graph, "music.settings", width, height, rows);
 }
 static void drawSettings(TFT_eSprite& canvas) {
   if (!s_settingsDirty) return;
   s_settingsDirty = false;
-  auto& graph = ui::scene::scratchScene();
-  buildSettingsScene(graph, canvas.width(), canvas.height());
-  graph.render(canvas);
+  ui::menu_confirm::Rows rows = {};
+  musicSettingsRows(rows);
+  ui::menu_confirm::draw(canvas, rows);
   hal::display::markAllDirty();
 }
 static void enterSettings() {
@@ -541,6 +585,9 @@ static const ::scene::Screen* const kScreens[] = {
     &kScreenMusicSettings,
 };
 static AppPresentation presentationPolicy() {
+    if (mp3Sub == MP3_BROWSER || mp3Sub == MP3_SETTINGS) {
+        return {true, true, AppPresentation::StatusBar::Hidden};
+    }
     return {false, false, usesDirectPanel() ? AppPresentation::StatusBar::Hidden : AppPresentation::StatusBar::DirectWhenOptimized};
 }
 static core::health::RuntimePolicy runtimePolicy() {

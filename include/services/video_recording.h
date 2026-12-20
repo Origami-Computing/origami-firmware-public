@@ -19,6 +19,12 @@ public:
     enum class State { Idle, Starting, Recording, Finishing, Saved, Failed };
     static constexpr uint32_t kSingleFrameDurationMs = 33;
     static constexpr uint32_t kMaxDurationMs = 300000;
+    // Kami refuses videos over 100 MiB (HTTP 413). The finished file, with its
+    // header and index, must not be larger.
+    static constexpr uint32_t kMaxFileBytes = 100u * 1024u * 1024u;
+    static constexpr uint32_t finishedBytes(uint32_t headerBytes, uint32_t movieBytes, uint32_t entries) {
+        return headerBytes + movieBytes + 8u + entries * 16u;
+    }
     ~VideoRecording();
     VideoRecording() = default;
     VideoRecording(const VideoRecording&) = delete;
@@ -93,6 +99,9 @@ private:
     static constexpr uint32_t kSlots = 32, kFrameBytes = core::avi::kJpegFrameBytes, kMaxFrames = core::avi::kMaxFrames;
     // Same PSRAM budget as six maximum-size JPEGs. Short camera frames share it.
     static constexpr uint32_t kQueueBytes = 6 * kFrameBytes;
+    // With sound, recording stops this early: queued pictures (768 KiB, one more being
+    // submitted), 1 s of sound, two final pictures and empty timing chunks still follow.
+    static constexpr uint32_t kFinishReserveBytes = 2u * 1024u * 1024u;
     struct Slot { uint32_t length, at, offset, end; } slots_[kSlots]{};
     uint32_t byteHead_ = 0; // Producer-owned until the capture worker joins.
     std::atomic<uint32_t> byteTail_{0};

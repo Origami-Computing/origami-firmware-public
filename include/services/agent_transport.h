@@ -18,12 +18,18 @@ struct VoiceCallbacks {
     bool (*message)(const char* text, bool append);
     bool (*hasReply)();
     void (*status)(const char* text);
-    Outcome (*finish)(Outcome outcome, const char* error, uint32_t sentSamples);
+    // pendingTasks: delegated work still running (its reply arrives later as a
+    // push); a done with no text but pending work is not an empty reply.
+    Outcome (*finish)(Outcome outcome, const char* error, uint32_t sentSamples, uint8_t pendingTasks);
     void (*event)(const char* json); // Ordered foreground metadata, UI task only.
     void (*discard)(int segment);    // Remove a streamed draft the server withdrew.
 };
 // Call every UI pass, before reading reply progress or rendering.
 void pollReplies();
+// Any task. A phone over Kami Link can carry the agent socket (its relay is
+// open, or Kami has no Wi-Fi and a phone is linked). Voice turns then need no
+// Wi-Fi; workflows treat this like a ready network.
+bool relayAvailable();
 // UI task: optionally kick the existing inline STA join while offline, then
 // bind callbacks and ensure the persistent worker exists. Join failure does not
 // prevent worker startup; true reports worker availability, not connectivity.
@@ -71,4 +77,15 @@ Result result();
 void clearDone();
 void clearReplyReady();
 const char* outcomeName(Outcome outcome);
+
+// Driven exclusively by the permanent Core-0 `net_task` actor.
+bool isPrepared();
+bool isSocketConnected();
+/** True while an active voice turn, WS upgrade/ready handshake, or hello is in flight
+ *  and must not be stalled behind a blocking background HTTP job. */
+bool needsImmediateService();
+/** Run one non-looping WebSocket/audio/text pump step; returns desired wait ms. */
+uint32_t step();
+/** Synchronous socket disconnect used when `net_task` acquires a TransportPause. */
+void suspendImmediate();
 } }
