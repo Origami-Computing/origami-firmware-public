@@ -434,8 +434,24 @@ bool s_visitRecovered = false;
 bool s_visitClearBonds = false;
 bool s_preparingConnect = false;
 uint32_t s_visitAt = 0;
+uint32_t s_visitActivityAt = 0;
 uint32_t s_visitRetryAt = 0;
 struct VisitInstall { bool seen = false; } s_visitInstall;
+
+void noteVisitActivity(uint32_t now) {
+  if (s_visit != Visit::None) s_visitActivityAt = now ? now : 1u;
+}
+
+bool isInteractiveVisitOp(const char* op) {
+  return !strcmp(op, "wifi.join") || !strcmp(op, "connect.prepare") ||
+         !strcmp(op, "account.link") || !strcmp(op, "account.verify") ||
+         !strcmp(op, "apps.list") || !strcmp(op, "app.install") ||
+         !strcmp(op, "app.push") || !strcmp(op, "photo.get") ||
+         !strcmp(op, "ap.start") || !strcmp(op, "uplink.pull") ||
+         !strcmp(op, "leap.begin") || !strcmp(op, "setup.sync") ||
+         !strcmp(op, "lesson.start") || !strcmp(op, "photo.start") ||
+         !strcmp(op, "setup.finish") || !strcmp(op, "setup.reset");
+}
 
 const char* setupState() {
   if (s_hooks.setupDone && s_hooks.setupDone()) return "done";
@@ -1189,7 +1205,7 @@ void endQueueUplink(bool delivered, const char* why) {
   s_qup = QueueUplink{};
 }
 
-void dispatch(const char* json) {
+void dispatch(const char* json, uint32_t now) {
   JsonDocument request;
   if (deserializeJson(request, json) != DeserializationError::Ok || !request["op"].is<const char*>()) {
     fail(request["id"] | 0u, "invalid", "malformed request");
@@ -1200,6 +1216,7 @@ void dispatch(const char* json) {
   JsonVariantConst args = request["args"];
   const auto link = hal::ble::linkStatus();
   Serial.printf("[phone-link] request %lu %s\n", (unsigned long)id, op);
+  if (isInteractiveVisitOp(op)) noteVisitActivity(now);
 
   if (!strcmp(op, "hello")) {
     if (args["relay"].is<bool>()) s_phoneRelay.store(args["relay"].as<bool>());
@@ -1943,7 +1960,7 @@ void openVisit(Visit purpose) {
   if (s_visit == purpose) return;
   s_visit = purpose; s_visitFailed = false; s_visitRecovered = false;
   s_visitClearBonds = (purpose == Visit::Connect && !s_preparingConnect);
-  s_visitAt = millis(); s_visitRetryAt = 0;
+  s_visitAt = millis(); s_visitActivityAt = s_visitAt ? s_visitAt : 1u; s_visitRetryAt = 0;
   s_visitInstall = {};
   s_visitLeapAt = 0;
   if (s_visitClearBonds && hal::ble::controllerActive()) {
@@ -1957,7 +1974,7 @@ void closeVisit() {
   if (s_visit == Visit::None) return;
   s_visit = Visit::None; s_visitFailed = false; s_visitRecovered = false;
   s_visitClearBonds = false;
-  s_visitRetryAt = 0; s_visitLeapAt = 0;
+  s_visitRetryAt = 0; s_visitLeapAt = 0; s_visitActivityAt = 0;
   Serial.println("[phone-link] visit closed");
 }
 
@@ -1985,6 +2002,24 @@ InstallView installView() {
 void configure(const Hooks& hooks) { s_hooks = hooks; }
 
 bool connected() { return s_connected; }
+
+void noteUserInput(uint32_t now) { noteVisitActivity(now); }
+
+bool shouldKeepAwake(uint32_t now) {
+  if (services::video_hotspot::active()) return true;
+  if (s_install.state != Install::Idle) return true;
+  if (s_join != Join::Idle) return true;
+  if (s_account != Account::Idle) return true;
+  if (s_verify.state != Verify::Idle) return true;
+  if (s_wait != Wait::None) return true;
+  if (s_outBlob.data != nullptr) return true;
+  if (s_visitLeapAt != 0) return true;
+  if (s_visit != Visit::None && s_connected && s_visitActivityAt != 0 &&
+      uint32_t(now - s_visitActivityAt) < kVisitKeepAwakeMs) {
+    return true;
+  }
+  return false;
+}
 
 namespace { int s_bondCount = 0; uint32_t s_bondSampledAt = 0; bool s_bondSampled = false; }
 static void sampleBonds(uint32_t now) {
@@ -2072,6 +2107,7 @@ void service(uint32_t now) {
     if (s_connected != wasConnected)
       Serial.printf("[phone-link] %s mtu=%u encrypted=%u\n", s_connected ? "connected" : "disconnected",
                     (unsigned)link.mtu, link.encrypted ? 1u : 0u);
+    if (s_connected && !wasConnected) noteVisitActivity(now);
     // A phone that reconnects mid-lesson (Bluetooth is down for voice turns)
     // gets the current lesson state again after the 800 ms settle window.
     if (s_connected && !wasConnected && s_lesson.page[0] && now - s_lesson.at < 600000) {
@@ -2102,7 +2138,7 @@ void service(uint32_t now) {
     char* request = s_buf->requests[s_reqHead];
     s_reqHead = (s_reqHead + 1) % kRequestSlots;
     --s_reqCount;
-    dispatch(request);
+    dispatch(request, now);
   }
   if (s_scanPending && s_scanNeedsWifi && !s_scanQueued && hal::wifi::connected() &&
       hal::wifi::requestPhoneScan()) {

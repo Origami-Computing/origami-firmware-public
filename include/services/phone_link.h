@@ -59,6 +59,15 @@ void service(uint32_t now);
 // A phone is subscribed to the Kami Link tx characteristic.
 bool connected();
 
+// True when an active phone operation (hotspot, app push/install, Wi-Fi join,
+// account link/verify, or in-flight photo/voice transfer) or a foreground phone
+// visit with recent activity should keep Kami awake. Idle background BLE links
+// and passive polls return false so normal auto-sleep runs. UI task only.
+constexpr uint32_t kVisitKeepAwakeMs = 6u * 60u * 1000u;
+bool shouldKeepAwake(uint32_t now);
+// Record physical user input so an active foreground visit's idle cap resets.
+void noteUserInput(uint32_t now);
+
 // Phone facts for the status bar route. Linked: connected(). Paired: Kami
 // holds a phone bond but no session is up. None: no phone involved. UI task;
 // service() samples the bond store at most every 2 s and keeps the last known
