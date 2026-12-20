@@ -709,6 +709,16 @@
    ]
   },
   {
+   "archive": "libframework-arduinoespressif32.a",
+   "component": "Arduino-ESP32 3.2.1",
+   "license_classification": "LGPL-2.1-or-later with per-file permissive exceptions",
+   "primary_notice": "third_party/licenses/Arduino-ESP32/LICENSE.md",
+   "additional_notices": [
+    "third_party/licenses/SDK-HEADER-NOTICES.txt",
+    "third_party/licenses/ESP-IDF-SOURCE-NOTICES.txt"
+   ]
+  },
+  {
    "archive": "libfreertos.a",
    "component": "FreeRTOS",
    "license_classification": "MIT",
