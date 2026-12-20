@@ -70,6 +70,7 @@ int main(){
  }
 }
 '''
+(root/".cache").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/".cache") as directory:
     p=Path(directory);(p/'test.cpp').write_text(code)
     subprocess.run(shlex.split(os.environ.get('CXX','c++'))+['-std=c++14',str(p/'test.cpp'),'-o',str(p/'test.exe')],check=True)
@@ -80,6 +81,7 @@ print('PASS first boot and unfinished reboot resume, completed migration, and no
 policy_start=source.index('static core::health::RuntimePolicy runtimePolicy() {')
 policy_end=source.index('\n}',policy_start)+2
 policy=source[policy_start:policy_end]
+(root/".cache").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/".cache") as directory:
     p=Path(directory)
     (p/'policy.cpp').write_text('#include "core/health_policy.h"\n#include <cassert>\nbool active; bool sessionActive(){return active;}\n'+policy+'\nint main(){active=true;auto p=runtimePolicy();assert(!p.allowPowerSleep&&!p.allowBatterySleep&&!p.allowIdleReturn);active=false;p=runtimePolicy();assert(p.allowPowerSleep&&p.allowBatterySleep);}')
