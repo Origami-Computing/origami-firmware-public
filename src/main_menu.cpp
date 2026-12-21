@@ -401,9 +401,10 @@ static void uiTask(void*) {
         const uint32_t batteryIdleDur = (uint32_t)(now - s_batteryIdleStartMs);
         const uint32_t sleepIdleDur = idleDur < batteryIdleDur ? idleDur : batteryIdleDur;
 
-        // A connected phone is mid-conversation (sign-in, account choice): keep
-        // the visit open and count it as activity so Home waits a full interval.
-        if (services::phone_link::connected()) services::notifyUserActivity();
+        // Keep Kami awake only for active phone operations or an active
+        // foreground visit (capped at kVisitKeepAwakeMs). An idle background
+        // BLE connection must not block idle return-to-Home or battery sleep.
+        if (services::phone_link::shouldKeepAwake(now)) services::notifyUserActivity();
         if (runtimePolicy.allowIdleReturn && !fsBusy) {
             if (idleDur >= IDLE_RETURN_TO_KAMI_HOME_MS) {
                 if (NavHandler::instance().depth() > 1) {
@@ -441,6 +442,7 @@ static void uiTask(void*) {
             // filtered by the rotary ISR's quadrature table, so counting scroll as
             // activity is safe.
             services::notifyUserActivity();
+            services::phone_link::noteUserInput(now);
         }
 
         const bool bootWasRoot = nav.root() == &apps::boot::app;

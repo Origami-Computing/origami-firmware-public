@@ -1244,6 +1244,50 @@ int main() {
   assert(h1 != hSameNameNewSize);
   assert(h1 != hSameFileNewOwner);
 
+  // 13. Bluetooth sleep keep-awake policy (shouldKeepAwake):
+  //     - Idle background BLE link + passive polls (hello, device.state, relay.status, wifi.scan)
+  //       must NOT keep Kami awake.
+  //     - Active foreground phone visit keeps Kami awake for up to kVisitKeepAwakeMs (6 min);
+  //       passive polls do not extend the cap, while physical input (noteUserInput) does.
+  //     - Active operations (e.g. wifi.join) keep Kami awake while in flight.
+  services::phone_link::closeVisit();
+  g_linkStatus.connected = true;
+  g_linkStatus.encrypted = true;
+  g_bleStarted = true;
+  tick(20, 2);
+  while (!g_txMessages.empty()) (void)popMsg();
+  assert(services::phone_link::connected());
+  assert(!services::phone_link::shouldKeepAwake(g_nowMs));
+  pushRequest(80, "hello", "{\"app\":\"ios\",\"v\":1,\"relay\":true}"); tick(20, 2); (void)popMsg("idle hello");
+  pushRequest(81, "device.state", "{}"); tick(20, 2); (void)popMsg("idle device.state");
+  pushRequest(82, "relay.status", "{\"upstream\":true}"); tick(20, 2); (void)popMsg("idle relay.status");
+  assert(!services::phone_link::shouldKeepAwake(g_nowMs));
+
+  // Open foreground visit (Join Wi-Fi) while connected: awake for 6 min.
+  services::phone_link::openVisit(services::phone_link::Visit::WiFi);
+  tick(20, 1);
+  assert(services::phone_link::shouldKeepAwake(g_nowMs));
+  const uint32_t visitStart = g_nowMs;
+  // Advance 3 min and send passive polls: must NOT extend the 6-min cap.
+  g_nowMs = visitStart + 180000u;
+  pushRequest(83, "hello", "{\"app\":\"ios\",\"v\":1}"); tick(20, 2); (void)popMsg("visit hello");
+  pushRequest(84, "device.state", "{}"); tick(20, 2); (void)popMsg("visit device.state");
+  assert(services::phone_link::shouldKeepAwake(g_nowMs));
+  // Past 6 min from visit open -> visit keep-awake expires.
+  g_nowMs = visitStart + services::phone_link::kVisitKeepAwakeMs + 100u;
+  assert(!services::phone_link::shouldKeepAwake(g_nowMs));
+  // Physical user input resets the 6-min visit cap.
+  services::phone_link::noteUserInput(g_nowMs);
+  assert(services::phone_link::shouldKeepAwake(g_nowMs));
+  g_nowMs += services::phone_link::kVisitKeepAwakeMs + 1u;
+  assert(!services::phone_link::shouldKeepAwake(g_nowMs));
+  // Active wifi.join keeps Kami awake even after visit closes, until idle.
+  services::phone_link::closeVisit();
+  assert(!services::phone_link::shouldKeepAwake(g_nowMs));
+  pushRequest(85, "wifi.join", "{\"ssid\":\"TestNet\",\"pass\":\"secret123\"}");
+  tick(10, 1);
+  assert(services::phone_link::shouldKeepAwake(g_nowMs));
+
   return 0;
 }
 """,
@@ -1696,6 +1740,9 @@ def run_static_contract_checks() -> None:
     assert "apps::tutorial::phoneCoveredBy" in main_menu
     assert "apps::tutorial::phoneLesson" in main_menu
     assert "apps::tutorial::phoneSync" in main_menu
+    assert "services::phone_link::shouldKeepAwake(now)" in main_menu
+    assert "services::phone_link::noteUserInput(now)" in main_menu
+    assert "if (services::phone_link::connected()) services::notifyUserActivity();" not in main_menu
 
     phone_link = (ROOT / "src/services/phone_link.cpp").read_text(encoding="utf-8")
     assert "setup finished on Kami after the photo uploaded" not in phone_link

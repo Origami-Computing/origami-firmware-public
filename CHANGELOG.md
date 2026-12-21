@@ -7,6 +7,15 @@ hardware testing. [Release downloads](https://github.com/Origami-Computing/origa
 The published history starts at v1.0.1. Versions v1.0.6 and v1.0.7 were qualification
 builds, not published updates; their changes are included under v1.0.8.
 
+## v1.1.1
+
+Unreleased.
+
+Changes since v1.1.0.
+
+- Allow automatic battery sleep when a phone holds an idle background Bluetooth connection, preventing overnight battery drain while preserving fast wake reconnection.
+- Keep Kami awake during active phone operations (hotspot, app installs, Wi-Fi join, account link, active photo/voice transfers) and cap idle foreground phone visits at 6 minutes.
+
 ## v1.1.0
 
 Unreleased.
